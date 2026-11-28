@@ -555,6 +555,47 @@ private slots:
         QCOMPARE(session.currentDifference(), 0);
     }
 
+    void differenceButtonsDisableAtBoundaries()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto left = directory.filePath("left.csv");
+        const auto right = directory.filePath("right.csv");
+        writeFile(left, "id,value\na,one\nb,two\n");
+        writeFile(right, "id,value\na,one\nb,two\n");
+        TableCompareSession session(left, right);
+        QVERIFY(session.open());
+        auto options = session.comparisonOptions();
+        options.alignment = Table::RowAlignment::Position;
+        QVERIFY(session.setComparisonOptions(options));
+        QScopedPointer<QWidget> widget(session.createWidget());
+        auto *prev = button(widget.data(), "Previous difference");
+        auto *next = button(widget.data(), "Next difference");
+        QVERIFY(prev && next);
+        QVERIFY(!prev->isEnabled());
+        QVERIFY(!next->isEnabled());
+
+        writeFile(right, "id,value\na,changed-one\nb,changed-two\n");
+        QVERIFY(session.reload());
+        QCOMPARE(session.comparison().differences.size(), 2);
+        QVERIFY(!prev->isEnabled());
+        QVERIFY(next->isEnabled());
+        next->click();
+        QCOMPARE(session.currentDifference(), 1);
+        QVERIFY(prev->isEnabled());
+        QVERIFY(!next->isEnabled());
+        prev->click();
+        QCOMPARE(session.currentDifference(), 0);
+        QVERIFY(!prev->isEnabled());
+        QVERIFY(next->isEnabled());
+
+        writeFile(right, "id,value\na,one\nb,two\n");
+        QVERIFY(session.reload());
+        QCOMPARE(session.currentDifference(), -1);
+        QVERIFY(!prev->isEnabled());
+        QVERIFY(!next->isEnabled());
+    }
+
     void differenceNavigationSelectsAlignedRows()
     {
         QTemporaryDir directory;

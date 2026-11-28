@@ -332,6 +332,16 @@ TableCompareView::TableCompareView(TableCompareSession *session, QWidget *parent
     filters->addWidget(next);
     filters->addStretch();
     layout->addLayout(filters);
+    const auto updateNavigation = [session, previous, next] {
+        const int current = session->currentDifference();
+        const int count = session->comparison().differences.size();
+        // 无可跳转的差异时禁用按钮，不把无响应的点击误当成程序卡住。
+        previous->setEnabled(current > 0);
+        next->setEnabled(current >= 0 && current + 1 < count);
+    };
+    connect(session, &TableCompareSession::comparisonChanged, this, updateNavigation);
+    connect(session, &TableCompareSession::currentDifferenceChanged, this, updateNavigation);
+    updateNavigation();
     connect(previous, &QPushButton::clicked, session, &TableCompareSession::previousDifference);
     connect(next, &QPushButton::clicked, session, &TableCompareSession::nextDifference);
     connect(m_differencesOnly, &QCheckBox::toggled, this, &TableCompareView::refresh);
