@@ -159,6 +159,28 @@ private slots:
         QVERIFY(!dialog.executePlan());
         QVERIFY(!dialog.findChild<QComboBox *>("syncDirection")->isEnabled());
     }
+    void invalidatedPlanDoesNotAskForStaleLargeDeleteConfirmation()
+    {
+        Fixture f; writeFile(f.right + "/extra.txt", "extra");
+        SyncPreviewDialog dialog; QVERIFY(dialog.setExecutor(f.executor));
+        Sync::Options options; options.mode = Sync::Mode::Mirror; options.deleteCountThreshold = 0;
+        dialog.setOptions(options); dialog.setDirectories(f.left, f.right); QVERIFY(dialog.startPreview());
+        QTRY_VERIFY(!dialog.isBusy()); QVERIFY(dialog.hasValidPlan());
+        QVERIFY(Sync::summarize(dialog.currentPlan()).needsDeleteConfirmation);
+        using Kind = SyncPreviewDialog::ConfirmationKind;
+        QVector<Kind> confirmations;
+        dialog.setConfirmationHandler([&](Kind kind, const auto &) {
+            confirmations.push_back(kind);
+            if (kind == Kind::Execute)
+                dialog.setDirectories(f.left, f.directory.filePath("changed"));
+            return true;
+        });
+        QVERIFY(!dialog.executePlan());
+        QCOMPARE(confirmations.size(), 1);
+        QCOMPARE(confirmations.first(), Kind::Execute);
+        QCOMPARE(readFile(f.right + "/extra.txt"), QByteArray("extra"));
+    }
+
     void deleteThresholdRequiresSecondConfirmationAndUndoWorks()
     {
         Fixture f; writeFile(f.right + "/extra.txt", "extra");

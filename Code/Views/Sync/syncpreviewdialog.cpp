@@ -745,15 +745,21 @@ bool SyncPreviewDialog::executePlan()
     const auto description = QStringLiteral("左目录：%1\n右目录：%2\n\n%3\n\n覆盖前会创建备份；删除只移到回收站。只执行本次勾选项。")
         .arg(plan.leftRoot, plan.rightRoot, summary.text());
     d->confirming = true; d->updateControls();
+    const auto stillCurrent = [&] {
+        return !isBusy() && d->validPlan && generation == d->generation
+            && digest == Sync::confirmationDigest(d->plan);
+    };
     const bool accepted = d->confirm(ConfirmationKind::Execute, description);
-    const bool largeAccepted = accepted && (!summary.needsDeleteConfirmation
+    // 第一次确认也可能让事件循环处理计划变更；别再请求确认已失效的删除清单。
+    const bool currentBeforeLarge = !accepted || !summary.needsDeleteConfirmation || stillCurrent();
+    const bool largeAccepted = accepted && currentBeforeLarge && (!summary.needsDeleteConfirmation
         || d->confirm(ConfirmationKind::LargeDelete, QStringLiteral("将删除 %1 项，共 %2。\n%3")
                       .arg(summary.deletions).arg(byteText(summary.deleteBytes), description)));
     d->confirming = false; d->updateControls();
-    if (!accepted || !largeAccepted) { d->status->setText(QStringLiteral("已取消确认，没有执行计划。")); return false; }
-    if (isBusy() || !d->validPlan || generation != d->generation || digest != Sync::confirmationDigest(d->plan)) {
+    if (!currentBeforeLarge || (accepted && largeAccepted && !stillCurrent())) {
         d->status->setText(QStringLiteral("确认期间计划发生变化，必须重新预演并确认。")); return false;
     }
+    if (!accepted || !largeAccepted) { d->status->setText(QStringLiteral("已取消确认，没有执行计划。")); return false; }
     d->debounce->stop(); d->pendingPreview = false; d->validPlan = false;
     d->cancelled = std::make_shared<std::atomic_bool>(false); d->progress = std::make_shared<ProgressState>();
     const auto cancelled = d->cancelled; const auto progress = d->progress; const auto executor = d->executor;
