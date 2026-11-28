@@ -472,6 +472,29 @@ private slots:
         QCOMPARE(session.parseOptions(false).delimiter, literal.delimiter);
     }
 
+    void pressingReturnKeepsTypedCustomDelimiterLiteral()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath("left.txt");
+        const auto rightPath = directory.filePath("right.txt");
+        writeFile(leftPath, "id||value\n1||same\n");
+        writeFile(rightPath, "id,value\n1,same\n");
+        TableCompareSession session(leftPath, rightPath);
+        QVERIFY(session.open());
+        QScopedPointer<QWidget> widget(session.createWidget());
+        auto *left = widget->findChild<QComboBox *>("leftTableDelimiter");
+        auto *apply = button(widget.data(), "Apply formats");
+        QVERIFY(left && apply && left->lineEdit());
+        const int presets = left->count();
+        left->setEditText(QStringLiteral("||"));
+        QTest::keyClick(left->lineEdit(), Qt::Key_Return);
+        apply->click();
+        QCOMPARE(session.parseOptions(true).delimiter, QStringLiteral("||"));
+        QCOMPARE(session.leftDocument().columnCount(), 2);
+        QCOMPARE(left->count(), presets);
+    }
+
     void formatControlsApplyIndependentDelimiters()
     {
         QTemporaryDir directory;

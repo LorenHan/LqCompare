@@ -237,6 +237,8 @@ TableCompareView::TableCompareView(TableCompareSession *session, QWidget *parent
         m_delimiters[side] = new QComboBox(this);
         m_delimiters[side]->setObjectName(side == 0 ? "leftTableDelimiter" : "rightTableDelimiter");
         m_delimiters[side]->setEditable(true);
+        // 回车不应把字面分隔符插入为缺少预设数据的新项。
+        m_delimiters[side]->setInsertPolicy(QComboBox::NoInsert);
         m_delimiters[side]->addItem(tr("Auto delimiter"), QString());
         m_delimiters[side]->addItem(tr("Comma ,"), QStringLiteral(","));
         m_delimiters[side]->addItem(tr("Tab \\t"), QStringLiteral("\t"));
