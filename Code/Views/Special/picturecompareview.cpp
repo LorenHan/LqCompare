@@ -446,9 +446,25 @@ void PictureCompareView::focusDifference(int index)
         maxY = qMin(maxY, m_rightScroll->verticalScrollBar()->maximum());
     }
     x = qMin(x, maxX); y = qMin(y, maxY);
+    // 能共用偏移时仍然同步；窄窗格若看不到边缘差异，仅调整它自己的偏移。
+    const auto reveal = [](QScrollBar *bar, int viewport, int start, int end, int shared) {
+        const int minimum = qMax(bar->minimum(), end - viewport);
+        const int maximum = qMin(bar->maximum(), start);
+        bar->setValue(minimum <= maximum ? qBound(minimum, shared, maximum) : shared);
+    };
+    const int left = int(std::floor(bounds.x() * zoom));
+    const int top = int(std::floor(bounds.y() * zoom));
+    const int right = int(std::ceil((bounds.x() + bounds.width()) * zoom));
+    const int bottom = int(std::ceil((bounds.y() + bounds.height()) * zoom));
     m_syncing = true;
     for (auto *scroll : {m_leftScroll, m_rightScroll, m_compositeScroll}) {
-        scroll->horizontalScrollBar()->setValue(x); scroll->verticalScrollBar()->setValue(y);
+        if (paired && scroll != m_compositeScroll) {
+            reveal(scroll->horizontalScrollBar(), scroll->viewport()->width(), left, right, x);
+            reveal(scroll->verticalScrollBar(), scroll->viewport()->height(), top, bottom, y);
+        } else {
+            scroll->horizontalScrollBar()->setValue(x);
+            scroll->verticalScrollBar()->setValue(y);
+        }
     }
     m_syncing = false;
 }

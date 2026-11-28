@@ -64,6 +64,8 @@ private slots:
     void settingsRecompute();
     void viewModesZoomAndSync();
     void viewFitUsesNarrowerPane();
+    void viewNextRevealsEdgeInBothPanes_data();
+    void viewNextRevealsEdgeInBothPanes();
     void viewOpenError();
 };
 
@@ -397,6 +399,61 @@ void SpecialPictureTests::viewFitUsesNarrowerPane()
     QTRY_COMPARE(rightScroll->horizontalScrollBar()->maximum(), 0);
     QCOMPARE(leftScroll->horizontalScrollBar()->maximum(), 0);
     QVERIFY(view->zoomFactor() > 0.01);
+}
+
+void SpecialPictureTests::viewNextRevealsEdgeInBothPanes_data()
+{
+    QTest::addColumn<int>("narrowSide");
+    QTest::newRow("narrow left") << 0;
+    QTest::newRow("narrow right") << 1;
+    QTest::newRow("equal panes") << -1;
+}
+
+void SpecialPictureTests::viewNextRevealsEdgeInBothPanes()
+{
+    QFETCH(int, narrowSide);
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const auto leftPath = dir.filePath("left.png"), rightPath = dir.filePath("right.png");
+    QImage a = solid({900, 400}, qRgb(30, 110, 180));
+    QImage b = a;
+    for (int y = 50; y < 62; ++y) {
+        for (int x = 40; x < 52; ++x) b.setPixel(x, y, qRgb(240, 20, 0));
+        for (int x = 880; x < 892; ++x) b.setPixel(x, y, qRgb(240, 20, 0));
+    }
+    QVERIFY(a.save(leftPath)); QVERIFY(b.save(rightPath));
+    PictureCompareSession session(leftPath, rightPath);
+    QVERIFY(session.open());
+    QCOMPARE(session.comparison().regions.size(), 2);
+    std::unique_ptr<PictureCompareView> view(qobject_cast<PictureCompareView *>(session.createWidget()));
+    QVERIFY(view);
+    view->resize(1080, 700); view->show();
+    auto *left = view->findChild<QScrollArea *>("pictureLeftScroll");
+    auto *right = view->findChild<QScrollArea *>("pictureRightScroll");
+    auto *splitter = view->findChild<QSplitter *>();
+    auto *next = view->findChild<QPushButton *>("pictureNextDifference");
+    QVERIFY(left && right && splitter && next);
+    splitter->setSizes(narrowSide < 0 ? QList<int>{485, 485}
+                                     : narrowSide == 0 ? QList<int>{220, 750} : QList<int>{750, 220});
+    if (narrowSide >= 0) {
+        auto *narrow = narrowSide == 0 ? left : right;
+        auto *wide = narrowSide == 0 ? right : left;
+        QTRY_VERIFY(wide->viewport()->width() > narrow->viewport()->width() + 100);
+    }
+    view->setZoomFactor(1.0);
+    QCOMPARE(session.currentDifference(), 0);
+    QVERIFY(next->isEnabled());
+    next->click();
+    QCOMPARE(session.currentDifference(), 1);
+    QCOMPARE(view->zoomFactor(), 1.0);
+    const QRect bounds = session.comparison().regions.at(1).bounds;
+    QCOMPARE(bounds.left(), 880);
+    for (auto *scroll : {left, right}) {
+        const QRect inViewport(scroll->widget()->mapTo(scroll->viewport(), bounds.topLeft()), bounds.size());
+        QVERIFY2(scroll->viewport()->rect().contains(inViewport), qPrintable(scroll->objectName()));
+    }
+    if (narrowSide < 0)
+        QCOMPARE(left->horizontalScrollBar()->value(), right->horizontalScrollBar()->value());
 }
 
 void SpecialPictureTests::viewOpenError()
