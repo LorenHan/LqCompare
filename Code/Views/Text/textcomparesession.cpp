@@ -188,6 +188,12 @@ void TextCompareSession::recompute(bool ruleRefresh)
         m_currentDifference = m_differenceRuns.isEmpty() ? -1
             : qBound(0, m_currentDifference, m_differenceRuns.size() - 1);
     }
+    refreshComparisonState();
+}
+
+void TextCompareSession::refreshComparisonState()
+{
+    // 只改保存状态时复用现有比较结果，不会隐式选中另一处差异。
     setDirty(m_left.isModified() || m_right.isModified());
     emit comparisonChanged();
     updateStatus();
@@ -277,11 +283,8 @@ void TextCompareSession::setBomSavePolicy(bool left, Text::BomSavePolicy policy)
     if (left) m_leftBomSavePolicy = policy;
     else m_rightBomSavePolicy = policy;
     (left ? m_left : m_right).setBomSavePolicy(policy);
-    // 保存策略不影响比较结论，但它**影响 `Document::isModified()`**：把原文件带 BOM
-    // 的一侧设成「不写入 BOM」会让 `bytes()` 与原始字节不同，于是这一侧立刻变成
-    // 「有未保存修改」。所以必须走一次 `recompute()` 把脏标记与状态栏一起刷新——
-    // 漏了它，界面上的 Save 按钮会一直是灰的，用户改完策略反而存不下去。
-    recompute();
+    // BOM 保存策略只影响待写字节；刷新脏标记和界面即可，不重新选择合并目标。
+    refreshComparisonState();
 }
 
 Text::BomSavePolicy TextCompareSession::bomSavePolicy(bool left) const
@@ -307,7 +310,7 @@ bool TextCompareSession::saveSide(bool left, QString *error)
     Text::Document &document = left ? m_left : m_right;
     if (!document.isModified()) { if (error) error->clear(); return true; }
     if (!document.save(error)) return false;
-    recompute();
+    refreshComparisonState();
     return true;
 }
 
@@ -323,7 +326,7 @@ bool TextCompareSession::saveSideAs(bool left, const QString &path, bool overwri
     if (left) m_leftPath = document.path(); else m_rightPath = document.path();
     updateTitle();
     emit pathsChanged();
-    recompute();
+    refreshComparisonState();
     return true;
 }
 

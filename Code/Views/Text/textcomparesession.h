@@ -125,6 +125,7 @@ private:
     bool loadPair(const QString &left, const QString &right, QString *error);
     void recompute(bool ruleRefresh = false);
     int adjacentDifferenceAtAnchor(bool backward) const;
+    void refreshComparisonState();
     void updateStatus();
     void updateTitle();
     struct BufferState {

@@ -113,6 +113,55 @@ private slots:
         QVERIFY(copyRight->isEnabled());
     }
 
+    void bomSaveAndSaveKeepClearedMergeTarget()
+    {
+        QTemporaryDir dir;
+        const QString left = dir.filePath("left.txt"), right = dir.filePath("right.txt");
+        writeFile(left, "TITLE\nanchor\nleft-only\n");
+        const QByteArray body("Title\nanchor\nright-only\n");
+        const QByteArray withBom = QByteArray::fromHex("efbbbf") + body;
+        writeFile(right, withBom);
+        TextCompareSession session(left, right);
+        QVERIFY(session.open());
+        QScopedPointer<QWidget> widget(session.createWidget());
+        auto *copyRight = widget->findChild<QPushButton *>("copyToRight");
+        auto *saveRight = widget->findChild<QPushButton *>("saveRight");
+        auto *bomSave = widget->findChild<QComboBox *>("bomSaveRight");
+        QVERIFY(copyRight && saveRight && bomSave);
+        QCOMPARE(session.differenceCount(), 2);
+        session.firstDifference();
+        auto options = session.comparisonOptions();
+        options.ignoreCase = true;
+        session.setComparisonOptions(options);
+        QCOMPARE(session.differenceCount(), 1);
+        QCOMPARE(session.currentDifference(), -1);
+        QVERIFY(!copyRight->isEnabled());
+        const int never = Text::availableBomSavePolicies().indexOf(Text::BomSavePolicy::NeverWrite);
+        QVERIFY(never >= 0);
+        bomSave->setCurrentIndex(never);
+        QVERIFY(saveRight->isEnabled());
+        QCOMPARE(readFile(right), withBom);
+        QCOMPARE(session.currentDifference(), -1);
+        QVERIFY(!copyRight->isEnabled());
+        QVERIFY(!session.copyDifference(true));
+        saveRight->click();
+        QCOMPARE(readFile(right), body);
+        QVERIFY(!saveRight->isEnabled());
+        QCOMPARE(session.currentDifference(), -1);
+        QVERIFY(!copyRight->isEnabled());
+        const QString savedAs = dir.filePath("output.txt");
+        QVERIFY(session.saveSideAs(false, savedAs, false));
+        QCOMPARE(session.rightPath(), savedAs);
+        QCOMPARE(readFile(savedAs), body);
+        QCOMPARE(session.currentDifference(), -1);
+        QVERIFY(!copyRight->isEnabled());
+        session.firstDifference();
+        QVERIFY(copyRight->isEnabled());
+        copyRight->click();
+        QCOMPARE(session.rightDocument().lines().at(2).text, QStringLiteral("left-only"));
+        QCOMPARE(readFile(right), body);
+    }
+
     void emptySessionAndRealFiles()
     {
         TextCompareSession session;
