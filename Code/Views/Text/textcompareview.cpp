@@ -598,6 +598,8 @@ void TextCompareView::highlight()
 
 void TextCompareView::locate(int difference)
 {
+    // 规则刷新若取消合并目标，显式选中后立即恢复复制按钮。
+    refreshActions();
     if (m_selectingText) { highlight(); return; }
     const auto &result = m_session->comparison();
     if (difference < 0 || difference >= m_session->differenceCount()) return;

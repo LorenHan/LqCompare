@@ -70,6 +70,49 @@ int rowHeightOf(const QPlainTextEdit *pane, int blockNumber)
 class TextViewTests : public QObject {
     Q_OBJECT
 private slots:
+    void ruleRefreshRetainsExactMergeTarget()
+    {
+        QTemporaryDir dir;
+        const QString left = dir.filePath("left.txt"), right = dir.filePath("right.txt");
+        writeFile(left, "TITLE\nanchor-one\nleft-middle\nanchor-two\nleft-last\n");
+        const QByteArray original("Title\nanchor-one\nright-middle\nanchor-two\nright-last\n");
+        writeFile(right, original);
+        TextCompareSession session(left, right);
+        QVERIFY(session.open());
+        QScopedPointer<QWidget> widget(session.createWidget());
+        auto *copyRight = widget->findChild<QPushButton *>("copyToRight");
+        QVERIFY(copyRight);
+        const auto defaults = session.comparisonOptions();
+        auto ignored = defaults;
+        ignored.ignoreCase = true;
+        QCOMPARE(session.differenceCount(), 3);
+        session.selectDifference(1);
+        session.setComparisonOptions(ignored);
+        QCOMPARE(session.differenceCount(), 2);
+        const int retainedIndex = session.currentDifference();
+        QVERIFY(copyRight->isEnabled());
+        copyRight->click();
+        QCOMPARE(session.rightDocument().lines().at(2).text, QStringLiteral("left-middle"));
+        QCOMPARE(session.rightDocument().lines().at(4).text, QStringLiteral("right-last"));
+        QCOMPARE(readFile(right), original);
+        QCOMPARE(retainedIndex, 0);
+
+        session.undo();
+        session.setComparisonOptions(defaults);
+        session.firstDifference();
+        session.sessionSettings()->setValue(QStringLiteral("text.ignoreCase"), true);
+        QCOMPARE(session.currentDifference(), -1);
+        QVERIFY(!copyRight->isEnabled());
+        QVERIFY(session.statusText().contains(QStringLiteral("Select a difference")));
+        QVERIFY(!session.copyDifference(true));
+        QCOMPARE(session.rightDocument().lines().at(2).text, QStringLiteral("right-middle"));
+        session.setComparisonOptions(defaults);
+        QCOMPARE(session.currentDifference(), -1);
+        session.firstDifference();
+        QCOMPARE(session.currentDifference(), 0);
+        QVERIFY(copyRight->isEnabled());
+    }
+
     void emptySessionAndRealFiles()
     {
         TextCompareSession session;

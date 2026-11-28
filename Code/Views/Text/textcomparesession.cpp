@@ -5,6 +5,8 @@
 #include <QFileInfo>
 #include <QSignalBlocker>
 #include <algorithm>
+#include <array>
+#include <optional>
 
 namespace LqCompare {
 namespace {
@@ -12,6 +14,14 @@ bool reject(QString *error, const QString &message)
 {
     if (error) *error = message;
     return false;
+}
+using DifferenceRange = std::array<int, 4>;
+DifferenceRange sourceRange(const Text::Result &result, const Text::DifferenceRun &run)
+{
+    const auto &head = result.blocks.at(run.firstBlock);
+    const auto &tail = result.blocks.at(run.lastBlock);
+    return {head.leftStart, tail.leftStart + tail.leftCount,
+            head.rightStart, tail.rightStart + tail.rightCount};
 }
 }
 
@@ -50,7 +60,7 @@ TextCompareSession::TextCompareSession(const QString &left, const QString &right
                             QString::fromLatin1(Text::bomPolicyIdentifier(defaults.bomPolicy)))
                 .toString(),
             &m_options.bomPolicy);
-        if (state() == State::Open) recompute();
+        if (state() == State::Open) recompute(true);
     });
 }
 
@@ -143,6 +153,10 @@ void TextCompareSession::setComparisonOptions(const Text::CompareOptions &option
 
 void TextCompareSession::recompute(bool ruleRefresh)
 {
+    // 只改规则时用左右原文区间识别合并目标，不能沿用差异序号。
+    std::optional<DifferenceRange> selectedRange;
+    if (ruleRefresh && m_currentDifference >= 0 && m_currentDifference < m_differenceRuns.size())
+        selectedRange = sourceRange(m_result, m_differenceRuns.at(m_currentDifference));
     auto result = Text::compare(m_left.lines(), m_right.lines(), m_options);
     // 只有纯规则刷新、两侧行映射都没有变化时，窗格才仍保有原来的光标。
     const bool retainedAlignment = ruleRefresh && m_navigationAnchor >= 0
@@ -160,8 +174,20 @@ void TextCompareSession::recompute(bool ruleRefresh)
     // 如果原光标所在行现在属于差异，不让旧锚点覆盖当前的合并目标。
     if (m_navigationAnchor >= 0 && differenceIndexOfBlock(m_result.rows.at(m_navigationAnchor).block) >= 0)
         m_navigationAnchor = -1;
-    m_currentDifference = m_differenceRuns.isEmpty() ? -1
-        : qBound(0, m_currentDifference, m_differenceRuns.size() - 1);
+    if (ruleRefresh) {
+        // 原区间已被忽略、拆分或合并时取消选择，不让复制命令改到另一处。
+        m_currentDifference = -1;
+        if (selectedRange) {
+            for (int i = 0; i < m_differenceRuns.size(); ++i) {
+                if (sourceRange(m_result, m_differenceRuns.at(i)) != *selectedRange) continue;
+                if (m_currentDifference >= 0) { m_currentDifference = -1; break; }
+                m_currentDifference = i;
+            }
+        }
+    } else {
+        m_currentDifference = m_differenceRuns.isEmpty() ? -1
+            : qBound(0, m_currentDifference, m_differenceRuns.size() - 1);
+    }
     setDirty(m_left.isModified() || m_right.isModified());
     emit comparisonChanged();
     updateStatus();
@@ -194,6 +220,8 @@ void TextCompareSession::updateStatus()
         .arg(m_differenceRuns.size()).arg(m_result.ignoredBlocks)
         .arg(QString::fromLatin1(m_left.codecName()), m_left.eolDescription(),
              QString::fromLatin1(m_right.codecName()), m_right.eolDescription());
+    if (m_currentDifference < 0 && !m_differenceRuns.isEmpty())
+        status += tr(" • Select a difference before copying");
     if (m_options.ignoreEol) status += tr(" • Line endings ignored");
     if (m_options.ignoreFinalNewline) status += tr(" • Final newline ignored");
     // BOM 这一维的结论（TXT-015 第 2 条）。原来这里写死的是一句
