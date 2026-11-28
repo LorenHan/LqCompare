@@ -462,6 +462,11 @@ private slots:
         QVERIFY(left && right && apply);
         QCOMPARE(left->currentText(), literal.delimiter);
         QCOMPARE(right->currentText(), literal.delimiter);
+        widget->show();
+        QVERIFY(QTest::qWaitForWindowExposed(widget.data()));
+        left->lineEdit()->setFocus();
+        QTest::keyClick(left->lineEdit(), Qt::Key_Return);
+        apply->setFocus();
         apply->click();
         QCOMPARE(session.parseOptions(true).delimiter, literal.delimiter);
         QCOMPARE(session.parseOptions(false).delimiter, literal.delimiter);

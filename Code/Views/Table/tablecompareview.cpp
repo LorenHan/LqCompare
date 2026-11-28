@@ -111,22 +111,37 @@ bool differs(Table::CellStatus status)
     return status == Table::CellStatus::Different || status == Table::CellStatus::LeftOnly
         || status == Table::CellStatus::RightOnly;
 }
+class DelimiterPresetDelegate : public QStyledItemDelegate {
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+
+protected:
+    void initStyleOption(QStyleOptionViewItem *option, const QModelIndex &index) const override
+    {
+        QStyledItemDelegate::initStyleOption(option, index);
+        option->text = index.data(Qt::AccessibleTextRole).toString();
+        option->features |= QStyleOptionViewItem::HasDisplay;
+    }
+};
+
+void addDelimiterPreset(QComboBox *combo, const QString &caption, const QString &value)
+{
+    // 只有下拉列表显示说明；编辑框和 Qt 的匹配逻辑都使用分隔符本身。
+    combo->addItem(value == QStringLiteral("\t") ? QStringLiteral("\\t") : value, value);
+    combo->setItemData(combo->count() - 1, caption, Qt::AccessibleTextRole);
+}
+
 QString delimiterValue(QComboBox *combo)
 {
-    if (combo->currentIndex() >= 0 && combo->currentText() == combo->itemText(combo->currentIndex()))
-        return combo->currentData().toString();
-    return combo->currentText() == QStringLiteral("\\t") ? QStringLiteral("\t") : combo->currentText();
+    const QString text = combo->currentText();
+    return text == QStringLiteral("\\t") ? QStringLiteral("\t") : text;
 }
 void setDelimiter(QComboBox *combo, const QString &value)
 {
     const int index = combo->findData(value);
-    if (index >= 0) {
-        combo->setCurrentIndex(index);
-    } else {
-        // 字面值即使与某个预设的显示名称相同，也不应该读取预设的数据。
-        combo->setCurrentIndex(-1);
+    combo->setCurrentIndex(index);
+    if (index < 0)
         combo->setEditText(value);
-    }
 }
 }
 
@@ -239,11 +254,13 @@ TableCompareView::TableCompareView(TableCompareSession *session, QWidget *parent
         m_delimiters[side]->setEditable(true);
         // 回车不应把字面分隔符插入为缺少预设数据的新项。
         m_delimiters[side]->setInsertPolicy(QComboBox::NoInsert);
-        m_delimiters[side]->addItem(tr("Auto delimiter"), QString());
-        m_delimiters[side]->addItem(tr("Comma ,"), QStringLiteral(","));
-        m_delimiters[side]->addItem(tr("Tab \\t"), QStringLiteral("\t"));
-        m_delimiters[side]->addItem(tr("Semicolon ;"), QStringLiteral(";"));
-        m_delimiters[side]->addItem(tr("Pipe |"), QStringLiteral("|"));
+        m_delimiters[side]->setItemDelegate(new DelimiterPresetDelegate(m_delimiters[side]));
+        m_delimiters[side]->lineEdit()->setPlaceholderText(tr("Auto delimiter"));
+        addDelimiterPreset(m_delimiters[side], tr("Auto delimiter"), QString());
+        addDelimiterPreset(m_delimiters[side], tr("Comma ,"), QStringLiteral(","));
+        addDelimiterPreset(m_delimiters[side], tr("Tab \\t"), QStringLiteral("\t"));
+        addDelimiterPreset(m_delimiters[side], tr("Semicolon ;"), QStringLiteral(";"));
+        addDelimiterPreset(m_delimiters[side], tr("Pipe |"), QStringLiteral("|"));
         m_delimiters[side]->setToolTip(tr("Choose a separator or type a literal custom separator."));
         sources->addWidget(m_delimiters[side], side, 3);
         m_encodings[side] = new QComboBox(this);
