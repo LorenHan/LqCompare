@@ -520,6 +520,31 @@ private slots:
         QCOMPARE(pathsChanged.count(), 1);
     }
 
+    void successfulHexReloadPreservesOrClampsOffset()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto left = directory.filePath(QStringLiteral("left.bin"));
+        const auto right = directory.filePath(QStringLiteral("right.bin"));
+        writeFile(left, "abcdef");
+        writeFile(right, "ABCDEF");
+        LqCompare::HexCompareSession session(left, right);
+        QVERIFY(session.open());
+        QVERIFY(session.jumpToOffset(qint64(4)));
+        writeFile(left, "abcdeg");
+        QVERIFY(session.reload());
+        QCOMPARE(session.currentOffset(), qint64(4));
+        QCOMPARE(session.comparison().read(true, 0, 6), QByteArray("abcdeg"));
+
+        writeFile(left, "ab");
+        writeFile(right, "ABC");
+        QVERIFY(session.reload());
+        QCOMPARE(session.currentOffset(), qint64(2));
+        QCOMPARE(session.comparison().extent(), qint64(3));
+        QVERIFY(session.setPaths(left, right));
+        QCOMPARE(session.currentOffset(), qint64(0));
+    }
+
     void sessionOffsetBoundariesAndDifferenceNavigation()
     {
         QTemporaryDir directory;

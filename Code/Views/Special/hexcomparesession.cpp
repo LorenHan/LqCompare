@@ -34,7 +34,7 @@ bool HexCompareSession::setPaths(const QString &left, const QString &right, QStr
     if (error) error->clear();
     return true;
 }
-bool HexCompareSession::loadPair(const QString &left, const QString &right, QString *error)
+bool HexCompareSession::loadPair(const QString &left, const QString &right, QString *error, bool keepOffset)
 {
     cancelSearch();
     if (!m_comparison.load(left, right, error)) return false;
@@ -42,7 +42,8 @@ bool HexCompareSession::loadPair(const QString &left, const QString &right, QStr
     m_searchResult.state = Hex::SearchState::NotFound;
     emit searchChanged();
     m_leftPath = m_comparison.path(true); m_rightPath = m_comparison.path(false);
-    m_offset = 0;
+    // 刷新同一对文件保留字节位置；被截短时退到最后一个有效字节。
+    m_offset = keepOffset ? qMin(m_offset, qMax<qint64>(0, m_comparison.extent() - 1)) : 0;
     updateTitle();
     setDirty(false);
     emit pathsChanged();
@@ -61,7 +62,11 @@ bool HexCompareSession::doOpen(QString *error)
     }
     return loadPair(m_leftPath, m_rightPath, error);
 }
-bool HexCompareSession::doReload(QString *error) { return doOpen(error); }
+bool HexCompareSession::doReload(QString *error)
+{
+    if (m_leftPath.isEmpty() && m_rightPath.isEmpty()) return doOpen(error);
+    return loadPair(m_leftPath, m_rightPath, error, true);
+}
 void HexCompareSession::doClose()
 {
     cancelSearch();

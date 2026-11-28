@@ -56,7 +56,7 @@ protected:
     void doClose() override;
     bool canSaveNow() const override { return false; }
 private:
-    bool loadPair(const QString &left, const QString &right, QString *error);
+    bool loadPair(const QString &left, const QString &right, QString *error, bool keepOffset = false);
     void locate(const Hex::Difference &difference);
     void updateStatus();
     void updateTitle();
