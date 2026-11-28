@@ -358,8 +358,13 @@ void PictureCompareView::fitToWindow()
 {
     if (!m_session || m_session->comparison().canvasSize.isEmpty()) return;
     const QSize size = m_session->comparison().canvasSize;
-    const QSize available = (m_stack->currentIndex() == 0 ? m_leftScroll : m_compositeScroll)->viewport()->size();
-    setZoomFactor(qMin(double(available.width()) / size.width(), double(available.height()) / size.height()));
+    const bool paired = m_stack->currentIndex() == 0;
+    // 分隔条可让左右窗格宽度不同；缩放必须放得下两侧，且无需给将隐藏的滚动条预留空间。
+    const QSize available = paired
+        ? m_leftScroll->maximumViewportSize().boundedTo(m_rightScroll->maximumViewportSize())
+        : m_compositeScroll->maximumViewportSize();
+    const double fit = qMin(double(available.width()) / size.width(), double(available.height()) / size.height());
+    setZoomFactor(std::floor(fit * 1000.0) / 1000.0);
 }
 
 void PictureCompareView::refresh()

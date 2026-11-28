@@ -9,6 +9,7 @@
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSpinBox>
+#include <QSplitter>
 #include <QTemporaryDir>
 #include <QtEndian>
 
@@ -62,6 +63,7 @@ private slots:
     void emptySessionAndPathSelection();
     void settingsRecompute();
     void viewModesZoomAndSync();
+    void viewFitUsesNarrowerPane();
     void viewOpenError();
 };
 
@@ -371,6 +373,30 @@ void SpecialPictureTests::viewModesZoomAndSync()
     const QPixmap screenshot = view->grab();
     QVERIFY(!screenshot.isNull());
     QVERIFY(screenshot.save(screenshotPath(QStringLiteral("ui"))));
+}
+
+void SpecialPictureTests::viewFitUsesNarrowerPane()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString left = dir.filePath(QStringLiteral("left.png")), right = dir.filePath(QStringLiteral("right.png"));
+    const QImage image = solid({900, 400}, qRgba(30, 110, 180, 255));
+    QVERIFY(image.save(left)); QVERIFY(image.save(right));
+    PictureCompareSession session(left, right);
+    QVERIFY(session.open());
+    std::unique_ptr<PictureCompareView> view(qobject_cast<PictureCompareView *>(session.createWidget()));
+    QVERIFY(view);
+    view->resize(1080, 700); view->show();
+    auto *leftScroll = view->findChild<QScrollArea *>(QStringLiteral("pictureLeftScroll"));
+    auto *rightScroll = view->findChild<QScrollArea *>(QStringLiteral("pictureRightScroll"));
+    auto *splitter = view->findChild<QSplitter *>();
+    QVERIFY(leftScroll && rightScroll && splitter);
+    splitter->setSizes({750, 220});
+    QTRY_VERIFY(leftScroll->maximumViewportSize().width() > rightScroll->maximumViewportSize().width() + 100);
+    view->fitToWindow();
+    QTRY_COMPARE(rightScroll->horizontalScrollBar()->maximum(), 0);
+    QCOMPARE(leftScroll->horizontalScrollBar()->maximum(), 0);
+    QVERIFY(view->zoomFactor() > 0.01);
 }
 
 void SpecialPictureTests::viewOpenError()
