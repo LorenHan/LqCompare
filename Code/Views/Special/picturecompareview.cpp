@@ -326,14 +326,11 @@ PictureCompareView::PictureCompareView(PictureCompareSession *session, QWidget *
     });
     connect(session, &PictureCompareSession::comparisonChanged, this, &PictureCompareView::refresh);
     connect(session, &PictureCompareSession::currentDifferenceChanged, this, &PictureCompareView::focusDifference);
-    connect(session, &PictureCompareSession::pathsChanged, this, [this] {
-        if (!m_session) return;
-        m_leftPath->setText(m_session->leftPath()); m_rightPath->setText(m_session->rightPath());
-    });
+    connect(session, &PictureCompareSession::pathsChanged, this, [this] { syncAppliedPaths(); });
     connect(session, &CompareSession::statusTextChanged, m_status, &QLabel::setText);
     connect(session, &CompareSession::errorReported, this, [this](const SessionError &error) { m_status->setText(tr("Error: %1").arg(error.message)); });
     connect(session, &QObject::destroyed, this, [this] { setEnabled(false); });
-    m_leftPath->setText(session->leftPath()); m_rightPath->setText(session->rightPath());
+    syncAppliedPaths(true);
     m_legend->setText(tr("Checkerboard = transparent or missing pixels; orange solid / cyan dashed borders mark each original extent. Pixels outside a border are missing and always count as differences."));
     refresh();
 }
@@ -396,7 +393,24 @@ void PictureCompareView::openPaths()
     QString error;
     if (!m_session->setPaths(m_leftPath->text(), m_rightPath->text(), &error)
         || !m_session->open(&error)) m_status->setText(tr("Error: %1").arg(error));
-    else fitToWindow();
+    else {
+        syncAppliedPaths(true);
+        fitToWindow();
+    }
+}
+
+void PictureCompareView::syncAppliedPaths(bool explicitSubmit)
+{
+    if (!m_session) return;
+    const QString applied[] = {m_session->leftPath(), m_session->rightPath()};
+    QLineEdit *const fields[] = {m_leftPath, m_rightPath};
+    for (int side = 0; side < 2; ++side) {
+        // 重载或更新另一侧不覆盖草稿；主动比较成功后显示实际加载的路径。
+        if ((explicitSubmit || applied[side] != m_appliedPaths[side])
+            && fields[side]->text() != applied[side])
+            fields[side]->setText(applied[side]);
+        m_appliedPaths[side] = applied[side];
+    }
 }
 
 void PictureCompareView::updateOptions()

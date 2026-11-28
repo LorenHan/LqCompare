@@ -31,9 +31,11 @@ public slots:
 private:
     void refresh();
     void openPaths();
+    void syncAppliedPaths(bool explicitSubmit = false);
     void updateOptions();
     void updateNavigation(int index);
     QPointer<PictureCompareSession> m_session;
+    QString m_appliedPaths[2];
     QLineEdit *m_leftPath;
     QLineEdit *m_rightPath;
     QLabel *m_leftInfo;

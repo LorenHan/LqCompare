@@ -66,6 +66,7 @@ private slots:
     void viewFitUsesNarrowerPane();
     void viewNextRevealsEdgeInBothPanes_data();
     void viewNextRevealsEdgeInBothPanes();
+    void reloadKeepsDraftImagePathUntilOpen();
     void viewOpenError();
 };
 
@@ -454,6 +455,51 @@ void SpecialPictureTests::viewNextRevealsEdgeInBothPanes()
     }
     if (narrowSide < 0)
         QCOMPARE(left->horizontalScrollBar()->value(), right->horizontalScrollBar()->value());
+}
+
+void SpecialPictureTests::reloadKeepsDraftImagePathUntilOpen()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const auto left = dir.filePath(QStringLiteral("left.png"));
+    const auto right = dir.filePath(QStringLiteral("right.png"));
+    const auto draft = dir.filePath(QStringLiteral("draft.png"));
+    const QImage original = solid({8, 8}, qRgba(3, 5, 7, 255));
+    QVERIFY(original.save(left));
+    QVERIFY(original.save(right));
+    QVERIFY(solid({8, 8}, qRgba(9, 5, 7, 255)).save(draft));
+    PictureCompareSession session(left, right);
+    QVERIFY(session.open());
+    std::unique_ptr<QWidget> view(session.createWidget());
+    auto *edit = view->findChild<QLineEdit *>(QStringLiteral("pictureLeftPath"));
+    auto *rightEdit = view->findChild<QLineEdit *>(QStringLiteral("pictureRightPath"));
+    auto *open = view->findChild<QPushButton *>(QStringLiteral("pictureOpen"));
+    QVERIFY(edit && rightEdit && open);
+    edit->setText(draft);
+    QVERIFY(session.reload());
+    QCOMPARE(session.leftPath(), left);
+    QCOMPARE(edit->text(), draft);
+    QCOMPARE(session.comparison().differentPixels, qint64(0));
+
+    const auto missing = dir.filePath(QStringLiteral("missing.png"));
+    rightEdit->setText(missing);
+    open->click();
+    QCOMPARE(session.leftPath(), left);
+    QCOMPARE(session.rightPath(), right);
+    QCOMPARE(edit->text(), draft);
+    QCOMPARE(rightEdit->text(), missing);
+
+    rightEdit->setText(dir.filePath(QStringLiteral("./right.png")));
+    open->click();
+    QCOMPARE(session.leftPath(), draft);
+    QCOMPARE(edit->text(), draft);
+    QCOMPARE(rightEdit->text(), right);
+    QCOMPARE(session.comparison().differentPixels, qint64(64));
+
+    edit->setText(left);
+    QVERIFY(session.setPaths(draft, draft));
+    QCOMPARE(edit->text(), left);
+    QCOMPARE(rightEdit->text(), draft);
 }
 
 void SpecialPictureTests::viewOpenError()
