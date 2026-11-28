@@ -13,6 +13,8 @@ public:
     explicit HexCompareView(HexCompareSession *session, QWidget *parent = nullptr);
 private:
     void comparePaths();
+    void syncAppliedPaths(bool explicitSubmit = false);
+    QString m_appliedPaths[2];
     QString m_lastSearchSignature;
     QPointer<HexCompareSession> m_session;
     QLineEdit *m_leftPath, *m_rightPath, *m_offset;

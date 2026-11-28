@@ -545,6 +545,60 @@ private slots:
         QCOMPARE(session.currentOffset(), qint64(0));
     }
 
+    void hexViewReloadPreservesDraftPathsUntilCompare()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto left = directory.filePath(QStringLiteral("left.bin"));
+        const auto right = directory.filePath(QStringLiteral("right.bin"));
+        const auto draft = directory.filePath(QStringLiteral("draft.bin"));
+        const auto missing = directory.filePath(QStringLiteral("missing.bin"));
+        writeFile(left, "abcdef");
+        writeFile(right, "ABCDEF");
+        writeFile(draft, "UVWXYZ");
+        LqCompare::HexCompareSession session(left, right);
+        QVERIFY(session.open());
+        QWidget container;
+        QWidget *view = session.createWidget(&container);
+        QVERIFY(view);
+        auto *leftPath = view->findChild<QLineEdit *>(QStringLiteral("hexLeftPath"));
+        auto *rightPath = view->findChild<QLineEdit *>(QStringLiteral("hexRightPath"));
+        auto *compare = view->findChild<QPushButton *>(QStringLiteral("hexCompareButton"));
+        auto *error = view->findChild<QLabel *>(QStringLiteral("hexError"));
+        QVERIFY(leftPath && rightPath && compare && error);
+
+        QVERIFY(session.jumpToOffset(qint64(4)));
+        rightPath->setText(draft);
+        writeFile(right, "ABCXEF");
+        QVERIFY(session.reload());
+        QCOMPARE(session.rightPath(), right);
+        QCOMPARE(session.comparison().read(false, 0, 6), QByteArray("ABCXEF"));
+        QCOMPARE(session.currentOffset(), qint64(4));
+        QCOMPARE(rightPath->text(), draft);
+
+        leftPath->setText(missing);
+        compare->click();
+        QVERIFY(!error->text().isEmpty());
+        QCOMPARE(leftPath->text(), missing);
+        QCOMPARE(rightPath->text(), draft);
+        QCOMPARE(session.rightPath(), right);
+        QCOMPARE(session.currentOffset(), qint64(4));
+
+        leftPath->setText(directory.filePath(QStringLiteral("./left.bin")));
+        compare->click();
+        QVERIFY(error->text().isEmpty());
+        QCOMPARE(leftPath->text(), left);
+        QCOMPARE(rightPath->text(), draft);
+        QCOMPARE(session.rightPath(), draft);
+        QCOMPARE(session.comparison().read(false, 0, 6), QByteArray("UVWXYZ"));
+        QCOMPARE(session.currentOffset(), qint64(0));
+
+        rightPath->setText(right);
+        QVERIFY(session.setPaths(draft, draft));
+        QCOMPARE(leftPath->text(), draft);
+        QCOMPARE(rightPath->text(), right);
+    }
+
     void sessionOffsetBoundariesAndDifferenceNavigation()
     {
         QTemporaryDir directory;

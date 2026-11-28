@@ -183,6 +183,8 @@ HexCompareView::HexCompareView(HexCompareSession *session, QWidget *parent) : QW
     auto *layout = new QVBoxLayout(this);
     m_leftPath = new QLineEdit(session->leftPath(), this);
     m_rightPath = new QLineEdit(session->rightPath(), this);
+    m_appliedPaths[0] = session->leftPath();
+    m_appliedPaths[1] = session->rightPath();
     m_leftPath->setObjectName(QStringLiteral("hexLeftPath"));
     m_rightPath->setObjectName(QStringLiteral("hexRightPath"));
     const auto pathRow = [this, layout](const QString &label, QLineEdit *edit) {
@@ -347,7 +349,7 @@ HexCompareView::HexCompareView(HexCompareSession *session, QWidget *parent) : QW
     connect(m_right->verticalScrollBar(), &QScrollBar::valueChanged, m_left->verticalScrollBar(), &QScrollBar::setValue);
     auto *summary = new QLabel(session->statusText(), this); summary->setWordWrap(true); layout->addWidget(summary);
     connect(session, &CompareSession::statusTextChanged, summary, &QLabel::setText);
-    connect(session, &HexCompareSession::pathsChanged, this, [this] { m_leftPath->setText(m_session->leftPath()); m_rightPath->setText(m_session->rightPath()); });
+    connect(session, &HexCompareSession::pathsChanged, this, [this] { syncAppliedPaths(); });
     const auto updateAddress = [this, address](qint64 offset) {
         address->setText(tr("0x%1 = %2 bytes").arg(QString::number(offset, 16).toUpper()).arg(offset));
         m_offset->setText(QStringLiteral("0x%1").arg(QString::number(offset, 16).toUpper()));
@@ -362,8 +364,22 @@ void HexCompareView::comparePaths()
 {
     if (!m_session) return;
     QString error;
-    if (m_session->setPaths(m_leftPath->text(), m_rightPath->text(), &error) && m_session->state() != CompareSession::State::Open)
-        m_session->open(&error);
+    if (m_session->setPaths(m_leftPath->text(), m_rightPath->text(), &error)
+        && (m_session->state() == CompareSession::State::Open || m_session->open(&error)))
+        syncAppliedPaths(true);
     m_error->setText(error); m_error->setVisible(!error.isEmpty());
+}
+void HexCompareView::syncAppliedPaths(bool explicitSubmit)
+{
+    if (!m_session) return;
+    const QString applied[] = {m_session->leftPath(), m_session->rightPath()};
+    QLineEdit *const fields[] = {m_leftPath, m_rightPath};
+    for (int side = 0; side < 2; ++side) {
+        // 重新加载同一路径不覆盖草稿；主动比较成功后显示实际加载的路径。
+        if ((explicitSubmit || m_appliedPaths[side] != applied[side])
+            && fields[side]->text() != applied[side])
+            fields[side]->setText(applied[side]);
+        m_appliedPaths[side] = applied[side];
+    }
 }
 }
