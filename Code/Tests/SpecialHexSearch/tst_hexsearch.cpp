@@ -334,6 +334,43 @@ private slots:
         QVERIFY(!cursor.start(&fixture.comparison, pattern, options, &error));
     }
 
+    void searchingShortSideFromLongSideTailUsesShortSideEof_data()
+    {
+        QTest::addColumn<bool>("toolbar");
+        QTest::newRow("session API") << false;
+        QTest::newRow("toolbar without wrap") << true;
+    }
+
+    void searchingShortSideFromLongSideTailUsesShortSideEof()
+    {
+        Fixture fixture(QByteArray("xAB"), QByteArray("abcdefghijk"));
+        LqCompare::HexCompareSession session(fixture.left, fixture.right);
+        QVERIFY(session.open());
+        QVERIFY(session.jumpToOffset(qint64(8)));
+        QFETCH(bool, toolbar);
+        if (!toolbar) {
+            QString error;
+            QVERIFY2(session.findHex(QStringLiteral("41 42"), true, &error), qPrintable(error));
+            QTRY_COMPARE(session.searchResult().state, SearchState::Found);
+            QCOMPARE(session.searchResult().offset, qint64(1));
+            QVERIFY(!session.searchResult().wrapped);
+            return;
+        }
+
+        QScopedPointer<QWidget> view(session.createWidget());
+        auto *query = view->findChild<QComboBox *>(QStringLiteral("hexSearchQuery"));
+        auto *previous = view->findChild<QPushButton *>(QStringLiteral("hexFindPrevious"));
+        auto *wrap = view->findChild<QCheckBox *>(QStringLiteral("hexSearchWrap"));
+        QVERIFY(query && previous && wrap);
+        wrap->setChecked(false);
+        query->setEditText(QStringLiteral("AB"));
+        QVERIFY(session.jumpToOffset(qint64(8)));
+        previous->click();
+        QTRY_COMPARE_WITH_TIMEOUT(session.currentOffset(), qint64(1), 1500);
+        QCOMPARE(session.searchResult().state, SearchState::Found);
+        QVERIFY(!session.searchResult().wrapped);
+    }
+
     void randomizedMatchesIndependentOracle()
     {
         QRandomGenerator random(0x51484558U);

@@ -293,6 +293,8 @@ HexCompareView::HexCompareView(HexCompareSession *session, QWidget *parent) : QW
         if (signature == m_lastSearchSignature && m_session->searchResult().state == Hex::SearchState::Found &&
             m_session->currentOffset() == m_session->searchResult().offset)
             options.startOffset += backward ? -1 : 1;
+        // 所选一侧可能比另一侧短；保留搜索引擎接受的首尾哨兵。
+        options.startOffset = qBound<qint64>(-1, options.startOffset, m_session->comparison().size(options.left));
         if (!m_session->startSearch(pattern, options, &error)) { searchStatus->setText(error); return; }
         m_lastSearchSignature = signature;
         QStringList history = m_session->sessionSettings()->value(QStringLiteral("hex.searchHistory")).toStringList();

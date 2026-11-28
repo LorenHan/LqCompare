@@ -132,7 +132,8 @@ bool HexCompareSession::findText(const QString &text, bool backward, bool caseSe
     if (!Hex::textPattern(text, caseSensitive, false, &pattern, &error)) { reportError(error); return false; }
     Hex::SearchOptions options = m_searchOptions;
     options.backward = backward;
-    options.startOffset = m_offset;
+    // 两侧共享光标；较短一侧之后的位置用该侧的 EOF 哨兵表示。
+    options.startOffset = qMin(m_offset, m_comparison.size(options.left));
     if (!startSearch(pattern, options, &error)) { reportError(error); return false; }
     return true;
 }
@@ -142,7 +143,7 @@ bool HexCompareSession::findHex(const QString &text, bool backward, QString *err
     if (!Hex::parseHexPattern(text, &pattern, error)) return false;
     Hex::SearchOptions options = m_searchOptions;
     options.backward = backward;
-    options.startOffset = m_offset;
+    options.startOffset = qMin(m_offset, m_comparison.size(options.left));
     return startSearch(pattern, options, error);
 }
 void HexCompareSession::findText()
