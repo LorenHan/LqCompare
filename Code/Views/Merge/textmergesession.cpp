@@ -75,9 +75,13 @@ bool TextMergeSession::doOpen(QString *error)
     };
     if (!load(m_basePath, &base, "base") || !load(m_leftPath, &left, "left")
         || !load(m_rightPath, &right, "right")) return false;
-    Merge::OutputFile file;
-    if (!file.setPath(m_file.path().isEmpty() ? m_initialOutputPath : m_file.path(),
-                      {m_basePath, m_leftPath, m_rightPath}, error)) return false;
+    Merge::OutputFile file = m_file;
+    if (file.path().isEmpty()) {
+        if (!file.setPath(m_initialOutputPath, {m_basePath, m_leftPath, m_rightPath}, error)) return false;
+    } else {
+        // 重新读取源文件不代表同意覆盖外部修改过的输出文件。
+        file.markUnsaved();
+    }
     reportProgress(0, 2, tr("Comparing both sources with the base"));
     Merge::Result result = hasBase() ? Merge::merge(base.lines(), left.lines(), right.lines())
         : Merge::mergeWithoutBase(left.lines(), right.lines());

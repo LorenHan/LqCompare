@@ -60,6 +60,7 @@ private slots:
     void zeroWidthConflictAndMissingFinalNewline();
     void eolAndEncodingArePreserved();
     void externalChangeAndInputProtection();
+    void reloadDoesNotAcceptExternalOutputChange();
     void failedReloadPreservesResult();
     void twoWayMode();
     void invalidInputs();
@@ -257,6 +258,35 @@ void MergeViewTests::externalChangeAndInputProtection()
     QVERIFY(!s.setOutputPath(f.left,true,&error)); QCOMPARE(readFile(f.left),QByteArray("L\n"));
     QVERIFY(s.setOutputPath(f.directory.filePath("other.txt"),false,&error)); QVERIFY(s.save(&error));
     QCOMPARE(readFile(s.outputPath()),QByteArray("L\n"));
+}
+void MergeViewTests::reloadDoesNotAcceptExternalOutputChange()
+{
+    Fixture f; QVERIFY(f.write("b\n","L\n","b\n"));
+    TextMergeSession s(f.base,f.left,f.right,f.output);
+    QString error;
+    QVERIFY2(s.open(&error),qPrintable(error));
+    QVERIFY2(s.save(&error),qPrintable(error));
+    QVERIFY(s.hasSavedOutput());
+
+    QVERIFY(writeFile(f.left,"new left\n"));
+    QVERIFY2(s.reload(&error),qPrintable(error));
+    QVERIFY(!s.hasSavedOutput());
+    QVERIFY2(s.save(&error),qPrintable(error));
+    QCOMPARE(readFile(f.output),QByteArray("new left\n"));
+
+    QVERIFY(writeFile(f.output,"external output\n"));
+    QVERIFY(writeFile(f.left,"latest left\n"));
+    QVERIFY2(s.reload(&error),qPrintable(error));
+    QCOMPARE(s.outputText(),QString("latest left\n"));
+    QVERIFY(!s.save(&error));
+    QVERIFY(!error.isEmpty());
+    QCOMPARE(readFile(f.output),QByteArray("external output\n"));
+
+    const QString alternate = f.directory.filePath("alternate.txt");
+    QVERIFY2(s.setOutputPath(alternate,false,&error),qPrintable(error));
+    QVERIFY2(s.save(&error),qPrintable(error));
+    QCOMPARE(readFile(alternate),QByteArray("latest left\n"));
+    QCOMPARE(readFile(f.output),QByteArray("external output\n"));
 }
 void MergeViewTests::failedReloadPreservesResult()
 {

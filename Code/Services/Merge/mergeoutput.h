@@ -21,6 +21,7 @@ public:
     bool save(const QByteArray &bytes, QString *error = nullptr);
     bool checkUnchanged(QString *error = nullptr) const;
     bool hasSaved() const;
+    void markUnsaved() { m_hasSaved = false; }
 
 private:
     QString m_path;
