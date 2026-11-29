@@ -22,6 +22,8 @@
 #include <QDialogButtonBox>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileDialog>
+#include <QTranslator>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
@@ -1800,6 +1802,68 @@ private slots:
         QVERIFY(reopened);
         QCOMPARE(reopened->basePath(), secondBase);
         QCOMPARE(reopened->outputPath(), secondOutput);
+    }
+
+    void localizedTextReportFilterWritesPlainText()
+    {
+        class ReportTranslator final : public QTranslator {
+        public:
+            bool isEmpty() const override { return false; }
+            QString translate(const char *, const char *source, const char *, int) const override
+            {
+                if (qstrcmp(source, "HTML report (*.html);;Text report (*.txt)") == 0)
+                    return QStringLiteral("网页报表 (*.html);;纯文本报表 (*.txt)");
+                return {};
+            }
+        } translator;
+        struct Restore {
+            bool nativeDialogsDisabled;
+            QTranslator *translator;
+            ~Restore() {
+                QCoreApplication::removeTranslator(translator);
+                QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs, nativeDialogsDisabled);
+            }
+        } restore{QCoreApplication::testAttribute(Qt::AA_DontUseNativeDialogs), &translator};
+        QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+        QVERIFY(QCoreApplication::installTranslator(&translator));
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto left = directory.filePath("left.txt"), right = directory.filePath("right.txt");
+        const auto report = directory.filePath("report.txt");
+        writeFile(left, "before\n"); writeFile(right, "after\n");
+        MainWindow window;
+        QVERIFY(window.openComparison("text", left, right));
+
+        bool selected = false;
+        QTimer responder;
+        connect(&responder, &QTimer::timeout, &window, [&] {
+            auto *picker = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+            if (!picker) return;
+            responder.stop();
+            const auto filter = QStringLiteral("纯文本报表 (*.txt)");
+            if (!picker->nameFilters().contains(filter)) { picker->reject(); return; }
+            picker->selectNameFilter(filter);
+            picker->selectFile(report);
+            selected = true;
+            QMetaObject::invokeMethod(picker, "accept");
+        });
+        QTimer watchdog;
+        bool timedOut = false;
+        watchdog.setSingleShot(true);
+        connect(&watchdog, &QTimer::timeout, &window, [&] {
+            timedOut = true;
+            if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget()))
+                dialog->reject();
+        });
+        responder.start(10);
+        watchdog.start(10000);
+        QVERIFY(CommandRegistry::instance().trigger(QStringLiteral("report.file")));
+        QVERIFY(!timedOut);
+        QVERIFY(selected);
+        QVERIFY(QFileInfo::exists(report));
+        const auto output = readFile(report);
+        QVERIFY(output.contains("before"));
+        QVERIFY(!output.contains("<!doctype html>"));
     }
 
     void implementedCommandIconsRenderFromPackagedResources()

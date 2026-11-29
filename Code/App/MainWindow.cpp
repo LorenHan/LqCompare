@@ -1113,11 +1113,14 @@ void MainWindow::exportReport(bool clipboard)
         return;
     }
     QString selected;
-    const auto path=QFileDialog::getSaveFileName(this,tr("Export Report"),{},tr("HTML report (*.html);;Text report (*.txt)"),&selected);
+    const auto filters = tr("HTML report (*.html);;Text report (*.txt)");
+    const auto path=QFileDialog::getSaveFileName(this,tr("Export Report"),{},filters,&selected);
     if (path.isEmpty()) return;
     const auto source=documentFor(session);
     if (!Cli::isSafeOutputPath(path,{source.leftPath,source.rightPath,source.basePath,source.outputPath},&error)) { showError(error); return; }
-    options.format=selected.startsWith(QLatin1String("Text"))?Report::Format::PlainText:Report::Format::Html;
+    // 文件对话框返回本地化的筛选文字，不能按英文前缀判断。
+    options.format = selected == filters.section(QStringLiteral(";;"), 1, 1)
+        ? Report::Format::PlainText : Report::Format::Html;
     if (!Report::writeFile(path,model,options,&error,nullptr,{},true)) showError(error);
     else statusBar()->showMessage(tr("Report saved: %1").arg(path),5000);
 }
