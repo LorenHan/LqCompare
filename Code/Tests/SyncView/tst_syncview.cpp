@@ -146,6 +146,35 @@ private slots:
         QVERIFY(!dialog.executePlan());
         QVERIFY(!QFileInfo::exists(f.right + "/new.txt"));
     }
+    void prefilledExclusionKeepsSemicolonInLiteralPath()
+    {
+        Fixture f;
+        const QString path = QStringLiteral("keep;backup.txt");
+        writeFile(f.right + '/' + path, "untouched");
+        writeFile(f.right + "/ordinary.txt", "ordinary");
+        SyncPreviewDialog dialog;
+        Sync::Options options;
+        options.mode = Sync::Mode::Mirror;
+        options.excludedPaths = QStringList{path};
+        dialog.setOptions(options);
+        dialog.setDirectories(f.left, f.right);
+        QVERIFY(dialog.startPreview());
+        QTRY_VERIFY(!dialog.isBusy());
+        QVERIFY(dialog.hasValidPlan());
+        QCOMPARE(dialog.options().excludedPaths, (QStringList{path}));
+        const auto plan = dialog.currentPlan();
+        bool protectedPath = false;
+        for (const auto &item : plan.items) {
+            if (item.relativePath != path) continue;
+            QCOMPARE(item.action, Sync::Action::Skip);
+            QVERIFY(!item.selected);
+            protectedPath = true;
+        }
+        QVERIFY(protectedPath);
+        QCOMPARE(Sync::summarize(plan).deletions, 1);
+        QCOMPARE(readFile(f.right + '/' + path), QByteArray("untouched"));
+    }
+
     void twoWayConflictsCannotBeSelected()
     {
         Fixture f; writeFile(f.left + "/conflict.txt", "left"); writeFile(f.right + "/conflict.txt", "right");

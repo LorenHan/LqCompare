@@ -671,8 +671,12 @@ Sync::Options SyncPreviewDialog::options() const
     value.mode = Sync::Mode(d->mode->currentData().toInt());
     value.direction = Sync::Direction(d->direction->currentData().toInt());
     value.deletion = Sync::Deletion(d->deletion->currentData().toInt());
-    value.excludedPaths = d->excluded->text().split(';', Qt::SkipEmptyParts);
-    for (auto &path : value.excludedPaths) path = path.trimmed();
+    // 未编辑的预填列表必须按原样执行，不能把合法路径中的分号拆成多个范围。
+    const auto excluded = d->excluded->text();
+    if (excluded != value.excludedPaths.join(';')) {
+        value.excludedPaths = excluded.split(';', Qt::SkipEmptyParts);
+        for (auto &path : value.excludedPaths) path = path.trimmed();
+    }
     return value;
 }
 void SyncPreviewDialog::setBaseline(const Sync::Baseline &baseline)
