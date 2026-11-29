@@ -85,6 +85,24 @@ Block sourceBlock(const QVector<Text::Line> &base, int baseStart, int baseCount,
     return block;
 }
 
+Block joinAsConflict(const QVector<Block> &prefix, int first, const Block &last)
+{
+    Block combined = prefix[first];
+    auto appendSources = [&](const Block &part) {
+        combined.baseCount += part.baseCount;
+        combined.leftCount += part.leftCount;
+        combined.rightCount += part.rightCount;
+        combined.base += part.base;
+        combined.left += part.left;
+        combined.right += part.right;
+    };
+    for (int i = first + 1; i < prefix.size(); ++i) appendSources(prefix[i]);
+    appendSources(last);
+    combined.kind = Kind::Conflict;
+    combined.output = combined.base;
+    return combined;
+}
+
 void protectUnterminatedBoundaries(Result *result)
 {
     auto unterminated = [](const Block &block) {
@@ -106,23 +124,30 @@ void protectUnterminatedBoundaries(Result *result)
             while (previous >= 0 && safe[previous].output.isEmpty()
                    && !unterminated(safe[previous])) --previous;
             if (previous >= 0 && unterminated(safe[previous])) {
-                Block combined = safe[previous];
-                auto appendSources = [&](const Block &part) {
-                    combined.baseCount += part.baseCount;
-                    combined.leftCount += part.leftCount;
-                    combined.rightCount += part.rightCount;
-                    combined.base += part.base;
-                    combined.left += part.left;
-                    combined.right += part.right;
-                };
-                for (int i = previous + 1; i < safe.size(); ++i) appendSources(safe[i]);
-                appendSources(block);
-                combined.kind = Kind::Conflict;
-                combined.output = combined.base;
+                const Block combined = joinAsConflict(safe, previous, block);
                 safe.resize(previous);
                 safe.append(combined);
                 continue;
             }
+        }
+        safe.append(block);
+    }
+    result->blocks = safe;
+}
+
+void protectMixedEolBoundaries(Result *result)
+{
+    QVector<Block> safe;
+    for (auto block : result->blocks) {
+        // CR 后接空 LF 行会变成一个 CRLF。只合并发生歧义的块，
+        // 初始显示连续的基线行，让读者选择左侧或右侧的原始字节。
+        while (!block.output.isEmpty() && block.output.first().eol == Text::Eol::LF
+               && block.output.first().text.isEmpty()) {
+            int previous = safe.size() - 1;
+            while (previous >= 0 && safe[previous].output.isEmpty()) --previous;
+            if (previous < 0 || safe[previous].output.last().eol != Text::Eol::CR) break;
+            block = joinAsConflict(safe, previous, block);
+            safe.resize(previous);
         }
         safe.append(block);
     }
@@ -225,6 +250,7 @@ Result merge(const QVector<Text::Line> &base, const QVector<Text::Line> &left,
     }
     unchangedThrough(base.size());
     protectUnterminatedBoundaries(&result);
+    protectMixedEolBoundaries(&result);
     return result;
 }
 

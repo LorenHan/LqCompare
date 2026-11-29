@@ -50,6 +50,7 @@ private slots:
     void choices_data();
     void choices();
     void mixedEolCombinedChoiceDoesNotDropBlankLine();
+    void adjacentMixedEolAutoMergeIsResolvable();
     void editsAndDecisionsShareUndo();
     void navigationSkipsResolved();
     void editAcrossBlocksKeepsRanges();
@@ -139,6 +140,29 @@ void MergeViewTests::mixedEolCombinedChoiceDoesNotDropBlankLine()
     verifyRanges(session);
     QVERIFY(session.save());
     QCOMPARE(readFile(f.output), QByteArray("left\r"));
+}
+
+void MergeViewTests::adjacentMixedEolAutoMergeIsResolvable()
+{
+    for (const auto choice : {Resolution::Left, Resolution::Right}) {
+        Fixture f;
+        QVERIFY(f.write("A\nB\nC\nD\n", "A\rB\nC\nleft-only\n", "A\n\nC\nD\n"));
+        TextMergeSession session(f.base, f.left, f.right, f.output);
+        QVERIFY(session.open());
+        QCOMPARE(session.unresolvedCount(), 1);
+        QCOMPARE(session.outputText(), QStringLiteral("A\nB\nC\nleft-only\n"));
+        verifyRanges(session);
+        QVERIFY(!session.save());
+        QVERIFY(!QFile::exists(f.output));
+
+        QVERIFY(session.resolveCurrent(choice));
+        verifyRanges(session);
+        QCOMPARE(session.unresolvedCount(), 0);
+        QVERIFY(session.save());
+        QCOMPARE(readFile(f.output), choice == Resolution::Left
+                 ? QByteArray("A\rB\nC\nleft-only\n")
+                 : QByteArray("A\n\nC\nleft-only\n"));
+    }
 }
 
 void MergeViewTests::editsAndDecisionsShareUndo()
