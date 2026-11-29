@@ -44,6 +44,53 @@ QString byteText(quint64 bytes)
     if (bytes < 1024 * 1024) return QString::number(double(bytes) / 1024, 'f', 1) + QStringLiteral(" KiB");
     return QString::number(double(bytes) / (1024 * 1024), 'f', 1) + QStringLiteral(" MiB");
 }
+QString formatExcludedPaths(const QStringList &paths)
+{
+    QStringList entries;
+    for (auto path : paths) {
+        if (path.isEmpty() || path.contains(';') || path.contains('"') || path != path.trimmed()) {
+            path.replace(QStringLiteral("\""), QStringLiteral("\"\""));
+            path = '"' + path + '"';
+        }
+        entries.append(path);
+    }
+    return entries.join(';');
+}
+
+bool parseExcludedPaths(const QString &text, QStringList *paths)
+{
+    QStringList parsed;
+    int pos = 0;
+    while (pos < text.size()) {
+        while (pos < text.size() && text.at(pos).isSpace()) ++pos;
+        if (pos == text.size()) break;
+        QString path;
+        if (text.at(pos) == '"') {
+            // 路径包含分号时加引号；路径内的双引号用两个双引号表示。
+            ++pos;
+            bool closed = false;
+            while (pos < text.size()) {
+                const QChar c = text.at(pos++);
+                if (c != '"') { path += c; continue; }
+                if (pos < text.size() && text.at(pos) == '"') {
+                    path += c;
+                    ++pos;
+                } else { closed = true; break; }
+            }
+            while (pos < text.size() && text.at(pos).isSpace()) ++pos;
+            if (!closed || path.isEmpty() || (pos < text.size() && text.at(pos) != ';')) return false;
+        } else {
+            const int start = pos;
+            while (pos < text.size() && text.at(pos) != ';') ++pos;
+            path = text.mid(start, pos - start).trimmed();
+        }
+        if (!path.isEmpty()) parsed.append(path);
+        if (pos < text.size()) ++pos;
+    }
+    *paths = parsed;
+    return true;
+}
+
 bool isDeletion(Sync::Action action)
 { return action == Sync::Action::DeleteLeft || action == Sync::Action::DeleteRight; }
 bool targetIsLeft(Sync::Action action)
@@ -173,6 +220,7 @@ public:
 
     void build();
     void invalidate();
+    Sync::Options readOptions(bool *exclusionsValid = nullptr) const;
     void updateControls();
     void updateSummary();
     void renderPlan();
@@ -230,6 +278,7 @@ void SyncPreviewDialog::Private::build()
     rules->addWidget(new QLabel(QStringLiteral("或"), q), 1, 2); rules->addWidget(deleteMiB, 1, 3);
     rules->addWidget(new QLabel(QStringLiteral("覆盖前备份 · 删除不可降级为永久删除"), q), 1, 4, 1, 2);
     excluded = new QLineEdit(q); excluded->setObjectName("syncExcludedPaths");
+    excluded->setToolTip(QStringLiteral("用分号分隔相对路径；文件名含分号时请加双引号，例如 \"keep;backup.txt\"。"));
     excluded->setPlaceholderText(QStringLiteral("相对路径，以分号分隔；这些子树在两侧均受保护"));
     rules->addWidget(new QLabel(QStringLiteral("排除子树"), q), 2, 0); rules->addWidget(excluded, 2, 1, 1, 5);
     layout->addLayout(rules);
@@ -662,23 +711,22 @@ void SyncPreviewDialog::setOptions(const Sync::Options &options)
     d->deletion->setCurrentIndex(d->deletion->findData(int(options.deletion)));
     d->deleteCount->setValue(options.deleteCountThreshold);
     d->deleteMiB->setValue(int(qMin<quint64>(options.deleteBytesThreshold / (1024 * 1024), std::numeric_limits<int>::max())));
-    d->excluded->setText(options.excludedPaths.join(';'));
+    d->excluded->setText(formatExcludedPaths(options.excludedPaths));
     d->updating = false; d->invalidate();
 }
-Sync::Options SyncPreviewDialog::options() const
+Sync::Options SyncPreviewDialog::Private::readOptions(bool *exclusionsValid) const
 {
-    auto value = d->baseOptions;
-    value.mode = Sync::Mode(d->mode->currentData().toInt());
-    value.direction = Sync::Direction(d->direction->currentData().toInt());
-    value.deletion = Sync::Deletion(d->deletion->currentData().toInt());
-    // 未编辑的预填列表必须按原样执行，不能把合法路径中的分号拆成多个范围。
-    const auto excluded = d->excluded->text();
-    if (excluded != value.excludedPaths.join(';')) {
-        value.excludedPaths = excluded.split(';', Qt::SkipEmptyParts);
-        for (auto &path : value.excludedPaths) path = path.trimmed();
-    }
+    auto value = baseOptions;
+    value.mode = Sync::Mode(mode->currentData().toInt());
+    value.direction = Sync::Direction(direction->currentData().toInt());
+    value.deletion = Sync::Deletion(deletion->currentData().toInt());
+    const bool valid = parseExcludedPaths(excluded->text(), &value.excludedPaths);
+    if (exclusionsValid) *exclusionsValid = valid;
+    // 外部读取未完成的输入时，不返回一份可能放宽删除范围的配置。
+    if (!valid) value.excludedPaths = QStringList{QString()};
     return value;
 }
+Sync::Options SyncPreviewDialog::options() const { return d->readOptions(); }
 void SyncPreviewDialog::setBaseline(const Sync::Baseline &baseline)
 {
     if (d->work != Private::Work::None && d->work != Private::Work::Preview) return;
@@ -713,11 +761,19 @@ bool SyncPreviewDialog::startPreview()
     if (d->left->text().trimmed().isEmpty() || d->right->text().trimmed().isEmpty()) {
         d->status->setText(QStringLiteral("请选择两个目录。")); return false;
     }
-    d->validPlan = false; d->previewGeneration = ++d->generation;
+    bool exclusionsValid = false;
+    const auto opts = d->readOptions(&exclusionsValid);
+    d->validPlan = false;
+    if (!exclusionsValid) {
+        d->status->setText(QStringLiteral("排除路径格式不正确：请检查双引号是否配对，再生成预演。"));
+        d->updateControls();
+        return false;
+    }
+    d->previewGeneration = ++d->generation;
     d->cancelled = std::make_shared<std::atomic_bool>(false);
     d->progress = std::make_shared<ProgressState>();
     const auto cancelled = d->cancelled; const auto progress = d->progress;
-    const auto left = d->left->text(), right = d->right->text(); const auto opts = options();
+    const auto left = d->left->text(), right = d->right->text();
     const auto baseline = d->baseline ? std::make_shared<Sync::Baseline>(*d->baseline) : std::shared_ptr<Sync::Baseline>();
     d->status->setText(QStringLiteral("正在扫描并生成预演，没有写入文件。"));
     d->setWork(Private::Work::Preview);

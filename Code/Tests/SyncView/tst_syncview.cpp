@@ -175,6 +175,53 @@ private slots:
         QCOMPARE(readFile(f.right + '/' + path), QByteArray("untouched"));
     }
 
+    void editedExclusionListKeepsLiteralPathsAndFailsClosed()
+    {
+        Fixture f;
+        const QString literal = QStringLiteral("keep;backup.txt");
+        const QString other = QStringLiteral("other.txt");
+        writeFile(f.right + '/' + literal, "untouched");
+        writeFile(f.right + '/' + other, "also untouched");
+        writeFile(f.right + "/ordinary.txt", "ordinary");
+        SyncPreviewDialog dialog;
+        Sync::Options options;
+        options.mode = Sync::Mode::Mirror;
+        options.excludedPaths = QStringList{literal};
+        dialog.setOptions(options);
+        dialog.setDirectories(f.left, f.right);
+        auto *field = dialog.findChild<QLineEdit *>(QStringLiteral("syncExcludedPaths"));
+        QVERIFY(field);
+        field->end(false);
+        field->insert(QStringLiteral(";other.txt"));
+        QVERIFY(dialog.startPreview());
+        QTRY_VERIFY(!dialog.isBusy());
+        QVERIFY(dialog.hasValidPlan());
+        auto actionFor = [&](const QString &path) {
+            for (const auto &item : dialog.currentPlan().items)
+                if (item.relativePath == path) return item.action;
+            return Sync::Action::Conflict;
+        };
+        QCOMPARE(actionFor(literal), Sync::Action::Skip);
+        QCOMPARE(actionFor(other), Sync::Action::Skip);
+        QCOMPARE(actionFor(QStringLiteral("ordinary.txt")), Sync::Action::DeleteRight);
+        QCOMPARE(Sync::summarize(dialog.currentPlan()).deletions, 1);
+
+        field->setText(QStringLiteral("other.txt"));
+        QVERIFY(dialog.startPreview());
+        QTRY_VERIFY(!dialog.isBusy());
+        QVERIFY(dialog.hasValidPlan());
+        QCOMPARE(actionFor(literal), Sync::Action::DeleteRight);
+        QCOMPARE(actionFor(other), Sync::Action::Skip);
+
+        field->setText(QStringLiteral("\"keep;backup.txt;other.txt"));
+        QVERIFY(!dialog.startPreview());
+        QVERIFY(!dialog.hasValidPlan());
+        QVERIFY(dialog.statusText().contains(QStringLiteral("双引号")));
+        QVERIFY(!dialog.executePlan());
+        QCOMPARE(readFile(f.right + '/' + literal), QByteArray("untouched"));
+        QCOMPARE(readFile(f.right + '/' + other), QByteArray("also untouched"));
+    }
+
     void twoWayConflictsCannotBeSelected()
     {
         Fixture f; writeFile(f.left + "/conflict.txt", "left"); writeFile(f.right + "/conflict.txt", "right");
