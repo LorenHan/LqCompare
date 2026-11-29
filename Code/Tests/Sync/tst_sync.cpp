@@ -82,6 +82,7 @@ private slots:
     void updateOnlyCopiesNewer();
     void mirrorCreatesBacksUpAndRestores();
     void mirrorUsesTrashAndDeletesChildrenFirst();
+    void exportedPlanKeepsOperationRowsUnambiguous();
     void explicitConfirmationAndSelectionBinding();
     void thresholdRequiresSecondConfirmation();
     void staleSameSizeSameTimeContentIsRejected();
@@ -153,6 +154,23 @@ void SyncTests::mirrorUsesTrashAndDeletesChildrenFirst() {
     QString error; QVERIFY2(executor.undoLastTrash(&error), qPrintable(error));
     QVERIFY(QFileInfo(f.r("extra")).isDir()); // truthful API: only latest batch restored.
 }
+void SyncTests::exportedPlanKeepsOperationRowsUnambiguous() {
+    Sync::Plan plan;
+    plan.leftRoot = QStringLiteral("/left\nroot");
+    plan.rightRoot = QStringLiteral("/right");
+    Sync::Item item;
+    item.relativePath = QStringLiteral("folder/name\twith\\literal\nand\rcontrol");
+    item.reason = QStringLiteral("reason\ncontinues");
+    plan.items.append(item);
+    const auto lines = Sync::exportPlanText(plan).split(QLatin1Char('\n'));
+    QCOMPARE(lines.size(), 6);
+    QCOMPARE(lines.first(), QStringLiteral("左：/left\\nroot"));
+    const auto fields = lines.at(4).split(QLatin1Char('\t'));
+    QCOMPARE(fields.size(), 4);
+    QCOMPARE(fields.at(2), QStringLiteral("folder/name\\twith\\\\literal\\nand\\rcontrol"));
+    QCOMPARE(fields.at(3), QStringLiteral("reason\\ncontinues"));
+}
+
 void SyncTests::explicitConfirmationAndSelectionBinding() {
     Fixture f; QVERIFY(put(f.l("file"), "content"));
     auto plan = Sync::preview(f.left, f.right, mirror());

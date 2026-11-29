@@ -366,9 +366,21 @@ QByteArray confirmationDigest(const Plan &plan) {
     return QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex();
 }
 QString exportPlanText(const Plan &plan) {
-    QString out = QStringLiteral("左：%1\n右：%2\n%3\n%4\n").arg(plan.leftRoot, plan.rightRoot, summarize(plan).text(), plan.warnings.join(QLatin1Char('\n')));
+    const auto field = [](QString value) {
+        // 保持每个操作独占一行；合法文件名里的制表符或换行不能伪装成另一个字段。
+        return value.replace(QLatin1Char('\\'), QStringLiteral("\\\\"))
+            .replace(QLatin1Char('\t'), QStringLiteral("\\t"))
+            .replace(QLatin1Char('\r'), QStringLiteral("\\r"))
+            .replace(QLatin1Char('\n'), QStringLiteral("\\n"));
+    };
+    QStringList warnings;
+    for (const auto &warning : plan.warnings)
+        warnings.append(field(warning));
+    QString out = QStringLiteral("左：%1\n右：%2\n%3\n%4\n")
+        .arg(field(plan.leftRoot), field(plan.rightRoot), summarize(plan).text(), warnings.join(QLatin1Char('\n')));
     for (const auto &item : plan.items)
-        out += QStringLiteral("%1\t%2\t%3\t%4\n").arg(item.selected ? QStringLiteral("[x]") : QStringLiteral("[ ]"), actionLabel(item.action), item.relativePath, item.reason);
+        out += QStringLiteral("%1\t%2\t%3\t%4\n").arg(item.selected ? QStringLiteral("[x]") : QStringLiteral("[ ]"),
+            actionLabel(item.action), field(item.relativePath), field(item.reason));
     return out;
 }
 
