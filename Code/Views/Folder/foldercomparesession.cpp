@@ -22,6 +22,15 @@ const QString bytesKey = QStringLiteral("folder.compareFirstBytes");
 const QString timestampsKey = QStringLiteral("folder.compareTimestamps");
 const QString toleranceKey = QStringLiteral("folder.timeToleranceMs");
 
+QString folderPathsError(const QString &left, const QString &right)
+{
+    for (const QString &path : {left, right}) {
+        if (path.isEmpty() || !QFileInfo(path).isDir())
+            return FolderCompareSession::tr("请选择存在的文件夹：%1").arg(path);
+    }
+    return {};
+}
+
 QString optionsError(const Folder::Options &options)
 {
     if (options.nameCaseSensitivity != Qt::CaseSensitive
@@ -247,7 +256,12 @@ QWidget *FolderCompareSession::createView(QWidget *parent)
     if (!statusText().isEmpty())
         view->setStatus(statusText());
     connect(view, &FolderCompareView::compareRequested, this, [this](const QString &left, const QString &right) {
-        QString error;
+        // 输入错误不能清掉已有结果；保留草稿，以便用户更正后重试。
+        QString error = folderPathsError(left, right);
+        if (!error.isEmpty()) {
+            updateStatus(error);
+            return;
+        }
         // An explicit Compare action can replace invalid restored settings with
         // the valid form. Ordinary open() must never silently erase bad input.
         if (!setComparisonOptions(this->view()->options(), &error)) {
@@ -305,12 +319,11 @@ bool FolderCompareSession::startScan(QString *error)
             *error = m_settingsError;
         return false;
     }
-    for (const QString &path : {m_leftPath, m_rightPath}) {
-        if (path.isEmpty() || !QFileInfo(path).isDir()) {
-            if (error)
-                *error = tr("请选择存在的文件夹：%1").arg(path);
-            return false;
-        }
+    const QString pathError = folderPathsError(m_leftPath, m_rightPath);
+    if (!pathError.isEmpty()) {
+        if (error)
+            *error = pathError;
+        return false;
     }
     const Folder::Options options = view() ? view()->options() : m_options;
     if (!setComparisonOptions(options, error))

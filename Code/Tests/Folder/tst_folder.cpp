@@ -1180,6 +1180,42 @@ private slots:
         QVERIFY(!view->isEnabled());
     }
 
+    void invalidFolderReplacementKeepsPreviouslyComparedResults()
+    {
+        Pair pair;
+        QVERIFY(writeFile(pair.left + "/stay.txt", "left"));
+        QVERIFY(writeFile(pair.right + "/stay.txt", "right"));
+        FolderCompareSession session(pair.left, pair.right);
+        std::unique_ptr<QWidget> widget(session.createWidget());
+        QSignalSpy finished(&session, &FolderCompareSession::scanFinished);
+        QVERIFY(session.open());
+        QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 5000);
+        auto *view = session.view();
+        QVERIFY(view);
+        auto *left = view->findChild<QLineEdit *>(QStringLiteral("folderLeftPath"));
+        QVERIFY(left);
+        const auto missing = pair.temp.filePath(QStringLiteral("missing"));
+        for (const QString &invalid : {missing, pair.left + QStringLiteral("/stay.txt")}) {
+            left->setText(invalid);
+            QTest::keyClick(left, Qt::Key_Return);
+            QCOMPARE(session.leftPath(), pair.left);
+            QCOMPARE(left->text(), invalid);
+            QVERIFY(findEntry(session.result(), "stay.txt"));
+            QVERIFY(indexNamed(view->leftTree()->model(), "stay.txt").isValid());
+            QVERIFY(session.statusText().contains(invalid));
+            QCOMPARE(finished.count(), 1);
+        }
+
+        const auto replacement = pair.temp.filePath(QStringLiteral("replacement"));
+        QVERIFY(QDir().mkpath(replacement));
+        QVERIFY(writeFile(replacement + "/new.txt", "new"));
+        left->setText(replacement);
+        QTest::keyClick(left, Qt::Key_Return);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 2, 5000);
+        QCOMPARE(session.leftPath(), replacement);
+        QVERIFY(findEntry(session.result(), "new.txt"));
+    }
+
     void unsubmittedPathEditsDoNotChangeSessionSource()
     {
         Pair pair;
