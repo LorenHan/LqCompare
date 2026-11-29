@@ -164,6 +164,43 @@ private slots:
         QCOMPARE(table->currentIndex().data().toString(), QStringLiteral("entry-1"));
     }
 
+    void archiveDraftPathsSurviveReloadAndFailedCompare()
+    {
+        ArchiveCompareSession session(fixture("compare-left.zip"), fixture("compare-right.zip"));
+        QVERIFY(session.open());
+        QScopedPointer<QWidget> widget(session.createWidget());
+        auto *left = widget->findChild<QLineEdit *>("archiveLeftPath");
+        auto *right = widget->findChild<QLineEdit *>("archiveRightPath");
+        auto *reload = widget->findChild<QPushButton *>("archiveReload");
+        auto *compare = widget->findChild<QPushButton *>("archiveCompare");
+        QVERIFY(left && right && reload && compare);
+        const auto oldLeft = session.leftPath(), oldRight = session.rightPath();
+        const auto leftDraft = fixture("empty.zip"), rightDraft = fixture("missing.zip");
+        left->setText(leftDraft);
+        right->setText(rightDraft);
+        QSignalSpy changes(&session, &ArchiveCompareSession::comparisonChanged);
+
+        reload->click();
+        QCOMPARE(changes.count(), 1);
+        QCOMPARE(session.leftPath(), oldLeft);
+        QCOMPARE(session.rightPath(), oldRight);
+        QCOMPARE(left->text(), leftDraft);
+        QCOMPARE(right->text(), rightDraft);
+
+        compare->click();
+        QCOMPARE(changes.count(), 1);
+        QCOMPARE(session.leftPath(), oldLeft);
+        QCOMPARE(session.rightPath(), oldRight);
+        QCOMPARE(left->text(), leftDraft);
+        QCOMPARE(right->text(), rightDraft);
+
+        right->setText(oldRight);
+        compare->click();
+        QCOMPARE(changes.count(), 2);
+        QCOMPARE(session.leftPath(), leftDraft);
+        QCOMPARE(session.rightPath(), oldRight);
+    }
+
     void failedReplacementKeepsResult_data()
     {
         QTest::addColumn<QString>("badFile");

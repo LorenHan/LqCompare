@@ -36,7 +36,8 @@ protected:
     bool canSaveNow() const override { return false; }
 
 private:
-    bool loadPair(const QString &left, const QString &right, QString *error);
+    bool loadPair(const QString &left, const QString &right, QString *error,
+                  bool preservePathDrafts = false);
     bool fail(const QString &message, QString *error);
     void updateTitle();
     void updateStatus(const QString &message);

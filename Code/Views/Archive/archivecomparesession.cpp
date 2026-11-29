@@ -97,11 +97,11 @@ bool ArchiveCompareSession::doOpen(QString *error)
 
 bool ArchiveCompareSession::doReload(QString *error)
 {
-    return loadPair(m_leftPath, m_rightPath, error);
+    return loadPair(m_leftPath, m_rightPath, error, true);
 }
 
 bool ArchiveCompareSession::loadPair(const QString &leftPath, const QString &rightPath,
-                                    QString *error)
+                                    QString *error, bool preservePathDrafts)
 {
     if (leftPath.isEmpty() || rightPath.isEmpty())
         return fail(tr("请选择左右两侧 ZIP / JAR 文件。"), error);
@@ -122,7 +122,8 @@ bool ArchiveCompareSession::loadPair(const QString &leftPath, const QString &rig
     setDirty(false);
     updateTitle();
     if (view()) {
-        view()->setPaths(left, right);
+        // 重新读取已应用的归档，不改尚未提交的路径输入。
+        if (!preservePathDrafts) view()->setPaths(left, right);
         view()->setComparison(m_comparison, true);
     }
     updateStatus(tr("目录读取完成：%1 项，%2 项结构或元数据差异。内容未经解压或逐字节验证。")
@@ -136,7 +137,6 @@ bool ArchiveCompareSession::loadPair(const QString &leftPath, const QString &rig
 bool ArchiveCompareSession::fail(const QString &message, QString *error)
 {
     if (error) *error = message;
-    if (m_hasComparison && view()) view()->setPaths(m_leftPath, m_rightPath);
     updateStatus(message + (m_hasComparison ? tr("\n读取失败，保留上次成功比较结果。") : QString()));
     return false;
 }
