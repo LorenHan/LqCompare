@@ -173,7 +173,7 @@ void MainWindow::updateCommandState()
     for (const auto &id : {"nav.prevconflict", "nav.nextconflict", "merge.useleft", "merge.useright", "merge.leftthenright", "merge.rightthenleft"})
         registry.setEnabled(QString::fromLatin1(id), merge != nullptr);
     registry.setEnabled(QStringLiteral("merge.save"), merge && merge->canSave());
-    for (const auto &id : {"report.file", "report.clipboard"}) registry.setEnabled(QString::fromLatin1(id), ready && (text || (folder && !folder->isScanning())));
+    for (const auto &id : {"report.file", "report.clipboard"}) registry.setEnabled(QString::fromLatin1(id), ready && (text || (folder && folder->canExportReport())));
     registry.setEnabled(QStringLiteral("patch.generate"), ready && text);
     // VCS-001 第 3 条：没有 git 时版本控制命令全部置灰并说明原因。
     //
@@ -686,6 +686,7 @@ CompareSession *MainWindow::openDocument(const SessionDocument &document, const 
         connect(folder, &FolderCompareSession::compareFilesRequested, this,
                 [this](const QString &l, const QString &r) { openPaths({l, r}); });
         connect(folder, &FolderCompareSession::pathsChanged, this, [this, folder] { remember(folder); });
+        connect(folder, &FolderCompareSession::reportAvailabilityChanged, this, &MainWindow::updateCommandState);
     } else if (auto *hex = qobject_cast<HexCompareSession *>(session)) {
         // 主窗口已绑定差异快捷键，十六进制窗格不能再抢占 F7。
         hex->useWindowDifferenceShortcuts();
@@ -1102,7 +1103,8 @@ void MainWindow::exportReport(bool clipboard)
         model=Report::fromText(text->leftDocument(),text->rightDocument(),text->comparison(),text->comparisonOptions());
     else if (auto *folder=qobject_cast<FolderCompareSession *>(session)) {
         if (folder->isScanning()) { showError(tr("Wait for the folder comparison to finish.")); return; }
-        model=Report::fromFolder(folder->result(),folder->comparisonOptions());
+        if (!folder->canExportReport()) { showError(tr("Run a folder comparison before exporting a report.")); return; }
+        model=Report::fromFolder(folder->result(),folder->resultOptions());
     } else return;
     Report::Options options;
     QString error;

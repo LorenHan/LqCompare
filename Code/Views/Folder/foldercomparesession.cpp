@@ -163,6 +163,7 @@ FolderCompareSession::FolderCompareSession(QObject *parent)
                 if (view())
                     view()->setScanning(false);
                 updateStatus(error);
+                emit reportAvailabilityChanged();
             }
             return;
         }
@@ -173,6 +174,7 @@ FolderCompareSession::FolderCompareSession(QObject *parent)
             return;
         }
         m_result = result;
+        m_resultOptions = m_runningScanOptions;
         m_hasResult = true;
         if (view()) {
             view()->setScanning(false);
@@ -200,6 +202,7 @@ FolderCompareSession::FolderCompareSession(QObject *parent)
             status += QStringLiteral("\n") + result.warnings.join(QLatin1Char(' '));
         updateStatus(status);
         reportProgress(0, 0);
+        emit reportAvailabilityChanged();
         emit scanFinished(m_result);
     });
 }
@@ -238,6 +241,7 @@ void FolderCompareSession::setPaths(const QString &leftPath, const QString &righ
     setTitle(left.isEmpty() && right.isEmpty() ? tr("文件夹比较")
         : tr("%1 ↔ %2").arg(QFileInfo(left).fileName(), QFileInfo(right).fileName()));
     emit pathsChanged(left, right);
+    emit reportAvailabilityChanged();
 }
 
 FolderCompareView *FolderCompareSession::view() const
@@ -334,10 +338,13 @@ bool FolderCompareSession::startScan(QString *error)
         updateStatus(tr("正在停止上一次扫描，随后重新比较…"));
         return true;
     }
-    m_scanner.start(m_leftPath, m_rightPath, m_options);
+    // 报表必须使用本次扫描真正使用的规则，而不是之后暂存的设置。
+    m_runningScanOptions = m_options;
+    m_scanner.start(m_leftPath, m_rightPath, m_runningScanOptions);
     if (view())
         view()->setScanning(true);
     updateStatus(tr("正在扫描文件夹…"));
+    emit reportAvailabilityChanged();
     return true;
 }
 

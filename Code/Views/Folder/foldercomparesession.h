@@ -20,8 +20,10 @@ public:
     QString rightPath() const { return m_rightPath; }
     void setPaths(const QString &leftPath, const QString &rightPath);
     bool isScanning() const { return m_scanner.isRunning(); }
+    bool canExportReport() const { return m_hasResult && !isScanning(); }
     const Folder::Result &result() const { return m_result; }
     Folder::Options comparisonOptions() const { return m_options; }
+    Folder::Options resultOptions() const { return m_resultOptions; }
     bool setComparisonOptions(const Folder::Options &options, QString *error = nullptr);
     FolderCompareView *view() const;
 
@@ -37,6 +39,7 @@ signals:
     void pathsChanged(const QString &leftPath, const QString &rightPath);
     void compareFilesRequested(const QString &leftPath, const QString &rightPath);
     void scanFinished(const LqCompare::Folder::Result &result);
+    void reportAvailabilityChanged();
 
 protected:
     QWidget *createView(QWidget *parent) override;
@@ -55,6 +58,8 @@ private:
     Folder::Scanner m_scanner;
     Folder::Result m_result;
     Folder::Options m_options;
+    Folder::Options m_runningScanOptions;
+    Folder::Options m_resultOptions;
     QString m_settingsError;
     bool m_writingSettings = false;
     bool m_pendingScan = false;

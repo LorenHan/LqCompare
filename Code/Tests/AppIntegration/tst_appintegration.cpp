@@ -18,6 +18,7 @@
 
 #include <QAction>
 #include <QApplication>
+#include <QClipboard>
 #include <QDir>
 #include <QDialogButtonBox>
 #include <QElapsedTimer>
@@ -1886,6 +1887,48 @@ private slots:
         const auto output = readFile(report);
         QVERIFY(output.contains("before"));
         QVERIFY(!output.contains("<!doctype html>"));
+    }
+
+    void folderReportUsesOptionsFromPublishedScan()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto left = directory.filePath("left");
+        const auto right = directory.filePath("right");
+        QVERIFY(QDir().mkpath(left + "/nested"));
+        QVERIFY(QDir().mkpath(right + "/nested"));
+        writeFile(left + "/nested/one.txt", "left");
+        writeFile(right + "/nested/one.txt", "right");
+        MainWindow window;
+        auto *folder = qobject_cast<FolderCompareSession *>(window.openComparison("folder", left, right));
+        QVERIFY(folder);
+        auto &commands = CommandRegistry::instance();
+        const QString reportId = QStringLiteral("report.clipboard");
+        QVERIFY(!commands.find(reportId)->enabled);
+        auto options = folder->comparisonOptions();
+        options.recursive = true;
+        QVERIFY(folder->setComparisonOptions(options));
+        QVERIFY(folder->reload());
+        QVERIFY(!commands.find(reportId)->enabled);
+        QTRY_VERIFY_WITH_TIMEOUT(!folder->isScanning(), 5000);
+        QVERIFY(commands.find(reportId)->enabled);
+
+        options.recursive = false;
+        QVERIFY(folder->setComparisonOptions(options));
+        QApplication::clipboard()->clear();
+        QVERIFY(commands.trigger(reportId));
+        const auto beforeReload = QApplication::clipboard()->text();
+        QVERIFY(beforeReload.contains(QStringLiteral("递归：是")));
+        QVERIFY(beforeReload.contains(QStringLiteral("nested/one.txt")));
+
+        QVERIFY(folder->reload());
+        QVERIFY(!commands.find(reportId)->enabled);
+        QTRY_VERIFY_WITH_TIMEOUT(!folder->isScanning(), 5000);
+        QVERIFY(commands.find(reportId)->enabled);
+        QVERIFY(commands.trigger(reportId));
+        const auto afterReload = QApplication::clipboard()->text();
+        QVERIFY(afterReload.contains(QStringLiteral("递归：否")));
+        QVERIFY(!afterReload.contains(QStringLiteral("nested/one.txt")));
     }
 
     void implementedCommandIconsRenderFromPackagedResources()
