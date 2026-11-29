@@ -49,6 +49,7 @@ private slots:
     void unresolvedSaveProtected();
     void choices_data();
     void choices();
+    void mixedEolCombinedChoiceDoesNotDropBlankLine();
     void editsAndDecisionsShareUndo();
     void navigationSkipsResolved();
     void editAcrossBlocksKeepsRanges();
@@ -117,6 +118,29 @@ void MergeViewTests::choices()
     s.redo(); QCOMPARE(s.outputText(),expected); QCOMPARE(s.unresolvedCount(),0);
     QVERIFY(s.save()); QCOMPARE(readFile(f.output),expected.toUtf8());
 }
+void MergeViewTests::mixedEolCombinedChoiceDoesNotDropBlankLine()
+{
+    Fixture f; QVERIFY(f.write("base\n", "left\r", "\n"));
+    TextMergeSession session(f.base, f.left, f.right, f.output);
+    QVERIFY(session.open());
+    QCOMPARE(session.unresolvedCount(), 1);
+    const auto before = session.outputText();
+    QString error;
+    QVERIFY(!session.resolveCurrent(Resolution::LeftThenRight, &error));
+    QVERIFY(error.contains(QStringLiteral("line endings")));
+    QCOMPARE(session.outputText(), before);
+    QCOMPARE(session.unresolvedCount(), 1);
+    verifyRanges(session);
+    QVERIFY(!QFile::exists(f.output));
+
+    QVERIFY(session.resolveCurrent(Resolution::Left));
+    QCOMPARE(session.outputText(), QStringLiteral("left\n"));
+    QCOMPARE(session.unresolvedCount(), 0);
+    verifyRanges(session);
+    QVERIFY(session.save());
+    QCOMPARE(readFile(f.output), QByteArray("left\r"));
+}
+
 void MergeViewTests::editsAndDecisionsShareUndo()
 {
     Fixture f; QVERIFY(f.write("a\ncommon\nb\n","left-a\ncommon\nleft-b\n","right-a\ncommon\nright-b\n"));

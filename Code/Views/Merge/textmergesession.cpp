@@ -359,10 +359,17 @@ bool TextMergeSession::resolveBlock(int index, Merge::Resolution choice, QString
     const int start = rawOffset(m_snapshot.output.lines(), range.start);
     const int end = rawOffset(m_snapshot.output.lines(), range.start + range.length);
     raw.replace(start, end - start, actualText(lines));
+    const auto replacement = normalizedText(lines);
+    const auto candidate = Text::Document::splitLines(raw);
+    // CR 行紧接空 LF 行会被重读成一处 CRLF，不能丢掉空行或写错后续范围。
+    QString expected = current;
+    expected.replace(range.start, range.length, replacement);
+    if (normalizedText(candidate) != expected)
+        return reject(error, tr("This source choice would combine line endings and lose an output line. Review the output and edit it explicitly."));
     Text::Document next = m_snapshot.output;
-    if (!next.replaceLines(0, next.lines().size(), Text::Document::splitLines(raw), error)) return false;
+    if (!next.replaceLines(0, next.lines().size(), candidate, error)) return false;
     pushUndo();
-    adjustRanges(range.start, range.length, normalizedText(lines).size(), index, false);
+    adjustRanges(range.start, range.length, replacement.size(), index, false);
     m_snapshot.output = next;
     m_snapshot.ranges[index].resolution = choice;
     m_snapshot.ranges[index].manuallyEdited = false;
