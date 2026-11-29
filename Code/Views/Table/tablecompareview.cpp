@@ -11,6 +11,7 @@
 #include <QFileDialog>
 #include <QGridLayout>
 #include <QHeaderView>
+#include <QItemSelectionModel>
 #include <QLabel>
 #include <QLineEdit>
 #include <QLocale>
@@ -506,8 +507,19 @@ void TableCompareView::selectDifference(int index)
     for (int side = 0; side < 2; ++side) {
         const int row = m_models[side]->visibleRow(resultRow);
         if (row < 0) continue;
-        m_tables[side]->selectRow(row);
-        m_tables[side]->scrollTo(m_models[side]->index(row, 0));
+        auto *table = m_tables[side];
+        auto *model = m_models[side];
+        int column = table->currentIndex().column();
+        // 移动到差异行时保留当前单元格列，避免回车打开同一行的另一列。
+        if (column < 0 || column >= model->columnCount() || table->isColumnHidden(column)) {
+            column = 0;
+            while (column < model->columnCount() && table->isColumnHidden(column)) ++column;
+        }
+        const auto cell = model->index(row, column);
+        if (!cell.isValid()) continue;
+        table->selectionModel()->setCurrentIndex(cell,
+            QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+        table->scrollTo(cell);
     }
 }
 

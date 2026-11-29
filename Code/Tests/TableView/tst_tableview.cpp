@@ -145,6 +145,39 @@ private slots:
         QVERIFY(error->text().contains("previous comparison"));
     }
 
+    void differenceRowNavigationKeepsActiveCellColumn()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath("left.csv");
+        const auto rightPath = directory.filePath("right.csv");
+        writeFile(leftPath, "id,amount\na,10\nb,20\n");
+        writeFile(rightPath, "id,amount\na,11\nb,21\n");
+        TableCompareSession session(leftPath, rightPath);
+        QVERIFY(session.open());
+        QScopedPointer<QWidget> widget(session.createWidget());
+        auto *left = widget->findChild<QTableView *>("leftTable");
+        auto *right = widget->findChild<QTableView *>("rightTable");
+        QVERIFY(left && right);
+        widget->resize(1000, 650);
+        widget->show();
+        QCoreApplication::processEvents();
+        const auto clicked = left->model()->index(1, 1);
+        const auto rect = left->visualRect(clicked);
+        QVERIFY(left->viewport()->rect().contains(rect.center()));
+        QTest::mouseClick(left->viewport(), Qt::LeftButton, Qt::NoModifier, rect.center());
+        QCOMPARE(session.currentDifference(), 1);
+        QCOMPARE(left->currentIndex(), clicked);
+        QCOMPARE(left->currentIndex().data().toString(), QStringLiteral("20"));
+        QCOMPARE(right->currentIndex().row(), 1);
+
+        session.previousDifference();
+        QCOMPARE(left->currentIndex().row(), 0);
+        QCOMPARE(left->currentIndex().column(), 1);
+        QCOMPARE(left->selectionModel()->selectedRows().size(), 1);
+        QCOMPARE(right->currentIndex().row(), 0);
+    }
+
     void mappedGridsHighlightsAndFilters()
     {
         QTemporaryDir directory;
