@@ -358,9 +358,11 @@ HexCompareView::HexCompareView(HexCompareSession *session, QWidget *parent) : QW
     if (!session->usesWindowDifferenceShortcuts()) {
         auto *next = new QShortcut(QKeySequence(Qt::Key_F7), this);
         connect(next, &QShortcut::activated, session, &HexCompareSession::nextDifference);
-        auto *previous = new QShortcut(QKeySequence(Qt::SHIFT | Qt::Key_F7), this);
-        connect(previous, &QShortcut::activated, session, &HexCompareSession::previousDifference);
     }
+    auto *previous = new QShortcut(QKeySequence(Qt::SHIFT | Qt::Key_F7), this);
+    // 保留老快捷键，但主窗口里只让当前有焦点的十六进制窗格响应。
+    if (session->usesWindowDifferenceShortcuts()) previous->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(previous, &QShortcut::activated, session, &HexCompareSession::previousDifference);
 }
 void HexCompareView::comparePaths()
 {

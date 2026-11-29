@@ -1692,7 +1692,7 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(text->currentDifference(), 0, 1000);
     }
 
-    void hexUsesOnlyWindowDifferenceShortcuts()
+    void hexDifferenceShortcutsAreUnambiguous()
     {
         QTemporaryDir directory;
         QVERIFY(directory.isValid());
@@ -1718,6 +1718,23 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(hex->currentOffset(), qint64(1), 1000);
         QTest::keyClick(pane, Qt::Key_F8);
         QTRY_COMPARE_WITH_TIMEOUT(hex->currentOffset(), qint64(4), 1000);
+        QTest::keyClick(pane, Qt::Key_F7, Qt::ShiftModifier);
+        QTRY_COMPARE_WITH_TIMEOUT(hex->currentOffset(), qint64(1), 1000);
+        QTest::keyClick(pane, Qt::Key_F8);
+        QTRY_COMPARE_WITH_TIMEOUT(hex->currentOffset(), qint64(4), 1000);
+
+        const auto other = directory.filePath("other.bin");
+        writeFile(other, "aBcdEf");
+        auto *second = qobject_cast<HexCompareSession *>(window.openComparison("hex", left, other));
+        QVERIFY(second && second != hex);
+        auto *secondPane = second->widget()->findChild<QWidget *>(QStringLiteral("hexLeftPane"));
+        QVERIFY(secondPane);
+        secondPane->setFocus();
+        second->lastDifference();
+        QCOMPARE(second->currentOffset(), qint64(4));
+        QTest::keyClick(secondPane, Qt::Key_F7, Qt::ShiftModifier);
+        QTRY_COMPARE_WITH_TIMEOUT(second->currentOffset(), qint64(1), 1000);
+        QCOMPARE(hex->currentOffset(), qint64(4));
     }
 
     void transientComparisonsNeverEnterRecentHistory()
