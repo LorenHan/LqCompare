@@ -288,6 +288,33 @@ private slots:
         QVERIFY(model->data(model->index(0, 0), Qt::ToolTipRole).toString().contains("Duplicate key"));
     }
 
+    void reloadKeepsUniqueSelectedDifferenceWhenRowsMove()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath("left.csv");
+        const auto rightPath = directory.filePath("right.csv");
+        writeFile(leftPath, "id,value\na,old\nb,old\n");
+        writeFile(rightPath, "id,value\na,changed\nb,changed\n");
+        TableCompareSession session(leftPath, rightPath);
+        QVERIFY(session.open());
+        auto options = session.comparisonOptions();
+        options.alignment = Table::RowAlignment::Position;
+        QVERIFY(session.setComparisonOptions(options));
+        session.lastDifference();
+        QCOMPARE(session.currentDifference(), 1);
+        QScopedPointer<QWidget> widget(session.createWidget());
+        auto *table = widget->findChild<QTableView *>("leftTable");
+        QVERIFY(table);
+        QCOMPARE(table->currentIndex().data().toString(), QString("b"));
+
+        writeFile(leftPath, "id,value\nnew,old\na,old\nb,old\n");
+        writeFile(rightPath, "id,value\nnew,changed\na,changed\nb,changed\n");
+        QVERIFY(session.reload());
+        QCOMPARE(session.currentDifference(), 2);
+        QCOMPARE(table->currentIndex().data().toString(), QString("b"));
+    }
+
     void reloadAndPairFailureAreAtomic()
     {
         QTemporaryDir directory;

@@ -129,9 +129,35 @@ bool TableCompareSession::loadPair(const QString &left, const QString &right,
     // Commit both sources together. Mapping errors remain visible and repairable
     // using the column dialog, without losing the successfully parsed sources.
     auto result = Table::compare(a, b, m_options);
-    // 新文件对从第一处差异开始；重读原文件对继续使用原来的导航位置。
-    if (a.path != m_left.path || b.path != m_right.path)
+    if (a.path != m_left.path || b.path != m_right.path) {
         m_currentDifference = -1;
+    } else {
+        const int oldRowIndex = m_result.differences.value(m_currentDifference, -1);
+        if (oldRowIndex >= 0) {
+            const auto &selected = m_result.rows.at(oldRowIndex);
+            const auto sameSourceRow = [](const Table::Document &oldDoc, int oldIndex,
+                                          const Table::Document &newDoc, int newIndex) {
+                if (oldIndex < 0 || newIndex < 0) return oldIndex == newIndex;
+                return oldDoc.rows.at(oldIndex) == newDoc.rows.at(newIndex);
+            };
+            const auto uniqueMatch = [&](const Table::Result &comparison,
+                                         const Table::Document &leftDoc, const Table::Document &rightDoc) {
+                int match = -1;
+                for (int i = 0; i < comparison.differences.size(); ++i) {
+                    const auto &row = comparison.rows.at(comparison.differences.at(i));
+                    if (!sameSourceRow(m_left, selected.left, leftDoc, row.left)
+                        || !sameSourceRow(m_right, selected.right, rightDoc, row.right)) continue;
+                    if (match >= 0) return -1;
+                    match = i;
+                }
+                return match;
+            };
+            // 源行移动时跟随新旧结果中均唯一的内容；重复或已编辑时保留原导航序号。
+            const int moved = uniqueMatch(result, a, b);
+            if (moved >= 0 && uniqueMatch(m_result, m_left, m_right) >= 0)
+                m_currentDifference = moved;
+        }
+    }
     m_left = a;
     m_right = b;
     m_leftPath = a.path;
