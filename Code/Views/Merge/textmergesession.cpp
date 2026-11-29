@@ -141,7 +141,21 @@ bool TextMergeSession::setOutputPath(const QString &path, bool overwrite, QStrin
     if (state() != State::Open) return reject(error, tr("Open the merge before choosing an output file."));
     if (path.isEmpty()) return reject(error, tr("Choose an output file."));
     // Selecting the current path must not acknowledge an unnoticed external edit.
-    if (QFileInfo(path).absoluteFilePath() == m_file.path()) return m_file.checkUnchanged(error);
+    const QFileInfo selected(path);
+    const auto samePath = [](const QString &a, const QString &b) {
+#ifdef Q_OS_WIN
+        return a.compare(b, Qt::CaseInsensitive) == 0;
+#else
+        return a == b;
+#endif
+    };
+    if (samePath(selected.absoluteFilePath(), m_file.path())) return m_file.checkUnchanged(error);
+    if (!m_file.path().isEmpty() && !selected.isSymLink()) {
+        // 同一输出可通过父目录别名选中；别名不能重置原来的外部修改检查。
+        const auto canonical = selected.canonicalFilePath();
+        if (!canonical.isEmpty() && samePath(canonical, QFileInfo(m_file.path()).canonicalFilePath()))
+            return m_file.checkUnchanged(error);
+    }
     if (QFileInfo::exists(path) && !overwrite)
         return reject(error, tr("The output already exists. Confirm overwrite or choose a new file."));
     if (!m_file.setPath(path, {m_basePath, m_leftPath, m_rightPath}, error)) return false;

@@ -60,6 +60,7 @@ private slots:
     void zeroWidthConflictAndMissingFinalNewline();
     void eolAndEncodingArePreserved();
     void externalChangeAndInputProtection();
+    void reselectingMergeOutputThroughParentAliasKeepsProtection();
     void reloadDoesNotAcceptExternalOutputChange();
     void failedReloadPreservesResult();
     void twoWayMode();
@@ -287,6 +288,28 @@ void MergeViewTests::reloadDoesNotAcceptExternalOutputChange()
     QVERIFY2(s.save(&error),qPrintable(error));
     QCOMPARE(readFile(alternate),QByteArray("latest left\n"));
     QCOMPARE(readFile(f.output),QByteArray("external output\n"));
+}
+void MergeViewTests::reselectingMergeOutputThroughParentAliasKeepsProtection()
+{
+#ifdef Q_OS_WIN
+    QSKIP("QFile::link does not create a directory symlink on Windows");
+#else
+    Fixture f; QVERIFY(f.write("b\n","L\n","b\n"));
+    QVERIFY(writeFile(f.output,"original output\n"));
+    const auto alias = f.directory.filePath("parent-alias");
+    if (!QFile::link(f.directory.path(), alias)) QSKIP("Directory symlinks are unavailable");
+    const auto aliasOutput = alias + QStringLiteral("/merged.txt");
+    QCOMPARE(readFile(aliasOutput),QByteArray("original output\n"));
+    TextMergeSession s(f.base,f.left,f.right,f.output);
+    QVERIFY(s.open());
+    QVERIFY(writeFile(f.output,"edited outside LqCompare\n"));
+    QString error;
+    QVERIFY(!s.setOutputPath(aliasOutput,true,&error));
+    QVERIFY(!error.isEmpty());
+    QCOMPARE(s.outputPath(),f.output);
+    QVERIFY(!s.save(&error));
+    QCOMPARE(readFile(f.output),QByteArray("edited outside LqCompare\n"));
+#endif
 }
 void MergeViewTests::failedReloadPreservesResult()
 {
