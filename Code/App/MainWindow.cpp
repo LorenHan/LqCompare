@@ -888,7 +888,14 @@ void MainWindow::remember(CompareSession *session)
     const int capacity = qBound(1, QSettings().value(QStringLiteral("sessions/recentCapacity"), 20).toInt(), 200);
     for (const auto &value : m_recent) {
         if (next.size() >= capacity) break;
-        if (value.toObject().value(QStringLiteral("key")).toString() != recordKey) next.append(value);
+        const auto previous = value.toObject();
+        const auto sources = previous.value(QStringLiteral("sources")).toObject();
+        const bool samePair = previous.value(QStringLiteral("key")).toString() == recordKey;
+        // 未保存的合并会话还要区分祖先和输出；旧历史可直接从原 sources 读取。
+        const bool sameMerge = !definitionFile.isEmpty()
+            || (sources.value(QStringLiteral("base")).toString() == document.basePath
+                && sources.value(QStringLiteral("output")).toString() == document.outputPath);
+        if (!samePair || !sameMerge) next.append(value);
     }
     m_recent = next;
     QSettings().setValue(QStringLiteral("sessions/recent"), QJsonDocument(m_recent).toJson(QJsonDocument::Compact));
@@ -903,9 +910,16 @@ void MainWindow::refreshRecent()
         const auto sources = record.value(QStringLiteral("sources")).toObject();
         const auto left = sources.value(QStringLiteral("left")).toString();
         const auto right = sources.value(QStringLiteral("right")).toString();
-        const bool missing = (!left.isEmpty() && !QFileInfo::exists(left)) || (!right.isEmpty() && !QFileInfo::exists(right));
+        const auto base = sources.value(QStringLiteral("base")).toString();
+        const auto output = sources.value(QStringLiteral("output")).toString();
+        const bool missing = (!left.isEmpty() && !QFileInfo::exists(left)) || (!right.isEmpty() && !QFileInfo::exists(right))
+            || (!base.isEmpty() && !QFileInfo::exists(base));
+        // 左右路径相同时，也能从祖先和输出区分不同的最近合并。
+        QString subtitle = left + QStringLiteral(" ↔ ") + right;
+        if (!base.isEmpty()) subtitle += QStringLiteral("\n") + tr("Base: %1").arg(base);
+        if (!output.isEmpty()) subtitle += QStringLiteral("\n") + tr("Output: %1").arg(output);
         entries.append({record.value(QStringLiteral("title")).toString() + (missing ? tr(" — source missing") : QString()),
-                        left + QStringLiteral(" ↔ ") + right + QStringLiteral("\n") + record.value(QStringLiteral("usedAt")).toString()});
+                        subtitle + QStringLiteral("\n") + record.value(QStringLiteral("usedAt")).toString()});
     }
     m_sessions->homePage()->setRecentSessions(entries);
 }

@@ -12,6 +12,7 @@
 #include "tablecomparesession.h"
 #include "textcomparesession.h"
 #include "textcompareview.h"
+#include "textmergesession.h"
 #include "vcsavailability.h"
 #include "vcsbackend.h"
 
@@ -1704,6 +1705,56 @@ private slots:
         QVERIFY(sessions(window)->closeAllSessions());
         QVERIFY(window.openComparison("text", left, right));
         QCOMPARE(recentSessions().size(), 1);
+    }
+
+    void recentHistoryKeepsDistinctUnsavedMergeSourcesAndOutputs()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        Cli::Request request;
+        request.sessionType = QStringLiteral("text-merge");
+        request.left = directory.filePath(QStringLiteral("left.txt"));
+        request.right = directory.filePath(QStringLiteral("right.txt"));
+        const auto firstBase = directory.filePath(QStringLiteral("base-a.txt"));
+        const auto secondBase = directory.filePath(QStringLiteral("base-b.txt"));
+        const auto firstOutput = directory.filePath(QStringLiteral("out-a.txt"));
+        const auto secondOutput = directory.filePath(QStringLiteral("out-b.txt"));
+        writeFile(request.left, "same\n");
+        writeFile(request.right, "same\n");
+        writeFile(firstBase, "old-a\n");
+        writeFile(secondBase, "old-b\n");
+        MainWindow window;
+        QVERIFY(recentSessions().isEmpty());
+        request.base = firstBase;
+        request.output = firstOutput;
+        QVERIFY(window.openRequest(request));
+        request.output = secondOutput;
+        QVERIFY(window.openRequest(request));
+        request.base = secondBase;
+        QVERIFY(window.openRequest(request));
+        QCOMPARE(recentSessions().size(), 3);
+
+        request.base = firstBase;
+        request.output = firstOutput;
+        QVERIFY(window.openRequest(request));
+        const auto recent = recentSessions();
+        QCOMPARE(recent.size(), 3);
+        const auto latestSources = recent.first().toObject().value(QStringLiteral("sources")).toObject();
+        QCOMPARE(latestSources.value(QStringLiteral("base")).toString(), firstBase);
+        QCOMPARE(latestSources.value(QStringLiteral("output")).toString(), firstOutput);
+
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        auto *area = sessions(window);
+        area->setCurrentWidget(area->homePage());
+        auto *second = area->homePage()->findChild<QPushButton *>(QStringLiteral("recentSession-1"));
+        QVERIFY(second);
+        QVERIFY(second->text().contains(secondBase));
+        QVERIFY(second->text().contains(secondOutput));
+        second->click();
+        const auto *reopened = qobject_cast<TextMergeSession *>(area->currentSession());
+        QVERIFY(reopened);
+        QCOMPARE(reopened->basePath(), secondBase);
+        QCOMPARE(reopened->outputPath(), secondOutput);
     }
 
     void implementedCommandIconsRenderFromPackagedResources()
