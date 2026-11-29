@@ -334,6 +334,28 @@ private slots:
         QVERIFY(!cursor.start(&fixture.comparison, pattern, options, &error));
     }
 
+    void failedComparisonChangeKeepsRunningSearch()
+    {
+        Fixture fixture(QByteArray("xAB"), QByteArray("xyz"));
+        HexCompareSession session(fixture.left, fixture.right);
+        QVERIFY(session.open());
+        QString error;
+        QVERIFY2(session.findHex(QStringLiteral("41 42"), false, &error), qPrintable(error));
+        QCOMPARE(session.searchResult().state, SearchState::Running);
+
+        // 不让事件循环先推进搜索，检查换文件失败时的同步状态。
+        QVERIFY(!session.setPaths(fixture.left, fixture.right + QStringLiteral(".missing"), &error));
+        QVERIFY(!error.isEmpty());
+        QCOMPARE(session.searchResult().state, SearchState::Running);
+        QTRY_COMPARE(session.searchResult().state, SearchState::Found);
+        QCOMPARE(session.searchResult().offset, qint64(1));
+
+        QVERIFY2(session.findHex(QStringLiteral("41 42"), false, &error), qPrintable(error));
+        QCOMPARE(session.searchResult().state, SearchState::Running);
+        QVERIFY2(session.reload(&error), qPrintable(error));
+        QCOMPARE(session.searchResult().state, SearchState::NotFound);
+    }
+
     void searchingShortSideFromLongSideTailUsesShortSideEof_data()
     {
         QTest::addColumn<bool>("toolbar");

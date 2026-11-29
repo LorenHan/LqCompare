@@ -36,8 +36,10 @@ bool HexCompareSession::setPaths(const QString &left, const QString &right, QStr
 }
 bool HexCompareSession::loadPair(const QString &left, const QString &right, QString *error, bool keepOffset)
 {
-    cancelSearch();
+    // 加载失败时仍使用原来的快照，正在进行的搜索也应继续。
     if (!m_comparison.load(left, right, error)) return false;
+    m_searchTimer.stop();
+    m_searchCursor.reset();
     m_searchResult = {};
     m_searchResult.state = Hex::SearchState::NotFound;
     emit searchChanged();
