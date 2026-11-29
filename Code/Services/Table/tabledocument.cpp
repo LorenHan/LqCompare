@@ -113,10 +113,14 @@ bool decode(const QByteArray &bytes, const QByteArray &requestedEncoding,
     };
     if (beginsTag(QStringLiteral("<html")) || beginsTag(QStringLiteral("<table"))
         || beginsTag(QStringLiteral("<!doctype html"))) {
-        // 裸 <table> 后的制表符在单记录 TSV 中表示空字段，不是 HTML 缩进。
-        int i = QStringLiteral("<table>").size();
-        bool literalTsv = allowEmptyTsvCell && text->startsWith(QStringLiteral("<table>"), Qt::CaseInsensitive)
-            && i < text->size() && text->at(i) == QLatin1Char('\t');
+        // 单记录 TSV 中，裸 <table> 前后的制表符都可表示空字段。
+        int leading = 0;
+        while (leading < text->size() && text->at(leading) == QLatin1Char('\t'))
+            ++leading;
+        int i = leading + QStringLiteral("<table>").size();
+        bool literalTsv = allowEmptyTsvCell
+            && text->midRef(leading).startsWith(QStringLiteral("<table>"), Qt::CaseInsensitive)
+            && (leading > 0 || (i < text->size() && text->at(i) == QLatin1Char('\t')));
         if (literalTsv) {
             while (i < text->size() && text->at(i) == QLatin1Char('\t'))
                 ++i;

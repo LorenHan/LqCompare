@@ -42,6 +42,17 @@ void TableParserTest::bareTagKeepsTrailingTsvField()
                  qPrintable(error));
         QCOMPARE(doc.delimiter, QStringLiteral("\t"));
         QCOMPARE(doc.rows, (QVector<QStringList>{QStringList{QStringLiteral("<table>"), QString()}}));
+        for (const auto &bytes : {QByteArray("\t<table>\r\n"), QByteArray("\t<table>\t\r\n")}) {
+            QVERIFY2(Document::parse(bytes, &doc, &error, options, QStringLiteral("example.tsv")),
+                     qPrintable(error));
+            QCOMPARE(doc.rows.size(), 1);
+            QCOMPARE(doc.rows.first().size(), bytes.count('\t') + 1);
+            QVERIFY(doc.rows.first().first().isEmpty());
+            QCOMPARE(doc.rows.first().at(1), QStringLiteral("<table>"));
+        }
+        QVERIFY(!Document::parse("\t<table>\r\n\t<tr><td>A</td></tr>\r\n\t</table>",
+                                 &doc, &error, options, QStringLiteral("not-html.tsv")));
+        QVERIFY(error.contains(QStringLiteral("HTML tables are not supported")));
         QVERIFY(!Document::parse("<table>\t\r\n<tr><td>A</td></tr>\r\n</table>", &doc, &error,
                                  options, QStringLiteral("not-html.tsv")));
         QVERIFY(error.contains(QStringLiteral("HTML tables are not supported")));
