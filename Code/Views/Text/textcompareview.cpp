@@ -204,7 +204,9 @@ TextCompareView::TextCompareView(TextCompareSession *session, QWidget *parent)
     };
     command(tr("Compare"), QStringLiteral("compareFiles"), [this] {
         QString error;
-        if (!m_session->setPaths(m_paths[0]->text(), m_paths[1]->text(), &error)) {
+        // 初次打开失败后 setPaths 只暂存路径；重试还需要真正打开会话。
+        if (!m_session->setPaths(m_paths[0]->text(), m_paths[1]->text(), &error)
+            || (m_session->state() != CompareSession::State::Open && !m_session->open(&error))) {
             showError(error);
             return;
         }

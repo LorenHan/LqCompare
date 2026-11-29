@@ -162,6 +162,33 @@ private slots:
         QCOMPARE(readFile(right), body);
     }
 
+    void compareButtonRecoversFailedInitialOpen()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto left = directory.filePath(QStringLiteral("left.txt"));
+        const auto right = directory.filePath(QStringLiteral("right.txt"));
+        const auto missing = directory.filePath(QStringLiteral("missing.txt"));
+        writeFile(left, "old\n");
+        writeFile(right, "new\n");
+        TextCompareSession session(left, missing);
+        QScopedPointer<QWidget> widget(session.createWidget());
+        QString error;
+        QVERIFY(!session.open(&error));
+        QVERIFY(!error.isEmpty());
+
+        auto *rightPath = widget->findChild<QLineEdit *>(QStringLiteral("rightPath"));
+        auto *compare = widget->findChild<QPushButton *>(QStringLiteral("compareFiles"));
+        QVERIFY(rightPath && compare);
+        rightPath->setText(right);
+        compare->click();
+
+        QCOMPARE(session.state(), CompareSession::State::Open);
+        QCOMPARE(session.rightPath(), right);
+        QCOMPARE(session.rightDocument().normalizedText(), QStringLiteral("new\n"));
+        QCOMPARE(session.differenceCount(), 1);
+    }
+
     void emptySessionAndRealFiles()
     {
         TextCompareSession session;
