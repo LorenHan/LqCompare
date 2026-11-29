@@ -763,7 +763,11 @@ bool SyncPreviewDialog::startPreview()
     }
     bool exclusionsValid = false;
     const auto opts = d->readOptions(&exclusionsValid);
+    // 重新预演开始后，旧计划不能继续显示；取消也不会恢复它。
     d->validPlan = false;
+    d->plan = {};
+    d->planTree->clear(); d->leftTree->clear(); d->rightTree->clear();
+    d->summaryLabel->setText(QStringLiteral("尚未生成新的预演计划。"));
     if (!exclusionsValid) {
         d->status->setText(QStringLiteral("排除路径格式不正确：请检查双引号是否配对，再生成预演。"));
         d->updateControls();

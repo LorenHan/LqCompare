@@ -74,6 +74,34 @@ QTreeWidgetItem *rowFor(SyncPreviewDialog &dialog, const QString &relative)
 class SyncViewTests : public QObject {
     Q_OBJECT
 private slots:
+    void cancelledRepreviewDoesNotLeaveStalePlan()
+    {
+        Fixture f;
+        writeFile(f.left + "/old.txt", "old");
+        SyncPreviewDialog dialog;
+        dialog.setDirectories(f.left, f.right);
+        QVERIFY(dialog.startPreview());
+        QTRY_VERIFY_WITH_TIMEOUT(!dialog.isBusy(), 10000);
+        QVERIFY(dialog.hasValidPlan());
+        QVERIFY(rowFor(dialog, QStringLiteral("old.txt")));
+        QVERIFY(QFile::remove(f.left + "/old.txt"));
+        writeFile(f.left + "/new.txt", "new");
+
+        QVERIFY(dialog.startPreview());
+        dialog.cancelOperation();
+        QTRY_VERIFY_WITH_TIMEOUT(!dialog.isBusy(), 10000);
+        QVERIFY(!dialog.hasValidPlan());
+        QVERIFY(dialog.currentPlan().items.isEmpty());
+        QVERIFY(!rowFor(dialog, QStringLiteral("old.txt")));
+        QVERIFY(!dialog.findChild<QPushButton *>("syncExecute")->isEnabled());
+
+        QVERIFY(dialog.startPreview());
+        QTRY_VERIFY_WITH_TIMEOUT(!dialog.isBusy(), 10000);
+        QVERIFY(dialog.hasValidPlan());
+        QVERIFY(rowFor(dialog, QStringLiteral("new.txt")));
+        QVERIFY(!rowFor(dialog, QStringLiteral("old.txt")));
+    }
+
     void previewIsReadOnlyAndExportProtectsScope()
     {
         Fixture f; writeFile(f.left + "/new.txt", "new");
