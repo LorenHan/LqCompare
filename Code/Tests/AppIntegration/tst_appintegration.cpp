@@ -1692,6 +1692,34 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(text->currentDifference(), 0, 1000);
     }
 
+    void hexUsesOnlyWindowDifferenceShortcuts()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto left = directory.filePath("left.bin"), right = directory.filePath("right.bin");
+        writeFile(left, "abcdef");
+        writeFile(right, "aBcdEf");
+        MainWindow window;
+        window.resize(1280, 800); window.show(); window.activateWindow();
+        auto *hex = qobject_cast<HexCompareSession *>(window.openComparison("hex", left, right));
+        QVERIFY(hex);
+        auto *pane = hex->widget()->findChild<QWidget *>(QStringLiteral("hexLeftPane"));
+        QVERIFY(pane);
+        pane->setFocus();
+        QTest::qWait(50);
+        int previousBindings = 0;
+        for (auto *shortcut : window.findChildren<QShortcut *>())
+            if (shortcut->isEnabled() && shortcut->key() == QKeySequence(Qt::Key_F7))
+                ++previousBindings;
+        QCOMPARE(previousBindings, 1);
+        hex->lastDifference();
+        QCOMPARE(hex->currentOffset(), qint64(4));
+        QTest::keyClick(pane, Qt::Key_F7);
+        QTRY_COMPARE_WITH_TIMEOUT(hex->currentOffset(), qint64(1), 1000);
+        QTest::keyClick(pane, Qt::Key_F8);
+        QTRY_COMPARE_WITH_TIMEOUT(hex->currentOffset(), qint64(4), 1000);
+    }
+
     void transientComparisonsNeverEnterRecentHistory()
     {
         QTemporaryDir directory;

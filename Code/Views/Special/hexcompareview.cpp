@@ -355,10 +355,12 @@ HexCompareView::HexCompareView(HexCompareSession *session, QWidget *parent) : QW
         m_offset->setText(QStringLiteral("0x%1").arg(QString::number(offset, 16).toUpper()));
     };
     connect(session, &HexCompareSession::currentOffsetChanged, this, updateAddress); updateAddress(session->currentOffset());
-    auto *next = new QShortcut(QKeySequence(Qt::Key_F7), this);
-    connect(next, &QShortcut::activated, session, &HexCompareSession::nextDifference);
-    auto *previous = new QShortcut(QKeySequence(Qt::SHIFT | Qt::Key_F7), this);
-    connect(previous, &QShortcut::activated, session, &HexCompareSession::previousDifference);
+    if (!session->usesWindowDifferenceShortcuts()) {
+        auto *next = new QShortcut(QKeySequence(Qt::Key_F7), this);
+        connect(next, &QShortcut::activated, session, &HexCompareSession::nextDifference);
+        auto *previous = new QShortcut(QKeySequence(Qt::SHIFT | Qt::Key_F7), this);
+        connect(previous, &QShortcut::activated, session, &HexCompareSession::previousDifference);
+    }
 }
 void HexCompareView::comparePaths()
 {

@@ -686,8 +686,11 @@ CompareSession *MainWindow::openDocument(const SessionDocument &document, const 
         connect(folder, &FolderCompareSession::compareFilesRequested, this,
                 [this](const QString &l, const QString &r) { openPaths({l, r}); });
         connect(folder, &FolderCompareSession::pathsChanged, this, [this, folder] { remember(folder); });
-    } else if (auto *hex = qobject_cast<HexCompareSession *>(session)) hex->setPaths(left, right);
-    else if (auto *picture = qobject_cast<PictureCompareSession *>(session)) picture->setPaths(left, right);
+    } else if (auto *hex = qobject_cast<HexCompareSession *>(session)) {
+        // 主窗口已绑定差异快捷键，十六进制窗格不能再抢占 F7。
+        hex->useWindowDifferenceShortcuts();
+        hex->setPaths(left, right);
+    } else if (auto *picture = qobject_cast<PictureCompareSession *>(session)) picture->setPaths(left, right);
     else if (auto *table = qobject_cast<TableCompareSession *>(session)) table->setPaths(left, right);
     else if (auto *archive = qobject_cast<ArchiveCompareSession *>(session)) archive->setPaths(left, right);
     else if (auto *version = qobject_cast<VersionCompareSession *>(session)) version->setPaths(left, right);

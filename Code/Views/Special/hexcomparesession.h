@@ -20,6 +20,8 @@ public:
     bool jumpToOffset(const QString &text, QString *error = nullptr);
     int bytesPerRow() const { return m_bytesPerRow; }
     void setBytesPerRow(int bytes);
+    void useWindowDifferenceShortcuts() { m_windowDifferenceShortcuts = true; }
+    bool usesWindowDifferenceShortcuts() const { return m_windowDifferenceShortcuts; }
     // Search returns immediately; completion/cancellation is reported by searchChanged.
     bool startSearch(const Hex::SearchPattern &pattern, const Hex::SearchOptions &options, QString *error = nullptr);
     bool findText(const QString &text, bool backward = false, bool caseSensitive = false);
@@ -67,6 +69,7 @@ private:
     QString m_leftPath, m_rightPath;
     qint64 m_offset = 0;
     int m_bytesPerRow = 16;
+    bool m_windowDifferenceShortcuts = false;
     QTimer m_searchTimer;
     std::unique_ptr<Hex::SearchCursor> m_searchCursor;
     Hex::SearchPattern m_searchPattern;
