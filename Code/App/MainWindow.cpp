@@ -758,7 +758,9 @@ bool MainWindow::openPaths(const QStringList &paths, const QString &requestedTyp
         appendOutput(detected.explanation);
         for (const auto &diagnostic : detected.diagnostics) appendOutput(diagnostic);
     }
-    return openComparison(type, left, right) != nullptr;
+    auto *session = openComparison(type, left, right);
+    // 保留用于修复路径的失败标签页，但不把它报告为打开成功。
+    return session && session->property("openedSuccessfully").toBool();
 }
 
 bool MainWindow::openSessionFile(const QString &path)

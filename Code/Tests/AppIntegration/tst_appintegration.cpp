@@ -1456,6 +1456,28 @@ private slots:
         QVERIFY(sessions(window)->closeAllSessions());
     }
 
+    void openingInvalidPathsReportsFailureButKeepsRepairTab()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString left = directory.filePath("left.csv");
+        const QString right = directory.filePath("right.csv");
+        writeFile(left, "id,value\n1,left\n");
+        writeFile(right, "id,value\n1,\"unterminated");
+        MainWindow window;
+        QVERIFY(!window.openPaths({left, right}, QStringLiteral("table")));
+        auto *failed = qobject_cast<TableCompareSession *>(sessions(window)->currentSession());
+        QVERIFY(failed);
+        QVERIFY(failed->state() != CompareSession::State::Open);
+        QCOMPARE(failed->rightPath(), right);
+
+        writeFile(right, "id,value\n1,right\n");
+        QVERIFY(window.openPaths({left, right}, QStringLiteral("table")));
+        auto *opened = qobject_cast<TableCompareSession *>(sessions(window)->currentSession());
+        QVERIFY(opened);
+        QCOMPARE(opened->state(), CompareSession::State::Open);
+    }
+
     void opensTextFolderHexTableAndArchiveInActualTabs()
     {
         QTemporaryDir directory;
