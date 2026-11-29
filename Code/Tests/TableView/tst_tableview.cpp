@@ -7,6 +7,7 @@
 #include <QDir>
 #include <QFile>
 #include <QItemSelectionModel>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
@@ -498,6 +499,52 @@ private slots:
         QCOMPARE(session.parseOptions(true).delimiter, QStringLiteral("||"));
         QCOMPARE(session.leftDocument().columnCount(), 2);
         QCOMPARE(left->count(), presets);
+    }
+
+    void keyboardOpensReadOnlyDetailsForActiveCell()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath("left.csv");
+        const auto rightPath = directory.filePath("right.csv");
+        writeFile(leftPath, "id,value\na,LEFT\n");
+        writeFile(rightPath, "id,value\na,RIGHT\n");
+        TableCompareSession session(leftPath, rightPath);
+        QVERIFY(session.open());
+        QScopedPointer<QWidget> widget(session.createWidget());
+        auto *left = widget->findChild<QTableView *>("leftTable");
+        auto *right = widget->findChild<QTableView *>("rightTable");
+        QVERIFY(left && right);
+        widget->show();
+        QApplication::setActiveWindow(widget.data());
+        const auto openWithKey = [&](QTableView *view, Qt::Key key, Qt::KeyboardModifiers modifiers,
+                                     bool autoRepeat = false) {
+            view->setFocus();
+            view->setCurrentIndex(view->model()->index(0, 1));
+            QCoreApplication::processEvents();
+            QString body;
+            QTimer timer;
+            timer.setSingleShot(true);
+            connect(&timer, &QTimer::timeout, widget.data(), [&] {
+                if (auto *dialog = widget->findChild<QDialog *>()) {
+                    if (auto *text = dialog->findChild<QTextEdit *>(); text && text->isReadOnly())
+                        body = text->toPlainText();
+                    dialog->accept();
+                }
+            });
+            timer.start(0);
+            if (autoRepeat) {
+                QKeyEvent repeat(QEvent::KeyPress, key, modifiers, QString(), true);
+                QApplication::sendEvent(view, &repeat);
+            } else {
+                QTest::keyClick(view, key, modifiers);
+            }
+            return body;
+        };
+        QCOMPARE(openWithKey(left, Qt::Key_Return, Qt::NoModifier), QString("LEFT"));
+        QCOMPARE(openWithKey(right, Qt::Key_Enter, Qt::KeypadModifier), QString("RIGHT"));
+        QVERIFY(openWithKey(left, Qt::Key_Return, Qt::ControlModifier).isEmpty());
+        QVERIFY(openWithKey(right, Qt::Key_Enter, Qt::KeypadModifier, true).isEmpty());
     }
 
     void formatControlsApplyIndependentDelimiters()

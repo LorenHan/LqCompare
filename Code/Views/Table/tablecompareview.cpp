@@ -19,6 +19,7 @@
 #include <QPushButton>
 #include <QScrollBar>
 #include <QSignalBlocker>
+#include <QKeyEvent>
 #include <QSplitter>
 #include <QStandardItemModel>
 #include <QStyledItemDelegate>
@@ -375,6 +376,7 @@ TableCompareView::TableCompareView(TableCompareSession *session, QWidget *parent
         m_tables[side]->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
         connect(m_tables[side], &QTableView::doubleClicked, this,
                 [this, side](const QModelIndex &index) { showCell(side == 0, index); });
+        m_tables[side]->installEventFilter(this);
         connect(m_tables[side], &QTableView::clicked, this, [this, side](const QModelIndex &index) {
             const int resultRow = m_models[side]->resultRow(index.row());
             const int difference = m_session->comparison().differences.indexOf(resultRow);
@@ -393,7 +395,7 @@ TableCompareView::TableCompareView(TableCompareSession *session, QWidget *parent
     m_summary->setTextFormat(Qt::PlainText);
     m_summary->setWordWrap(true);
     layout->addWidget(m_summary);
-    auto *support = new QLabel(tr("Read only: CSV / TSV / literal separators. XLSX, XLS and HTML tables are not supported. Double-click a cell for full text. ∅ means missing."), this);
+    auto *support = new QLabel(tr("Read only: CSV / TSV / literal separators. XLSX, XLS and HTML tables are not supported. Double-click a cell or press Enter for full text. ∅ means missing."), this);
     support->setWordWrap(true);
     layout->addWidget(support);
     connect(session, &TableCompareSession::comparisonChanged, this, &TableCompareView::refresh);
@@ -507,6 +509,26 @@ void TableCompareView::selectDifference(int index)
         m_tables[side]->selectRow(row);
         m_tables[side]->scrollTo(m_models[side]->index(row, 0));
     }
+}
+
+bool TableCompareView::eventFilter(QObject *watched, QEvent *event)
+{
+    if (event->type() == QEvent::KeyPress) {
+        const auto *key = static_cast<QKeyEvent *>(event);
+        if ((key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter)
+            && !(key->modifiers() & ~Qt::KeypadModifier)) {
+            for (int side = 0; side < 2; ++side) {
+                if (watched != m_tables[side])
+                    continue;
+                const auto cell = m_tables[side]->currentIndex();
+                // 仅在表格内处理回车，路径编辑框仍使用自己的回车功能。
+                if (!key->isAutoRepeat() && cell.isValid() && !m_tables[side]->isColumnHidden(cell.column()))
+                    showCell(side == 0, cell);
+                return true;
+            }
+        }
+    }
+    return QWidget::eventFilter(watched, event);
 }
 
 void TableCompareView::showCell(bool left, const QModelIndex &index)

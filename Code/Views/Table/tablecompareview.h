@@ -38,6 +38,9 @@ class TableCompareView : public QWidget {
 public:
     explicit TableCompareView(TableCompareSession *session, QWidget *parent = nullptr);
 
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override;
+
 private:
     void refresh();
     void choosePath(bool left);
