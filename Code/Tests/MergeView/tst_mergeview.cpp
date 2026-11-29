@@ -62,6 +62,7 @@ private slots:
     void twoWayMode();
     void invalidInputs();
     void viewAndTyping();
+    void typingKeepsNonbreakingSpaceInMergeOutput();
     void localShortcutsCanBeDelegated();
     void standaloneShortcutsExecuteOnce();
     void globalShortcutsExecuteOnce_data();
@@ -256,6 +257,28 @@ void MergeViewTests::viewAndTyping()
     }
     s.close(); QVERIFY(!view->isEnabled());
 }
+void MergeViewTests::typingKeepsNonbreakingSpaceInMergeOutput()
+{
+    Fixture f;
+    const QString original = QStringLiteral("a\u00a0b\n");
+    QVERIFY(f.write(original.toUtf8(), original.toUtf8(), original.toUtf8()));
+    TextMergeSession session(f.base, f.left, f.right, f.output);
+    QVERIFY(session.open());
+    QScopedPointer<QWidget> view(session.createWidget());
+    auto *output = view->findChild<QPlainTextEdit *>(QStringLiteral("mergeOutputPane"));
+    QVERIFY(output);
+    QCOMPARE(session.outputText(), original);
+    auto cursor = output->textCursor();
+    cursor.movePosition(QTextCursor::End);
+    output->setTextCursor(cursor);
+    QTest::keyClicks(output, "tail");
+    QCOMPARE(session.outputText(), original + QStringLiteral("tail"));
+    QVERIFY(session.save());
+    QFile written(f.output);
+    QVERIFY(written.open(QIODevice::ReadOnly));
+    QCOMPARE(written.readAll(), original.toUtf8() + QByteArray("tail"));
+}
+
 void MergeViewTests::localShortcutsCanBeDelegated()
 {
     Fixture f; QVERIFY(f.write("base\n","left\n","base\n"));

@@ -14,12 +14,20 @@
 #include <QSplitter>
 #include <QTextBlock>
 #include <QTextCursor>
+#include <QTextDocument>
 #include <QTimer>
 #include <QToolBar>
 #include <QVBoxLayout>
 
 namespace LqCompare {
 namespace {
+QString mergeEditorText(const QPlainTextEdit *editor)
+{
+    // 保留原文中的不换行空格，只有 Qt 段落分隔符应还原成换行。
+    QString text = editor->document()->toRawText();
+    return text.replace(QChar::ParagraphSeparator, QLatin1Char('\n'));
+}
+
 class MergeEditor : public QPlainTextEdit {
 public:
     explicit MergeEditor(TextMergeSession *session, QWidget *parent) : QPlainTextEdit(parent), m_session(session) {}
@@ -167,7 +175,7 @@ TextMergeView::TextMergeView(TextMergeSession *session, QWidget *parent)
     connect(m_output, &QPlainTextEdit::textChanged, this, [this] {
         if (m_refreshing || !m_session) return;
         QString error;
-        if (!m_session->setOutputText(m_output->toPlainText(), &error)) { refresh(); showError(error); }
+        if (!m_session->setOutputText(mergeEditorText(m_output), &error)) { refresh(); showError(error); }
     });
     connect(m_output, &QPlainTextEdit::cursorPositionChanged, this, [this] {
         if (m_refreshing || !m_session) return;
@@ -191,7 +199,7 @@ void TextMergeView::refresh()
     if (!m_session || m_refreshing) return;
     m_refreshing = true;
     auto setText = [](QPlainTextEdit *editor, const QString &text) {
-        if (editor->toPlainText() == text) return;
+        if (mergeEditorText(editor) == text) return;
         const QSignalBlocker blocker(editor);
         const int cursor = editor->textCursor().position();
         const int scroll = editor->verticalScrollBar()->value();
