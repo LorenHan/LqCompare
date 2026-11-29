@@ -934,6 +934,43 @@ private slots:
         QCOMPARE(left->textCursor().blockNumber(), 1);
     }
 
+    void ruleRealignmentRemapsSourceSelection()
+    {
+        TextCompareSession session;
+        QVERIFY(session.open());
+        auto options = session.comparisonOptions();
+        options.alignSimilarLines = false;
+        options.ignoreCase = false;
+        session.setComparisonOptions(options);
+        QVERIFY(session.setText(true, "TOP\nANCHOR\nonly-left\nkeep me\nold\nTAIL\n"));
+        QVERIFY(session.setText(false, "TOP\nonly-right\nanchor\nkeep me\nnew\nTAIL\n"));
+        QScopedPointer<QWidget> widget(session.createWidget());
+        auto *left = widget->findChild<TextPane *>("leftTextPane");
+        auto *ignoreCase = widget->findChild<QCheckBox *>("ignoreCase");
+        QVERIFY(left);
+        QVERIFY(ignoreCase);
+        QVERIFY(session.goToLine(4, true));
+        const int oldRow = left->textCursor().blockNumber();
+        const auto oldNumbers = left->lineNumbers();
+        auto cursor = left->textCursor();
+        // 反向选择，光标和锚点的顺序也应保留。
+        cursor.setPosition(cursor.position() + 7);
+        cursor.setPosition(cursor.position() - 5, QTextCursor::KeepAnchor);
+        left->setTextCursor(cursor);
+        QCOMPARE(left->textCursor().selectedText(), QStringLiteral("ep me"));
+        ignoreCase->setChecked(true);
+        const auto newNumbers = left->lineNumbers();
+        QVERIFY(oldNumbers != newNumbers);
+        const int expectedRow = newNumbers.indexOf(3);
+        QVERIFY(expectedRow >= 0);
+        QVERIFY(oldRow != expectedRow);
+        QCOMPARE(left->textCursor().blockNumber(), expectedRow);
+        QCOMPARE(left->textCursor().selectedText(), QStringLiteral("ep me"));
+        QCOMPARE(left->textCursor().positionInBlock(), 2);
+        QCOMPARE(left->textCursor().anchor() - left->textCursor().block().position(), 7);
+        QCOMPARE(session.currentDifference(), -1);
+    }
+
     void restoredRuleSettingsRecompute()
     {
         TextCompareSession session;

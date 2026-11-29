@@ -4,6 +4,7 @@
 
 #include <QFileInfo>
 #include <QSignalBlocker>
+#include <QScopedValueRollback>
 #include <algorithm>
 #include <array>
 #include <optional>
@@ -188,6 +189,7 @@ void TextCompareSession::recompute(bool ruleRefresh)
         m_currentDifference = m_differenceRuns.isEmpty() ? -1
             : qBound(0, m_currentDifference, m_differenceRuns.size() - 1);
     }
+    const QScopedValueRollback<bool> refreshing(m_refreshingRules, ruleRefresh);
     refreshComparisonState();
 }
 

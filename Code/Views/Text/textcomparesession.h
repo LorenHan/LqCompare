@@ -44,6 +44,7 @@ public:
     /// 就会跳到另一处去。
     int differenceIndexOfBlock(int block) const;
     void setNavigationAnchor(int row) { m_navigationAnchor = row; }
+    bool isRefreshingRules() const { return m_refreshingRules; }
 
     bool setPaths(const QString &left, const QString &right, QString *error = nullptr);
     void setComparisonOptions(const Text::CompareOptions &options);
@@ -152,6 +153,7 @@ private:
     Text::BomSavePolicy m_rightBomSavePolicy = Text::BomSavePolicy::Preserve;
     int m_currentDifference = -1;
     int m_navigationAnchor = -1;
+    bool m_refreshingRules = false;
     /// 每一处改动对应的块下标区间（闭区间），见 `differenceCount()`。
     QVector<Text::DifferenceRun> m_differenceRuns;
     QVector<BufferState> m_undo;

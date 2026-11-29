@@ -515,8 +515,36 @@ void TextCompareView::refresh()
             && paneDocument->blockCount() == content.size();
         for (QTextBlock block = paneDocument->firstBlock(); unchanged && block.isValid(); block = block.next())
             unchanged = block.text() == content.at(block.blockNumber());
-        if (!unchanged)
-            m_panes[side]->setPlainText(content.join(QLatin1Char('\n')));
+        if (!unchanged) {
+            int anchorRow = -1, anchorColumn = 0, caretRow = -1, caretColumn = 0;
+            auto *pane = m_panes[side];
+            if (samePair && m_session->isRefreshingRules()) {
+                const auto cursor = pane->textCursor();
+                const auto oldNumbers = pane->lineNumbers();
+                // 对齐重排时按原文行号和列恢复选区两端，不把占位行当成原文。
+                const auto map = [&](int position, int &row, int &column) {
+                    const auto block = paneDocument->findBlock(position);
+                    if (!block.isValid()) return;
+                    const int original = oldNumbers.value(block.blockNumber(), -1);
+                    if (original < 0) return;
+                    row = numbers.indexOf(original);
+                    column = position - block.position();
+                };
+                map(cursor.anchor(), anchorRow, anchorColumn);
+                map(cursor.position(), caretRow, caretColumn);
+            }
+            pane->setPlainText(content.join(QLatin1Char('\n')));
+            if (anchorRow >= 0 && caretRow >= 0) {
+                const auto anchor = paneDocument->findBlockByNumber(anchorRow);
+                const auto caret = paneDocument->findBlockByNumber(caretRow);
+                if (anchor.isValid() && caret.isValid()) {
+                    QTextCursor restored(anchor);
+                    restored.setPosition(anchor.position() + qMin(anchorColumn, anchor.length() - 1));
+                    restored.setPosition(caret.position() + qMin(caretColumn, caret.length() - 1), QTextCursor::KeepAnchor);
+                    pane->setTextCursor(restored);
+                }
+            }
+        }
         m_displayedPaths[side] = m_appliedPaths[side];
         m_panes[side]->setLineNumbers(numbers, clipboardSources);
         m_panes[side]->verticalScrollBar()->setValue(position);
