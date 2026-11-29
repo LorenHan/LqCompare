@@ -292,7 +292,8 @@ void ArchiveCompareView::navigateDifference(bool forward)
     const int current = m_table->currentIndex().row();
     int destination = forward ? m_visibleDifferences.first() : m_visibleDifferences.last();
     if (current >= 0) {
-        destination = forward ? m_visibleDifferences.last() : m_visibleDifferences.first();
+        // 已超过该方向的最后一处差异时，别倒着跳回另一行。
+        destination = -1;
         if (forward) {
             for (int row : m_visibleDifferences) {
                 if (row > current) { destination = row; break; }
@@ -303,6 +304,7 @@ void ArchiveCompareView::navigateDifference(bool forward)
             }
         }
     }
+    if (destination < 0) return;
     m_table->selectRow(destination);
     m_table->setCurrentIndex(m_proxy->index(destination, ArchiveEntryModel::Path));
     m_table->scrollTo(m_table->currentIndex());

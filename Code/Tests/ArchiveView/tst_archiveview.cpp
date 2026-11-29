@@ -132,6 +132,38 @@ private slots:
         QCOMPARE(table->model()->rowCount(), allRows);
     }
 
+    void archiveNavigationDoesNotReverseDirectionAtMatchingEdges()
+    {
+        Archive::Comparison comparison;
+        for (int i = 0; i < 3; ++i) {
+            Archive::Entry entry;
+            entry.path = QStringLiteral("entry-%1").arg(i);
+            comparison.left.entries.append(entry);
+            Archive::Row row;
+            row.path = entry.path;
+            row.leftIndex = i;
+            row.difference = i == 1 ? Archive::Difference::LeftOnly : Archive::Difference::MatchingMetadata;
+            comparison.rows.append(row);
+        }
+        ArchiveCompareView view;
+        view.setComparison(comparison);
+        auto *table = view.findChild<QTableView *>("archiveEntries");
+        auto *next = view.findChild<QPushButton *>("archiveNextDifference");
+        auto *previous = view.findChild<QPushButton *>("archivePreviousDifference");
+        QVERIFY(table && next && previous);
+        QCOMPARE(table->model()->rowCount(), 3);
+        table->setCurrentIndex(table->model()->index(2, ArchiveEntryModel::Path));
+        next->click();
+        QCOMPARE(table->currentIndex().data().toString(), QStringLiteral("entry-2"));
+        previous->click();
+        QCOMPARE(table->currentIndex().data().toString(), QStringLiteral("entry-1"));
+        table->setCurrentIndex(table->model()->index(0, ArchiveEntryModel::Path));
+        previous->click();
+        QCOMPARE(table->currentIndex().data().toString(), QStringLiteral("entry-0"));
+        next->click();
+        QCOMPARE(table->currentIndex().data().toString(), QStringLiteral("entry-1"));
+    }
+
     void failedReplacementKeepsResult_data()
     {
         QTest::addColumn<QString>("badFile");
