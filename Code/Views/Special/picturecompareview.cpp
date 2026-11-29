@@ -103,8 +103,10 @@ protected:
     }
     void wheelEvent(QWheelEvent *event) override
     {
-        if (event->modifiers() & Qt::ControlModifier) {
-            if (zoomRequested) zoomRequested(m_zoom * (event->angleDelta().y() > 0 ? 1.25 : 0.8));
+        const int vertical = event->angleDelta().y();
+        if ((event->modifiers() & Qt::ControlModifier) && vertical != 0) {
+            // 横向滚动和触控板滚动结束事件没有垂直角度，不能触发缩小。
+            if (zoomRequested) zoomRequested(m_zoom * std::pow(1.25, vertical / 120.0));
             event->accept();
         } else event->ignore();
     }

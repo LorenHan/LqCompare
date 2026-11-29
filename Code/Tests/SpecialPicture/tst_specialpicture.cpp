@@ -11,6 +11,7 @@
 #include <QSpinBox>
 #include <QSplitter>
 #include <QTemporaryDir>
+#include <QWheelEvent>
 #include <QtEndian>
 
 #include "picturediff.h"
@@ -63,6 +64,7 @@ private slots:
     void emptySessionAndPathSelection();
     void settingsRecompute();
     void viewModesZoomAndSync();
+    void controlWheelZoomUsesVerticalAngle();
     void viewFitUsesNarrowerPane();
     void viewNextRevealsEdgeInBothPanes_data();
     void viewNextRevealsEdgeInBothPanes();
@@ -334,6 +336,40 @@ void SpecialPictureTests::settingsRecompute()
     QCOMPARE(session.sessionSettings()->value(QStringLiteral("picture.alphaMode")).toInt(), 1);
     QCOMPARE(session.comparison().differentPixels, qint64(0));
     QVERIFY(!session.isDirty());
+}
+
+void SpecialPictureTests::controlWheelZoomUsesVerticalAngle()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString left = dir.filePath(QStringLiteral("left.png"));
+    const QString right = dir.filePath(QStringLiteral("right.png"));
+    const QImage image = solid({40, 30}, qRgb(30, 110, 180));
+    QVERIFY(image.save(left));
+    QVERIFY(image.save(right));
+    PictureCompareSession session(left, right);
+    QVERIFY(session.open());
+    std::unique_ptr<PictureCompareView> view(qobject_cast<PictureCompareView *>(session.createWidget()));
+    QVERIFY(view);
+    auto *area = view->findChild<QScrollArea *>(QStringLiteral("pictureLeftScroll"));
+    QVERIFY(area && area->widget());
+    QWidget *canvas = area->widget();
+    const auto wheel = [canvas](QPoint angle, Qt::ScrollPhase phase, Qt::KeyboardModifiers modifiers) {
+        QWheelEvent event(QPointF(5, 5), QPointF(5, 5), QPoint(), angle,
+                          Qt::NoButton, modifiers, phase, false);
+        QApplication::sendEvent(canvas, &event);
+    };
+    QCOMPARE(view->zoomFactor(), 1.0);
+    wheel(QPoint(120, 0), Qt::ScrollUpdate, Qt::ControlModifier);
+    QCOMPARE(view->zoomFactor(), 1.0);
+    wheel(QPoint(), Qt::ScrollEnd, Qt::ControlModifier);
+    QCOMPARE(view->zoomFactor(), 1.0);
+    wheel(QPoint(0, 240), Qt::NoScrollPhase, Qt::NoModifier);
+    QCOMPARE(view->zoomFactor(), 1.0);
+    wheel(QPoint(0, 240), Qt::NoScrollPhase, Qt::ControlModifier);
+    QVERIFY(qAbs(view->zoomFactor() - 1.5625) < 0.001);
+    wheel(QPoint(0, -240), Qt::NoScrollPhase, Qt::ControlModifier);
+    QCOMPARE(view->zoomFactor(), 1.0);
 }
 
 void SpecialPictureTests::viewModesZoomAndSync()
