@@ -43,17 +43,21 @@ bool VersionCompareSession::startLoad(const QString &left, const QString &right,
     connect(watcher, &QFutureWatcher<PairResult>::finished, this, [this, watcher, generation, leftPath, rightPath] {
         const PairResult result = watcher->result(); watcher->deleteLater();
         if (generation != m_generation || state() == State::Closed) return;
-        m_busy = false; emit busyChanged(false); reportProgress(0, 0);
+        reportProgress(0, 0);
         if (!result.error.isEmpty()) {
             if (m_loaded) emit pathsChanged(); // Displayed paths must match retained rows.
             setStatusText(m_loaded ? tr("Loading failed; previous comparison retained") : tr("Version information could not be loaded"));
+            m_busy = false; emit busyChanged(false);
             reportError(result.error);
             emit loadFinished(false, result.error);
             return;
         }
         m_left = result.left; m_right = result.right;
         m_leftPath = leftPath; m_rightPath = rightPath; m_loaded = true;
-        updateTitle(); setDirty(false); emit pathsChanged(); updateComparison(); emit loadFinished(true, {});
+        // 对外恢复空闲前，先完整发布新比较及其报表数据。
+        updateTitle(); setDirty(false); emit pathsChanged(); updateComparison();
+        m_busy = false; emit busyChanged(false);
+        emit loadFinished(true, {});
     });
     watcher->setFuture(QtConcurrent::run([leftPath, rightPath] {
         PairResult result;

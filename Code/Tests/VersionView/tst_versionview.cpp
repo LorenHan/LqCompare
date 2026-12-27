@@ -23,6 +23,7 @@ private slots:
     void nonPeMetadataAndExport();
     void reloadFailureRetainsComparison();
     void exportWaitsForCurrentComparison();
+    void reportUsesPublishedRowsWhenBusyClears();
     void pathFailureRestoresDisplayedSources();
     void closedWorkerCannotPublish();
     void destroyedSessionWithWorker();
@@ -133,6 +134,25 @@ void VersionViewTests::exportWaitsForCurrentComparison()
     QTRY_COMPARE(finished.size(), 3); QVERIFY(!finished.at(2).at(0).toBool());
     QVERIFY(button->isEnabled()); QVERIFY(session.exportCsv(csv, &error));
     QCOMPARE(read(csv), report);
+}
+void VersionViewTests::reportUsesPublishedRowsWhenBusyClears()
+{
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    const auto left = dir.filePath(QStringLiteral("left.dll")), right = dir.filePath(QStringLiteral("right.dll"));
+    const auto csv = dir.filePath(QStringLiteral("report.csv"));
+    QVERIFY(write(left, PeFixtures::image())); QVERIFY(write(right, PeFixtures::image()));
+    VersionCompareSession session(left, right);
+    QSignalSpy finished(&session, &VersionCompareSession::loadFinished);
+    QVERIFY(session.open()); QTRY_COMPARE(finished.size(), 1);
+    bool exported = false;
+    connect(&session, &VersionCompareSession::busyChanged, this, [&](bool busy) {
+        if (!busy) exported = session.exportCsv(csv);
+    });
+    QVERIFY(write(right, PeFixtures::image(true))); QVERIFY(session.reload());
+    QTRY_COMPARE(finished.size(), 2); QVERIFY(finished.at(1).at(0).toBool());
+    QVERIFY(exported);
+    QVERIFY(session.rightInfo().pe32Plus);
+    QVERIFY(read(csv).contains("PE32+"));
 }
 void VersionViewTests::pathFailureRestoresDisplayedSources()
 {
