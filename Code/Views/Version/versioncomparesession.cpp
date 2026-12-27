@@ -98,6 +98,8 @@ void VersionCompareSession::updateComparison()
 }
 bool VersionCompareSession::exportCsv(const QString &path, QString *error) const
 {
+    // 读取新版本时，不能把上一次比较结果当成新报表导出。
+    if (m_busy) return reject(error, tr("Wait for the version comparison to finish."));
     if (!m_loaded) return reject(error, tr("There is no comparison to export."));
     const QFileInfo target(path);
     for (const QString &input : {m_leftPath, m_rightPath}) {

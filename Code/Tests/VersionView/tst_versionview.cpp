@@ -22,6 +22,7 @@ private slots:
     void asynchronousPeComparisonAndView();
     void nonPeMetadataAndExport();
     void reloadFailureRetainsComparison();
+    void exportWaitsForCurrentComparison();
     void pathFailureRestoresDisplayedSources();
     void closedWorkerCannotPublish();
     void destroyedSessionWithWorker();
@@ -105,6 +106,33 @@ void VersionViewTests::reloadFailureRetainsComparison()
     QVERIFY(session.statusText().contains(QStringLiteral("previous comparison retained")));
     QVERIFY(write(right, PeFixtures::image(true))); QVERIFY(session.reload());
     QTRY_COMPARE(finished.size(), 3); QVERIFY(finished.at(2).at(0).toBool()); QVERIFY(session.rightInfo().pe32Plus);
+}
+void VersionViewTests::exportWaitsForCurrentComparison()
+{
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    const auto left = dir.filePath(QStringLiteral("left.dll")), right = dir.filePath(QStringLiteral("right.dll"));
+    const auto csv = dir.filePath(QStringLiteral("report.csv"));
+    QVERIFY(write(left, PeFixtures::image())); QVERIFY(write(right, PeFixtures::image()));
+    QVERIFY(write(csv, QByteArrayLiteral("existing report")));
+    VersionCompareSession session(left, right);
+    QSignalSpy finished(&session, &VersionCompareSession::loadFinished);
+    QVERIFY(session.open()); QTRY_COMPARE(finished.size(), 1); QVERIFY(session.isLoaded());
+    QScopedPointer<QWidget> view(session.createWidget());
+    auto *button = view->findChild<QPushButton *>(QStringLiteral("versionExportCsv"));
+    QVERIFY(button); QVERIFY(button->isEnabled());
+    QVERIFY(write(right, PeFixtures::image(true))); QVERIFY(session.reload());
+    QVERIFY(session.isBusy()); QVERIFY(!button->isEnabled());
+    QString error; QVERIFY(!session.exportCsv(csv, &error)); QVERIFY(!error.isEmpty());
+    QCOMPARE(read(csv), QByteArrayLiteral("existing report"));
+    QTRY_COMPARE(finished.size(), 2); QVERIFY(finished.at(1).at(0).toBool());
+    QVERIFY(button->isEnabled()); QVERIFY(session.exportCsv(csv, &error));
+    const auto report = read(csv); QVERIFY(report.contains("PE32+"));
+    QVERIFY(write(right, QByteArrayLiteral("MZbroken"))); QVERIFY(session.reload());
+    QVERIFY(!button->isEnabled()); QVERIFY(!session.exportCsv(csv, &error));
+    QCOMPARE(read(csv), report);
+    QTRY_COMPARE(finished.size(), 3); QVERIFY(!finished.at(2).at(0).toBool());
+    QVERIFY(button->isEnabled()); QVERIFY(session.exportCsv(csv, &error));
+    QCOMPARE(read(csv), report);
 }
 void VersionViewTests::pathFailureRestoresDisplayedSources()
 {

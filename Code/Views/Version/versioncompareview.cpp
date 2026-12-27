@@ -48,8 +48,10 @@ VersionCompareView::VersionCompareView(VersionCompareSession *session, QWidget *
     connect(ignore, &QCheckBox::toggled, this, options); connect(padding, QOverload<int>::of(&QComboBox::currentIndexChanged), this, options);
     toolbar->addStretch();
     auto *exportButton = new QPushButton(tr("Export CSV…"), this); exportButton->setObjectName(QStringLiteral("versionExportCsv")); toolbar->addWidget(exportButton);
-    exportButton->setEnabled(session->isLoaded());
-    connect(session, &VersionCompareSession::comparisonChanged, exportButton, [session, exportButton] { exportButton->setEnabled(session->isLoaded()); });
+    const auto updateExport = [session, exportButton] { exportButton->setEnabled(session->isLoaded() && !session->isBusy()); };
+    updateExport();
+    connect(session, &VersionCompareSession::comparisonChanged, exportButton, updateExport);
+    connect(session, &VersionCompareSession::busyChanged, exportButton, updateExport);
     connect(exportButton, &QPushButton::clicked, this, [this, session] {
         const QString path = QFileDialog::getSaveFileName(this, tr("Export version comparison"), QStringLiteral("version-comparison.csv"), tr("CSV files (*.csv)"));
         if (path.isEmpty()) return;
