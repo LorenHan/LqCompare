@@ -24,6 +24,7 @@ private slots:
     void reloadFailureRetainsComparison();
     void exportWaitsForCurrentComparison();
     void reportUsesPublishedRowsWhenBusyClears();
+    void exportRequiresComparedPaths();
     void pathFailureRestoresDisplayedSources();
     void closedWorkerCannotPublish();
     void destroyedSessionWithWorker();
@@ -153,6 +154,39 @@ void VersionViewTests::reportUsesPublishedRowsWhenBusyClears()
     QVERIFY(exported);
     QVERIFY(session.rightInfo().pe32Plus);
     QVERIFY(read(csv).contains("PE32+"));
+}
+void VersionViewTests::exportRequiresComparedPaths()
+{
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    const auto left = dir.filePath(QStringLiteral("left.dll")), right = dir.filePath(QStringLiteral("right.dll"));
+    const auto next = dir.filePath(QStringLiteral("new.dll"));
+    QVERIFY(write(left, PeFixtures::image())); QVERIFY(write(right, PeFixtures::image()));
+    QVERIFY(write(next, PeFixtures::image(true)));
+    VersionCompareSession session(left, right); QSignalSpy finished(&session, &VersionCompareSession::loadFinished);
+    QVERIFY(session.open()); QTRY_COMPARE(finished.size(), 1); QVERIFY(session.isLoaded());
+    QScopedPointer<QWidget> view(session.createWidget());
+    auto *leftEdit = view->findChild<QLineEdit *>(QStringLiteral("versionLeftPath"));
+    auto *rightEdit = view->findChild<QLineEdit *>(QStringLiteral("versionRightPath"));
+    auto *exportButton = view->findChild<QPushButton *>(QStringLiteral("versionExportCsv"));
+    auto *compare = view->findChild<QPushButton *>(QStringLiteral("versionCompareButton"));
+    QVERIFY(leftEdit && rightEdit && exportButton && compare);
+    QVERIFY(exportButton->isEnabled());
+    leftEdit->setText(next); QVERIFY(!exportButton->isEnabled());
+    leftEdit->setText(left); QVERIFY(exportButton->isEnabled());
+    rightEdit->clear(); QVERIFY(!exportButton->isEnabled());
+    compare->click(); QVERIFY(!session.isBusy()); QVERIFY(!exportButton->isEnabled());
+    rightEdit->setText(right); QVERIFY(exportButton->isEnabled());
+    rightEdit->setText(next); QVERIFY(!exportButton->isEnabled());
+    compare->click(); QVERIFY(session.isBusy()); QVERIFY(!exportButton->isEnabled());
+    QTRY_COMPARE(finished.size(), 2); QVERIFY(finished.at(1).at(0).toBool());
+    QCOMPARE(session.rightPath(), next); QVERIFY(session.rightInfo().pe32Plus);
+    QVERIFY(exportButton->isEnabled());
+    rightEdit->setText(dir.filePath(QStringLiteral("missing.dll")));
+    QVERIFY(!exportButton->isEnabled());
+    compare->click();
+    QTRY_COMPARE(finished.size(), 3); QVERIFY(!finished.at(2).at(0).toBool());
+    QCOMPARE(rightEdit->text(), next);
+    QVERIFY(exportButton->isEnabled());
 }
 void VersionViewTests::pathFailureRestoresDisplayedSources()
 {

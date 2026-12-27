@@ -48,13 +48,21 @@ VersionCompareView::VersionCompareView(VersionCompareSession *session, QWidget *
     connect(ignore, &QCheckBox::toggled, this, options); connect(padding, QOverload<int>::of(&QComboBox::currentIndexChanged), this, options);
     toolbar->addStretch();
     auto *exportButton = new QPushButton(tr("Export CSV…"), this); exportButton->setObjectName(QStringLiteral("versionExportCsv")); toolbar->addWidget(exportButton);
-    const auto updateExport = [session, exportButton] { exportButton->setEnabled(session->isLoaded() && !session->isBusy()); };
+    const auto canExport = [this, session] {
+        return session->isLoaded() && !session->isBusy()
+            && m_leftPath->text() == session->leftPath()
+            && m_rightPath->text() == session->rightPath();
+    };
+    const auto updateExport = [canExport, exportButton] { exportButton->setEnabled(canExport()); };
+    connect(m_leftPath, &QLineEdit::textChanged, exportButton, updateExport);
+    connect(m_rightPath, &QLineEdit::textChanged, exportButton, updateExport);
     updateExport();
     connect(session, &VersionCompareSession::comparisonChanged, exportButton, updateExport);
     connect(session, &VersionCompareSession::busyChanged, exportButton, updateExport);
-    connect(exportButton, &QPushButton::clicked, this, [this, session] {
+    connect(exportButton, &QPushButton::clicked, this, [this, session, canExport] {
+        if (!canExport()) return;
         const QString path = QFileDialog::getSaveFileName(this, tr("Export version comparison"), QStringLiteral("version-comparison.csv"), tr("CSV files (*.csv)"));
-        if (path.isEmpty()) return;
+        if (path.isEmpty() || !canExport()) return;
         QString error; session->exportCsv(path, &error); m_error->setText(error); m_error->setVisible(!error.isEmpty());
     });
     layout->addLayout(toolbar);
@@ -70,6 +78,7 @@ VersionCompareView::VersionCompareView(VersionCompareSession *session, QWidget *
     auto *status = new QLabel(session->statusText(), this); status->setObjectName(QStringLiteral("versionStatus")); status->setWordWrap(true); layout->addWidget(status);
     connect(session, &CompareSession::statusTextChanged, status, &QLabel::setText);
     connect(session, &VersionCompareSession::pathsChanged, this, [this] { m_leftPath->setText(m_session->leftPath()); m_rightPath->setText(m_session->rightPath()); });
+    connect(session, &VersionCompareSession::pathsChanged, exportButton, updateExport);
     connect(session, &VersionCompareSession::comparisonChanged, this, &VersionCompareView::refresh);
     connect(session, &VersionCompareSession::loadFinished, this, [this](bool, const QString &error) { m_error->setText(error); m_error->setVisible(!error.isEmpty()); });
     refresh();
