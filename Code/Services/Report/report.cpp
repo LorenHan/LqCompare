@@ -424,6 +424,14 @@ bool writeFile(const QString &path, const Model &model, const Options &options, 
     if (!file.open(QIODevice::WriteOnly)) return fail(QStringLiteral("无法创建报表：") + file.errorString());
     if (!write(&file, model, options, error, cancelled, progress)) { file.cancelWriting(); return false; }
     if (cancelled && cancelled->load()) { file.cancelWriting(); return fail(QStringLiteral("报表生成已取消")); }
+    // Streaming may take time and the progress callback can process events.
+    // Recheck the destination immediately before committing the temporary file.
+    const QFileInfo finalDestination(path);
+    if (finalDestination.isSymLink() || (!overwrite && finalDestination.exists())
+            || sameFile(path, model.metadata.leftSource) || sameFile(path, model.metadata.rightSource)) {
+        file.cancelWriting();
+        return fail(QStringLiteral("报表生成期间目标已出现或发生变化，请重新选择输出路径"));
+    }
     if (!file.commit()) return fail(QStringLiteral("报表原子保存失败：") + file.errorString());
     return true;
 }

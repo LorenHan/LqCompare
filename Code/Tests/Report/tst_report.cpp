@@ -506,6 +506,49 @@ private slots:
         QVERIFY(readBytes(path) != original);
     }
 
+    void destinationCreatedDuringGenerationIsNotOverwritten()
+    {
+        QTemporaryDir dir; QVERIFY(dir.isValid());
+        const auto path = dir.filePath(QStringLiteral("new-report.html"));
+        const QByteArray competing("created while report streams");
+        bool created = false;
+        QString error;
+        const auto progress = [&](qint64, qint64) {
+            if (!created) { putBytes(path, competing); created = true; }
+        };
+        QVERIFY(!R::writeFile(path, fixtureModel(), {}, &error, nullptr, progress));
+        QVERIFY(created); QVERIFY(!error.isEmpty());
+        QCOMPARE(readBytes(path), competing);
+        QCOMPARE(QDir(dir.path()).entryList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot),
+                 QStringList{QStringLiteral("new-report.html")});
+    }
+
+    void destinationBecomesSymlinkDuringGeneration()
+    {
+#ifdef Q_OS_WIN
+        QSKIP("QFile::link creates a shortcut on Windows");
+#else
+        QTemporaryDir dir; QVERIFY(dir.isValid());
+        const auto path = dir.filePath(QStringLiteral("report.html"));
+        const auto target = dir.filePath(QStringLiteral("preserve.txt"));
+        const QByteArray original("preserve target");
+        putBytes(target, original);
+        bool attempted = false, linked = false;
+        QString error;
+        const auto progress = [&](qint64, qint64) {
+            if (!attempted) { attempted = true; linked = QFile::link(target, path); }
+        };
+        const bool written = R::writeFile(path, fixtureModel(), {}, &error, nullptr, progress, true);
+        QVERIFY(attempted);
+        if (!linked) QSKIP("Filesystem does not support symbolic links");
+        QVERIFY(!written); QVERIFY(!error.isEmpty());
+        QVERIFY(QFileInfo(path).isSymLink());
+        QCOMPARE(readBytes(target), original);
+        QCOMPARE(QDir(dir.path()).entryList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot),
+                 QStringList({QStringLiteral("preserve.txt"), QStringLiteral("report.html")}));
+#endif
+    }
+
     void cancelledFileLeavesNoPartialOutput_data()
     {
         QTest::addColumn<bool>("existing");
