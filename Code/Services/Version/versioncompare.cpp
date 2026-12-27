@@ -52,14 +52,24 @@ Fields flatten(const FileInfo &info)
     }
     QMap<QString, int> duplicates;
     for (const auto &s : info.imports) {
-        QString key = s.dll + QStringLiteral(" / ") + (s.byOrdinal ? QStringLiteral("#%1").arg(s.ordinal) : s.name);
+        // A literal name "#12" is not an ordinal import; reserve the escape
+        // prefix itself too so the displayed identities remain distinct.
+        QString name = s.name;
+        if (!s.byOrdinal && (name.startsWith(QLatin1Char('#')) || name.startsWith(QLatin1Char('\\'))))
+            name.prepend(QLatin1Char('\\'));
+        QString key = s.dll + QStringLiteral(" / ") + (s.byOrdinal ? QStringLiteral("#%1").arg(s.ordinal) : name);
         const int count = duplicates[key]++;
         if (count) key += QStringLiteral(" [%1]").arg(count + 1);
         add(tr("Imports"), key, s.byOrdinal ? tr("Ordinal %1").arg(s.ordinal) : s.name.isEmpty() ? tr("DLL dependency; no symbol entries") : tr("Name: %1; hint: %2").arg(s.name).arg(s.hint));
     }
     duplicates.clear();
     for (const auto &s : info.exports) {
-        QString key = QStringLiteral("#%1 / %2").arg(s.ordinal).arg(s.name.isEmpty() ? tr("Unnamed") : s.name);
+        QString name = s.name;
+        // The translated placeholder for a nameless export is not a symbol name.
+        if (name.isEmpty()) name = tr("Unnamed");
+        else if (name == tr("Unnamed") || name.startsWith(QLatin1Char('\\')))
+            name.prepend(QLatin1Char('\\'));
+        QString key = QStringLiteral("#%1 / %2").arg(s.ordinal).arg(name);
         const int count = duplicates[key]++;
         if (count) key += QStringLiteral(" [%1]").arg(count + 1);
         add(tr("Exports"), key, tr("RVA %1%2").arg(hex(s.address), s.forwarder.isEmpty() ? QString() : tr("; forwards to %1").arg(s.forwarder)));

@@ -48,6 +48,7 @@ private slots:
     void importsPreserveNamesOrdinalsAndHints();
     void importDependencyWithoutSymbolsIsExplicit();
     void exportsPreserveNamesOrdinalsAddressesAndForwarders();
+    void ordinalAndLiteralNamesStaySeparate();
     void duplicateSymbolsRemainVisible();
     void importNamesCannotOverwriteDuplicateRows();
     void exportNamesCannotOverwriteDuplicateRows();
@@ -360,6 +361,29 @@ void VersionCompareTests::exportsPreserveNamesOrdinalsAddressesAndForwarders()
     QVERIFY(!forwarded->versionNumber);
 }
 
+void VersionCompareTests::ordinalAndLiteralNamesStaySeparate()
+{
+    FileInfo left, right;
+    left.imports = {{"DLL", "", true, 12, 0}, {"DLL", "\\#12", false, 0, 0}, {"DLL", "Normal", false, 0, 0}};
+    right.imports = {{"DLL", "#12", false, 0, 0}, {"DLL", "\\#12", false, 0, 0}, {"DLL", "Normal", false, 0, 0}};
+    left.exports = {{"", "", 8, 0x1000}, {"\\Unnamed", "", 8, 0x1000}, {"Normal", "", 9, 0x2000}};
+    right.exports = {{"Unnamed", "", 8, 0x1000}, {"\\Unnamed", "", 8, 0x1000}, {"Normal", "", 9, 0x2000}};
+    const auto rows = compare(left, right);
+    const auto imports = groupRows(rows, "Imports"), exports = groupRows(rows, "Exports");
+    QCOMPARE(imports.size(), 4);
+    QCOMPARE(exports.size(), 4);
+    for (const auto &group : {imports, exports}) {
+        int removed = 0, added = 0, equal = 0;
+        for (const auto &row : group) {
+            removed += row.difference == Difference::LeftOnly;
+            added += row.difference == Difference::RightOnly;
+            equal += row.difference == Difference::Equal;
+        }
+        QCOMPARE(removed, 1); QCOMPARE(added, 1); QCOMPARE(equal, 2);
+    }
+    QVERIFY(findRow(rows, "Imports", "DLL / Normal"));
+    QVERIFY(findRow(rows, "Exports", "#9 / Normal"));
+}
 void VersionCompareTests::duplicateSymbolsRemainVisible()
 {
     FileInfo info;
