@@ -22,6 +22,14 @@ bool segments(QString text, bool allowV, QStringList *result)
     return true;
 }
 QString hex(quint64 value) { return QStringLiteral("0x%1").arg(value, 0, 16).toUpper(); }
+// Reserve the duplicate suffix namespace on both sides of a comparison.
+// Escape the escape character first, so literal backslashes stay distinct.
+QString escapeSymbol(QString name)
+{
+    name.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
+    name.replace(QLatin1Char('['), QStringLiteral("\\["));
+    return name;
+}
 struct Value { QString text; bool version = false; };
 using Fields = QMap<QPair<QString, QString>, Value>;
 Fields flatten(const FileInfo &info)
@@ -54,8 +62,8 @@ Fields flatten(const FileInfo &info)
     for (const auto &s : info.imports) {
         // A literal name "#12" is not an ordinal import; reserve the escape
         // prefix itself too so the displayed identities remain distinct.
-        QString name = s.name;
-        if (!s.byOrdinal && (name.startsWith(QLatin1Char('#')) || name.startsWith(QLatin1Char('\\'))))
+        QString name = escapeSymbol(s.name);
+        if (!s.byOrdinal && name.startsWith(QLatin1Char('#')))
             name.prepend(QLatin1Char('\\'));
         QString key = s.dll + QStringLiteral(" / ") + (s.byOrdinal ? QStringLiteral("#%1").arg(s.ordinal) : name);
         const int count = duplicates[key]++;
@@ -64,10 +72,10 @@ Fields flatten(const FileInfo &info)
     }
     duplicates.clear();
     for (const auto &s : info.exports) {
-        QString name = s.name;
+        QString name = escapeSymbol(s.name);
         // The translated placeholder for a nameless export is not a symbol name.
-        if (name.isEmpty()) name = tr("Unnamed");
-        else if (name == tr("Unnamed") || name.startsWith(QLatin1Char('\\')))
+        if (s.name.isEmpty()) name = escapeSymbol(tr("Unnamed"));
+        else if (s.name == tr("Unnamed"))
             name.prepend(QLatin1Char('\\'));
         QString key = QStringLiteral("#%1 / %2").arg(s.ordinal).arg(name);
         const int count = duplicates[key]++;

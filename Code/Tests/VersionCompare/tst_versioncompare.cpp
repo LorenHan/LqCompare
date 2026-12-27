@@ -52,6 +52,7 @@ private slots:
     void duplicateSymbolsRemainVisible();
     void importNamesCannotOverwriteDuplicateRows();
     void exportNamesCannotOverwriteDuplicateRows();
+    void duplicateSuffixNamesStaySeparateAcrossSides();
     void structuralFieldsRemainSeparate();
     void nonPeMetadataReportsNoVersion();
     void csvPreservesSpecialCharacters();
@@ -429,6 +430,29 @@ void VersionCompareTests::exportNamesCannotOverwriteDuplicateRows()
     QVERIFY(exportValues.contains("RVA 0X1000"));
     QVERIFY(exportValues.contains("RVA 0X2000"));
     QVERIFY(exportValues.contains("RVA 0X3000"));
+}
+
+void VersionCompareTests::duplicateSuffixNamesStaySeparateAcrossSides()
+{
+    FileInfo left, right;
+    left.imports = {{"DLL", "Same", false, 0, 1}, {"DLL", "Same", false, 0, 2}, {"DLL", "Same \\[2]", false, 0, 3}};
+    right.imports = {{"DLL", "Same", false, 0, 1}, {"DLL", "Same [2]", false, 0, 2}, {"DLL", "Same \\[2]", false, 0, 3}};
+    left.exports = {{"Same", "", 8, 0x1000}, {"Same", "", 8, 0x2000}, {"Same \\[2]", "", 8, 0x3000}};
+    right.exports = {{"Same", "", 8, 0x1000}, {"Same [2]", "", 8, 0x2000}, {"Same \\[2]", "", 8, 0x3000}};
+    const auto rows = compare(left, right);
+    for (const auto &groupName : {QStringLiteral("Imports"), QStringLiteral("Exports")}) {
+        const auto group = groupRows(rows, groupName);
+        QCOMPARE(group.size(), 4);
+        int equal = 0, removed = 0, added = 0;
+        for (const auto &row : group) {
+            equal += row.difference == Difference::Equal;
+            removed += row.difference == Difference::LeftOnly;
+            added += row.difference == Difference::RightOnly;
+        }
+        QCOMPARE(equal, 2); QCOMPARE(removed, 1); QCOMPARE(added, 1);
+    }
+    const auto *dupe = findRow(rows, "Exports", "#8 / Same [2]");
+    QVERIFY(dupe); QCOMPARE(dupe->difference, Difference::LeftOnly);
 }
 
 void VersionCompareTests::structuralFieldsRemainSeparate()
