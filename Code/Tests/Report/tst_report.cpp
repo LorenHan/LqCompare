@@ -506,6 +506,36 @@ private slots:
         QVERIFY(readBytes(path) != original);
     }
 
+    void bomOnlyDifferenceAffectsReportConclusion()
+    {
+        Text::Document utf8Bom, utf8Plain, utf16Bom;
+        QVERIFY(Text::Document::decode(QByteArray::fromHex("efbbbf") + QByteArray("same\n"), &utf8Bom));
+        QVERIFY(Text::Document::decode(QByteArray("same\n"), &utf8Plain));
+        QVERIFY(Text::Document::decode(QByteArray::fromHex("fffe730061006d0065000a00"), &utf16Bom));
+        QVERIFY(utf8Bom.hasBom()); QVERIFY(!utf8Plain.hasBom()); QVERIFY(utf16Bom.hasBom());
+        for (const auto *left : {&utf8Bom, &utf16Bom, &utf8Plain}) {
+            for (const auto policy : {Text::BomPolicy::TreatAsDifference, Text::BomPolicy::Ignore, Text::BomPolicy::Automatic}) {
+                Text::CompareOptions opts; opts.bomPolicy = policy;
+                const auto result = Text::compare(left->lines(), utf8Plain.lines(), opts);
+                QVERIFY(result.differences.isEmpty());
+                const auto model = R::fromText(*left, utf8Plain, result, opts);
+                const auto stats = R::statistics(model);
+                const bool differs = left != &utf8Plain && (policy == Text::BomPolicy::TreatAsDifference
+                    || (left == &utf16Bom && policy == Text::BomPolicy::Automatic));
+                QCOMPARE(stats.hasDifferences(), differs);
+                QCOMPARE(stats.changed, qint64(0));
+                QCOMPARE(stats.total, qint64(result.rows.size()));
+                for (const auto fmt : {R::Format::PlainText, R::Format::Html}) {
+                    R::Options out; out.format = fmt;
+                    const auto rendered = R::render(model, out);
+                    QVERIFY(rendered.contains(differs ? QStringLiteral("结论：有差异") : QStringLiteral("结论：无差异")));
+                    QCOMPARE(rendered.contains(QStringLiteral("BOM 差异计为不同")), differs);
+                    QCOMPARE(rendered.contains(QStringLiteral("BOM 差异已忽略")), left != &utf8Plain && !differs);
+                }
+            }
+        }
+    }
+
     void destinationCreatedDuringGenerationIsNotOverwritten()
     {
         QTemporaryDir dir; QVERIFY(dir.isValid());

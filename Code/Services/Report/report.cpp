@@ -1,4 +1,5 @@
 #include "report.h"
+#include "compareconclusion.h"
 
 #include <QBuffer>
 #include <QCoreApplication>
@@ -168,6 +169,11 @@ Model fromText(const Text::Document &left, const Text::Document &right,
     model.metadata.settings << QStringLiteral("左编码：%1；BOM：%2；换行：%3；右编码：%4；BOM：%5；换行：%6")
         .arg(QString::fromLatin1(left.codecName()), yesNo(left.hasBom()), left.eolDescription(),
              QString::fromLatin1(right.codecName()), yesNo(right.hasBom()), right.eolDescription());
+    const auto bom = Text::evaluateBom(compareOptions.bomPolicy, Text::observeBom(left, right));
+    model.metadata.settings << QStringLiteral("BOM 策略：%1").arg(Text::bomPolicyLabel(compareOptions.bomPolicy));
+    model.metadataDifference = bom.countedAsDifference();
+    if (bom.countedAsDifference()) model.metadata.settings << QStringLiteral("BOM 差异计为不同");
+    else if (bom.ignored()) model.metadata.settings << QStringLiteral("BOM 差异已忽略（两侧原始字节并不相同）");
     if (result.alignmentLimited) model.warnings << QStringLiteral("对齐达到工作量上限，部分范围以整体替换表示，行对齐可能较粗略。");
     if (left.decodingErrors() || right.decodingErrors()) {
         model.complete = false;
@@ -262,6 +268,7 @@ Statistics statistics(const Model &model, const Options &options)
 {
     Statistics stats;
     stats.complete = model.complete;
+    stats.metadataDifference = model.metadataDifference;
     for (const Row &row : model.rows) {
         ++stats.total;
         if (row.directory) ++stats.directories;

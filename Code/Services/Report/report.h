@@ -44,6 +44,7 @@ struct Model {
     QVector<Row> rows;
     QStringList warnings;
     bool complete = true;
+    bool metadataDifference = false; // A counted difference outside aligned rows (e.g. BOM).
 };
 
 struct Options {
@@ -70,7 +71,8 @@ struct Statistics {
     qint64 directories = 0;
     qint64 exported = 0;
     bool complete = true;
-    bool hasDifferences() const { return changed + leftOnly + rightOnly + conflicts > 0; }
+    bool metadataDifference = false;
+    bool hasDifferences() const { return metadataDifference || changed + leftOnly + rightOnly + conflicts > 0; }
 };
 
 using Progress = std::function<void(qint64 processed, qint64 total)>;
