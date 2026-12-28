@@ -55,6 +55,8 @@ private slots:
     void skippedMetadataIsPartial();
     void taglessMpeg();
     void flacFieldsAndMultivalues();
+    void flacLiteralLeadingBom_data();
+    void flacLiteralLeadingBom();
     void flacStreamInfoOnly();
     void malformedId3_data();
     void malformedId3();
@@ -354,6 +356,35 @@ void MediaTest::flacFieldsAndMultivalues()
     QCOMPARE(document.technical.value("channels"), QStringList({"2"}));
     QCOMPARE(document.technical.value("bits_per_sample"), QStringList({"16"}));
     QCOMPARE(document.technical.value("total_samples"), QStringList({"88200"}));
+}
+
+void MediaTest::flacLiteralLeadingBom_data()
+{
+    QTest::addColumn<bool>("technical");
+    QTest::newRow("title") << false;
+    QTest::newRow("vendor") << true;
+}
+
+void MediaTest::flacLiteralLeadingBom()
+{
+    QFETCH(bool, technical);
+    const QString plain = QStringLiteral("Text");
+    const QString marked = QString(QChar(0xfeff)) + plain;
+    const auto fixture = [&](const QString &title, const QString &vendor) {
+        return QByteArray("fLaC") + flacBlock(0, flacStreamInfo(), false)
+            + flacBlock(4, vorbisComments({QStringLiteral("TITLE=") + title}, vendor.toUtf8()), true);
+    };
+    Document left, right;
+    QString error;
+    QVERIFY2(readFixture(fixture(technical ? plain : marked, technical ? marked : plain), &left, &error, {}, "flac"),
+             qPrintable(error));
+    QVERIFY2(readFixture(fixture(plain, plain), &right, &error, {}, "flac"), qPrintable(error));
+    const QString key = technical ? QStringLiteral("vendor") : QStringLiteral("title");
+    QCOMPARE((technical ? left.technical : left.tags).value(key), QStringList{marked});
+    const auto result = compare(left, right, !technical);
+    const auto *field = findField(result, key, technical);
+    QVERIFY(field);
+    QCOMPARE(field->difference, Difference::Changed);
 }
 
 void MediaTest::flacStreamInfoOnly()

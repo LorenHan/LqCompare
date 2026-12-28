@@ -1,6 +1,7 @@
 #include "flacmetadata.h"
 
 #include <QFile>
+#include <QTextCodec>
 
 namespace LqCompare { namespace Media { namespace Internal {
 namespace {
@@ -51,6 +52,13 @@ bool isUtf8(const QByteArray &bytes)
         }
     }
     return true;
+}
+
+// Vorbis fields are length-prefixed UTF-8 strings, not BOM-bearing files.
+QString decodeField(const QByteArray &bytes)
+{
+    QTextCodec::ConverterState state(QTextCodec::IgnoreHeader);
+    return QTextCodec::codecForName("UTF-8")->toUnicode(bytes.constData(), bytes.size(), &state);
 }
 
 QString tagKey(const QByteArray &key)
@@ -261,7 +269,7 @@ private:
             return false;
         if (!isUtf8(vendor))
             return fail(ReadStatus::Malformed, QStringLiteral("FLAC Vorbis vendor 不是有效 UTF-8。"));
-        m_document.technical.insert(QStringLiteral("vendor"), QStringList { QString::fromUtf8(vendor) });
+        m_document.technical.insert(QStringLiteral("vendor"), QStringList { decodeField(vendor) });
 
         quint32 count = 0;
         if (!readLength(&count, QStringLiteral("FLAC Vorbis 标签数量")))
@@ -288,7 +296,7 @@ private:
             const QByteArray value = field.mid(separator + 1);
             if (!isUtf8(value))
                 return fail(ReadStatus::Malformed, QStringLiteral("FLAC Vorbis 标签不是有效 UTF-8。"));
-            m_document.tags[tagKey(field.left(separator))].append(QString::fromUtf8(value));
+            m_document.tags[tagKey(field.left(separator))].append(decodeField(value));
         }
         if (m_blockRemaining != 0)
             return fail(ReadStatus::Malformed, QStringLiteral("FLAC Vorbis 标签块含有未声明的尾随字节。"));
