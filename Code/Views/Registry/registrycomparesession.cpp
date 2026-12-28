@@ -19,6 +19,13 @@ bool nativeSource(const QString &source)
         || root == QStringLiteral("HKLM") || root == QStringLiteral("HKCR")
         || root == QStringLiteral("HKU") || root == QStringLiteral("HKCC");
 }
+QString normalizeSource(const QString &source)
+{
+    // A .reg filename can end in whitespace. Preserve exact file paths,
+    // while retaining the existing convenience for native key and empty inputs.
+    const QString trimmed = source.trimmed();
+    return trimmed.isEmpty() || nativeSource(trimmed) ? trimmed : source;
+}
 QString sourceLabel(const QString &path)
 {
     return nativeSource(path) ? path : QFileInfo(path).fileName();
@@ -84,8 +91,8 @@ bool RegistryCompareSession::setPaths(const QString &left, const QString &right,
             return true;
         }
     } else {
-        m_leftPath = left.trimmed();
-        m_rightPath = right.trimmed();
+        m_leftPath = normalizeSource(left);
+        m_rightPath = normalizeSource(right);
         updateTitle();
         emit pathsChanged();
         if (error) error->clear();
@@ -118,7 +125,7 @@ bool RegistryCompareSession::setReadOptions(const Registry::ReadOptions &options
 bool RegistryCompareSession::loadPair(const QString &left, const QString &right,
                                     const Registry::ReadOptions &options, QString *error)
 {
-    const QString leftSource = left.trimmed(), rightSource = right.trimmed();
+    const QString leftSource = normalizeSource(left), rightSource = normalizeSource(right);
     if (leftSource.isEmpty() != rightSource.isEmpty())
         return reject(error, tr("Choose a source for both sides before comparing."));
 

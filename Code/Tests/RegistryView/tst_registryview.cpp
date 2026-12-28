@@ -137,6 +137,34 @@ private slots:
         QVERIFY(!session.open(&error));
     }
 
+    void fileSourceWhitespaceIsNotSilentlyTrimmed()
+    {
+#ifdef Q_OS_WIN
+        QSKIP("Trailing-space filenames are not distinct in the Windows file API.");
+#else
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString plain = dir.filePath(QStringLiteral("same.reg"));
+        const QString spaced = plain + QLatin1Char(' ');
+        writeFile(plain, exportText(leftBody));
+        writeFile(spaced, exportText(rightBody));
+        RegistryCompareSession session;
+        QVERIFY(session.setPaths(plain, spaced));
+        QVERIFY(session.open());
+        QCOMPARE(session.rightPath(), spaced);
+        QCOMPARE(valueData(session.rightSnapshot(), QStringLiteral("Data")), QByteArray::fromHex("2b000000"));
+        QVERIFY(session.comparison().differenceCount != 0);
+        QString error;
+        QVERIFY(!session.setPaths(plain, spaced + QLatin1Char(' '), &error));
+        QVERIFY(!error.isEmpty());
+        QCOMPARE(session.rightPath(), spaced);
+        QCOMPARE(valueData(session.rightSnapshot(), QStringLiteral("Data")), QByteArray::fromHex("2b000000"));
+        QVERIFY(session.reload());
+        QCOMPARE(contents(plain), exportText(leftBody));
+        QCOMPARE(contents(spaced), exportText(rightBody));
+#endif
+    }
+
     void failedReplacementAndReloadAreAtomic()
     {
         QTemporaryDir dir;
