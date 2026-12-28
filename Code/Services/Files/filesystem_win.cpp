@@ -20,6 +20,7 @@
 
 #include <windows.h>
 #include <winioctl.h> // FSCTL_GET_REPARSE_POINT 不由所有版本的 windows.h 间接提供
+#include <cwchar>
 
 namespace LqCompare {
 namespace Files {
@@ -72,6 +73,17 @@ bool fileTimeToWindows(const FileTime &time, FILETIME *result)
 LPCWSTR toWide(const QString &path)
 {
     return reinterpret_cast<LPCWSTR>(path.utf16());
+}
+
+/// WIN32_FIND_DATAW returns UTF-16 code units, not a BOM-marked text stream.
+/// Copy the name verbatim: QString::fromWCharArray can strip a leading U+FEFF.
+QString fromWideFileName(const wchar_t *name)
+{
+    QString result;
+    result.reserve(static_cast<int>(std::wcslen(name)));
+    for (const wchar_t *unit = name; *unit; ++unit)
+        result.append(QChar(static_cast<ushort>(*unit)));
+    return result;
 }
 
 // 这里曾经有一个自己拼字符串的 lastErrorMessage()（"Win32 错误码 %1（%2）"）。
@@ -304,7 +316,7 @@ public:
         ErrorCode enumerationError;
 
         for (;;) {
-            const QString name = QString::fromWCharArray(data.cFileName);
+            const QString name = fromWideFileName(data.cFileName);
             // 跳过 "." 与 ".."：它们是目录项而不是内容。
             if (name != QLatin1String(".") && name != QLatin1String("..")) {
                 const QString childPath =

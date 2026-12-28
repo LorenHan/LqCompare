@@ -10,7 +10,17 @@
 #include <cerrno>
 #include <limits>
 #include <memory>
-#ifndef Q_OS_WIN
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <set>
+#include <string>
+#else
 #include <unistd.h>
 #endif
 #ifdef Q_OS_MACOS
@@ -819,6 +829,8 @@ void TstFileSystem::nativeEnumerationPreservesLeadingFeff()
     const QMap<QString, QByteArray> expected{
         {plain, QByteArrayLiteral("plain")},
         {marked, QByteArrayLiteral("marked payload")},
+        {QString(2, QChar(0xfeff)) + plain, QByteArrayLiteral("two marked payloads")},
+        {QStringLiteral("\U00020080.txt"), QByteArrayLiteral("supplementary payload")},
     };
 
     for (auto it = expected.cbegin(); it != expected.cend(); ++it) {
@@ -826,6 +838,28 @@ void TstFileSystem::nativeEnumerationPreservesLeadingFeff()
         QVERIFY2(file.open(QIODevice::WriteOnly), qPrintable(file.errorString()));
         QCOMPARE(file.write(it.value()), qint64(it.value().size()));
     }
+
+#ifdef Q_OS_WIN
+    // Independent Win32 observation: prove the native names were created
+    // exactly, without using Qt's BOM-sensitive UTF-16 string decoder.
+    const std::wstring pattern = QDir::toNativeSeparators(directory.filePath(QStringLiteral("*"))).toStdWString();
+    WIN32_FIND_DATAW data;
+    const HANDLE search = ::FindFirstFileW(pattern.c_str(), &data);
+    QVERIFY(search != INVALID_HANDLE_VALUE);
+    std::set<std::wstring> rawNames;
+    do {
+        const std::wstring raw(data.cFileName);
+        if (raw != L"." && raw != L"..")
+            rawNames.insert(raw);
+    } while (::FindNextFileW(search, &data));
+    const DWORD lastError = ::GetLastError();
+    ::FindClose(search);
+    QCOMPARE(lastError, DWORD(ERROR_NO_MORE_FILES));
+    QCOMPARE(static_cast<int>(rawNames.size()), expected.size());
+    for (auto it = expected.cbegin(); it != expected.cend(); ++it) {
+        QVERIFY2(rawNames.count(it.key().toStdWString()) == 1, qPrintable(it.key()));
+    }
+#endif
 
     const std::unique_ptr<FileSystem> fs(createNativeFileSystem());
     ErrorCode error;
