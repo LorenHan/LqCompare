@@ -497,6 +497,42 @@ private slots:
         QVERIFY(document.save(&error));
         QCOMPARE(readFile(copy), QByteArray("another\r\n"));
     }
+    void saveRejectsOversizeEncodedBytesIncludingBom()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString source = directory.filePath(QStringLiteral("left.txt"));
+        const QString copy = directory.filePath(QStringLiteral("copy.txt"));
+        const QByteArray bom = QByteArray::fromHex("efbbbf");
+        const QByteArray original = bom + "original";
+        writeFile(source, original);
+        Document document;
+        QString error;
+        QVERIFY2(Document::load(source, &document, &error), qPrintable(error));
+        QVERIFY(document.replaceLines(0, 1, {{QString(int(Document::MaximumFileBytes - 2), QLatin1Char('x')), Eol::None}}, &error));
+        QVERIFY(!document.save(&error));
+        QVERIFY(error.contains(QStringLiteral("32 MiB")));
+        QCOMPARE(readFile(source), original);
+        QVERIFY(document.isModified());
+        QVERIFY(!document.saveAs(copy, false, &error));
+        QVERIFY(error.contains(QStringLiteral("32 MiB")));
+        QVERIFY(!QFileInfo::exists(copy));
+        QVERIFY(document.isModified());
+        QVERIFY(document.replaceLines(0, 1, {{QString(int(Document::MaximumFileBytes - 3), QLatin1Char('x')), Eol::None}}, &error));
+        QVERIFY2(document.saveAs(copy, false, &error), qPrintable(error));
+        QCOMPARE(QFileInfo(copy).size(), Document::MaximumFileBytes);
+        QFile saved(copy);
+        QVERIFY(saved.open(QIODevice::ReadOnly));
+        QCOMPARE(saved.read(3), bom);
+        saved.close();
+        QCOMPARE(readFile(source), original);
+        QVERIFY(!document.isModified());
+        Document reopened;
+        QVERIFY2(Document::load(copy, &reopened, &error), qPrintable(error));
+        QCOMPARE(reopened.lines().size(), 1);
+        QCOMPARE(qint64(reopened.lines().first().text.size()), Document::MaximumFileBytes - 3);
+    }
+
     void randomAlignmentsAreMinimal()
     {
         quint32 seed = 17;

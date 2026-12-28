@@ -400,6 +400,12 @@ QByteArray Document::bytes(QString *error) const
         const QByteArray marker = bomBytesForCodec(m_codec);
         if (!marker.isEmpty()) encoded.prepend(marker);
     }
+    // Use the final encoded size, including any BOM, so a saved document
+    // never exceeds the same byte limit imposed when loading it again.
+    if (encoded.size() > MaximumFileBytes) {
+        fail(error, QStringLiteral("Text comparison currently supports files up to 32 MiB. Save was cancelled."));
+        return {};
+    }
     return encoded;
 }
 
