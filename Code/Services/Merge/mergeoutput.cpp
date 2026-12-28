@@ -144,6 +144,33 @@ bool inspectDevice(const QFileDevice &file, FileState *state, QString *error)
 }
 #endif
 
+// Canonical path spelling cannot detect replacement by a different directory.
+QByteArray directoryIdentity(const QString &path)
+{
+#ifdef Q_OS_WIN
+    const QString native = QDir::toNativeSeparators(path);
+    const HANDLE handle = CreateFileW(reinterpret_cast<LPCWSTR>(native.utf16()),
+                                     FILE_READ_ATTRIBUTES,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                     nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return {};
+    BY_HANDLE_FILE_INFORMATION info;
+    const bool ok = GetFileInformationByHandle(handle, &info)
+        && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+    CloseHandle(handle);
+    if (!ok) return {};
+    return QByteArray::number(qulonglong(info.dwVolumeSerialNumber)) + ':'
+        + QByteArray::number(qulonglong(info.nFileIndexHigh)) + ':'
+        + QByteArray::number(qulonglong(info.nFileIndexLow));
+#else
+    struct stat info;
+    if (::stat(QFile::encodeName(path).constData(), &info) != 0 || !S_ISDIR(info.st_mode))
+        return {};
+    return QByteArray::number(qulonglong(info.st_dev)) + ':'
+        + QByteArray::number(qulonglong(info.st_ino));
+#endif
+}
+
 bool snapshot(const QString &path, FileState *state, QString *error)
 {
     if (!inspectPath(path, state, error)) return false;
@@ -220,11 +247,16 @@ bool OutputFile::setPath(const QString &path, const QStringList &inputPaths, QSt
     selected.m_canonicalParent = QFileInfo(info.absolutePath()).canonicalFilePath();
     if (selected.m_canonicalParent.isEmpty() || !QFileInfo(selected.m_canonicalParent).isDir())
         return fail(error, QStringLiteral("Merge output directory does not exist: %1").arg(info.absolutePath()));
+    selected.m_parentIdentity = directoryIdentity(selected.m_canonicalParent);
+    if (selected.m_parentIdentity.isEmpty())
+        return fail(error, QStringLiteral("Cannot inspect merge output directory identity."));
     FileState state;
     if (!snapshot(selected.m_path, &state, error)) return false;
     const QString canonicalOutput = QDir(selected.m_canonicalParent).filePath(info.fileName());
     if (!protectInputs(selected.m_path, canonicalOutput, state, selected.m_inputPaths,
                        selected.m_inputCanonicalPaths, selected.m_inputIdentities, error)) return false;
+    if (directoryIdentity(selected.m_canonicalParent) != selected.m_parentIdentity)
+        return fail(error, QStringLiteral("Merge output directory changed externally. Choose the output again."));
     selected.m_exists = state.exists;
     selected.m_digest = state.digest;
     selected.m_identity = state.identity;
@@ -241,7 +273,8 @@ bool OutputFile::checkUnchanged(QString *error) const
     if (m_path.isEmpty()) return fail(error, QStringLiteral("Choose a merge output file before saving."));
     const QFileInfo info(m_path);
     const QString parent = QFileInfo(info.absolutePath()).canonicalFilePath();
-    if (parent.isEmpty() || !samePath(parent, m_canonicalParent))
+    if (parent.isEmpty() || !samePath(parent, m_canonicalParent)
+        || m_parentIdentity.isEmpty() || directoryIdentity(parent) != m_parentIdentity)
         return fail(error, QStringLiteral("Merge output directory changed externally. Choose the output again."));
     FileState state;
     if (!snapshot(m_path, &state, error)) return false;

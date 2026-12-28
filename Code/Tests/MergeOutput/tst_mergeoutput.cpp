@@ -301,6 +301,36 @@ private slots:
         QCOMPARE(readFile(real), QByteArray("input"));
     }
 
+    void replacedParentDirectoryRequiresReselection()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString first = dir.filePath("selected");
+        const QString moved = dir.filePath("moved");
+        QVERIFY(QDir().mkdir(first));
+        writeFile(QDir(first).filePath("sentinel"), "original");
+        const QString path = QDir(first).filePath("merged");
+        OutputFile output;
+        QString error;
+        QVERIFY2(output.setPath(path, {}, &error), qPrintable(error));
+        QVERIFY(QDir().rename(first, moved));
+        QVERIFY(QDir().mkdir(first));
+        writeFile(QDir(first).filePath("sentinel"), "replacement");
+        QVERIFY(!output.save("merged", &error));
+        QVERIFY(error.contains("directory"));
+        QVERIFY(!output.checkUnchanged(&error));
+        QVERIFY(error.contains("directory"));
+        QVERIFY(!QFileInfo::exists(path));
+        QVERIFY(!QFileInfo::exists(QDir(moved).filePath("merged")));
+        QCOMPARE(readFile(QDir(moved).filePath("sentinel")), QByteArray("original"));
+        QCOMPARE(readFile(QDir(first).filePath("sentinel")), QByteArray("replacement"));
+        QVERIFY(!output.hasSaved());
+        QVERIFY2(output.setPath(path, {}, &error), qPrintable(error));
+        QVERIFY2(output.save("merged", &error), qPrintable(error));
+        QCOMPARE(readFile(path), QByteArray("merged"));
+        QVERIFY(!QFileInfo::exists(QDir(moved).filePath("merged")));
+    }
+
     void parentSymbolicLinkRetarget()
     {
         QTemporaryDir dir;

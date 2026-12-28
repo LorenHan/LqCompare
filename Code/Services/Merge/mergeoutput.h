@@ -26,6 +26,7 @@ public:
 private:
     QString m_path;
     QString m_canonicalParent;
+    QByteArray m_parentIdentity;
     QStringList m_inputPaths;
     QStringList m_inputCanonicalPaths;
     QList<QByteArray> m_inputIdentities;
