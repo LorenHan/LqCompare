@@ -15,9 +15,9 @@ bool nativeSource(const QString &source)
     QString root = source;
     root.replace(QLatin1Char('/'), QLatin1Char('\\'));
     root = root.section(QLatin1Char('\\'), 0, 0).toUpper();
-    return root.startsWith(QStringLiteral("HKEY_")) || root == QStringLiteral("HKCU")
-        || root == QStringLiteral("HKLM") || root == QStringLiteral("HKCR")
-        || root == QStringLiteral("HKU") || root == QStringLiteral("HKCC");
+    // Only complete, recognized hive tokens identify native registry sources.
+    // Use the same parser as readSource; a filename prefix such as HKEY_ is not a hive.
+    return !Registry::canonicalKeyPath(root).isEmpty();
 }
 QString normalizeSource(const QString &source)
 {

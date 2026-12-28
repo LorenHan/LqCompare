@@ -1,6 +1,8 @@
 #include <QtTest>
 #include <QComboBox>
+#include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
@@ -163,6 +165,60 @@ private slots:
         QCOMPARE(contents(plain), exportText(leftBody));
         QCOMPARE(contents(spaced), exportText(rightBody));
 #endif
+    }
+
+    void relativeExportWithHivePrefixIsAFileNotANativeKey()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        struct RestoreWorkingDirectory {
+            QString path = QDir::currentPath();
+            ~RestoreWorkingDirectory() { QDir::setCurrent(path); }
+        } restore;
+        QVERIFY(QDir::setCurrent(dir.path()));
+        const QString plain = QStringLiteral("control.reg");
+        const QString exported = QStringLiteral("HKEY_CURRENT_USER_backup.reg");
+        const QByteArray left = exportText(leftBody), right = exportText(rightBody);
+        writeFile(plain, left);
+        writeFile(exported, right);
+        auto provider = std::make_shared<CountingProvider>();
+
+        for (const QString &source : {exported, QStringLiteral("./") + exported,
+                                     dir.filePath(exported)}) {
+            RegistryCompareSession session(plain, source);
+            QVERIFY(session.setLocalProvider(provider));
+            QString error;
+            QVERIFY2(session.open(&error), qPrintable(error));
+            QCOMPARE(valueData(session.leftSnapshot(), QStringLiteral("Data")), QByteArray::fromHex("2a000000"));
+            QCOMPARE(valueData(session.rightSnapshot(), QStringLiteral("Data")), QByteArray::fromHex("2b000000"));
+            QCOMPARE(session.rightPath(), QFileInfo(source).absoluteFilePath());
+            QCOMPARE(provider->calls, 0);
+        }
+
+        // A genuine registry root remains native even if a similarly spelled file exists.
+        QVERIFY(QDir().mkpath(QStringLiteral("HKCU")));
+        writeFile(QStringLiteral("HKCU/Software"), right);
+#ifndef Q_OS_WIN
+        writeFile(QStringLiteral("HKCU\\Software"), right);
+#endif
+        for (const QString &key : {QStringLiteral("HKCU\\Software"),
+                                   QStringLiteral("hkey_current_user\\Software")}) {
+            RegistryCompareSession native(key, plain);
+            QVERIFY(native.setLocalProvider(provider));
+            const int oldCalls = provider->calls;
+            QString error;
+            QVERIFY(!native.open(&error));
+            QCOMPARE(provider->calls, oldCalls + 1);
+        }
+        RegistryCompareSession blocked(QStringLiteral("HKEY_LOCAL_MACHINE\\Software"), plain);
+        QVERIFY(blocked.setLocalProvider(provider));
+        const int oldCalls = provider->calls;
+        QString error;
+        QVERIFY(!blocked.open(&error));
+        QVERIFY(error.contains(QStringLiteral("HKCU")));
+        QCOMPARE(provider->calls, oldCalls);
+        QCOMPARE(contents(plain), left);
+        QCOMPARE(contents(exported), right);
     }
 
     void failedReplacementAndReloadAreAtomic()
