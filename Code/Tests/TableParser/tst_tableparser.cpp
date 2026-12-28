@@ -23,6 +23,7 @@ private slots:
     void unicodeEncodings();
     void malformedEncoding_data();
     void malformedEncoding();
+    void utf8BomDoesNotConsumeFirstFieldCharacter();
     void encodingSelection();
     void unsupportedSources_data();
     void unsupportedSources();
@@ -270,6 +271,19 @@ void TableParserTest::malformedEncoding()
     QVERIFY(!Document::parse(bytes, &document, &error));
     QVERIFY(!error.isEmpty());
     QCOMPARE(document.path, QString("original"));
+}
+
+void TableParserTest::utf8BomDoesNotConsumeFirstFieldCharacter()
+{
+    Document doc;
+    QString error;
+    const QByteArray bom = QByteArray::fromHex("efbbbf");
+    const QString literal = QString(QChar(0xfeff)) + QStringLiteral("a");
+    QVERIFY2(Document::parse(bom + bom + "a,b\n1,2", &doc, &error), qPrintable(error));
+    QCOMPARE(doc.headers, QStringList({literal, QStringLiteral("b")}));
+    QCOMPARE(doc.rows.first(), QStringList({QStringLiteral("1"), QStringLiteral("2")}));
+    QVERIFY2(Document::parse(bom + "a,b\n1,2", &doc, &error), qPrintable(error));
+    QCOMPARE(doc.headers, QStringList({QStringLiteral("a"), QStringLiteral("b")}));
 }
 
 void TableParserTest::encodingSelection()

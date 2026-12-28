@@ -94,7 +94,10 @@ bool decode(const QByteArray &bytes, const QByteArray &requestedEncoding,
             return fail(error, QStringLiteral("Invalid %1 encoding: incomplete surrogate pair at end of input.")
                         .arg(QString::fromLatin1(*actualEncoding)));
     } else {
-        QTextCodec::ConverterState state;
+        // The file-level UTF-8 BOM has already been removed above.
+        // Preserve any following literal U+FEFF in the first table field.
+        QTextCodec::ConverterState state(*actualEncoding == "UTF-8"
+            ? QTextCodec::IgnoreHeader : QTextCodec::DefaultConversion);
         *text = codec->toUnicode(data, length, &state);
         if (state.invalidChars || state.remainingChars)
             return fail(error, QStringLiteral("Invalid or incomplete %1 encoding. Select the source encoding explicitly.")
