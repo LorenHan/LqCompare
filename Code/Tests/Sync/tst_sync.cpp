@@ -83,6 +83,8 @@ private slots:
     void mirrorCreatesBacksUpAndRestores();
     void mirrorUsesTrashAndDeletesChildrenFirst();
     void exportedPlanKeepsOperationRowsUnambiguous();
+    void executionReportKeepsOperationRowsUnambiguous();
+    void actualSyncReportEscapesBackupPathControls();
     void explicitConfirmationAndSelectionBinding();
     void thresholdRequiresSecondConfirmation();
     void staleSameSizeSameTimeContentIsRejected();
@@ -173,6 +175,42 @@ void SyncTests::exportedPlanKeepsOperationRowsUnambiguous() {
     QCOMPARE(fields.at(3), QStringLiteral("reason\\ncontinues"));
 }
 
+void SyncTests::executionReportKeepsOperationRowsUnambiguous() {
+    Sync::Report report;
+    report.error = QStringLiteral("reason\ncontinues");
+    report.journalPath = QStringLiteral("/backup\tpath\\literal\r\njournal.json");
+    Sync::ItemResult item;
+    item.item.relativePath = QStringLiteral("folder/name\twith\\literal\nand\rcontrol");
+    item.message = QStringLiteral("failure\nwith\tcontext");
+    report.items.append(item);
+    const auto lines = report.text().split(QLatin1Char('\n'));
+    QCOMPARE(lines.size(), 5);
+    QCOMPARE(lines.at(1), QStringLiteral("reason\\ncontinues"));
+    QCOMPARE(lines.at(2), QStringLiteral("恢复记录：/backup\\tpath\\\\literal\\r\\njournal.json"));
+    const auto fields = lines.at(3).split(QLatin1Char('\t'));
+    QCOMPARE(fields.size(), 3);
+    QCOMPARE(fields.at(1), QStringLiteral("folder/name\\twith\\\\literal\\nand\\rcontrol"));
+    QCOMPARE(fields.at(2), QStringLiteral("failure\\nwith\\tcontext"));
+}
+void SyncTests::actualSyncReportEscapesBackupPathControls() {
+#ifdef Q_OS_UNIX
+    Fixture f;
+    QVERIFY(put(f.l("normal.txt"), "new"));
+    auto plan = Sync::preview(f.left, f.right, mirror());
+    QVERIFY2(plan.executable(), qPrintable(plan.error));
+    const QString backup = f.temp.filePath(QStringLiteral("odd\tbackup\nfolder"));
+    Sync::Executor executor(backup);
+    const auto report = executor.execute(plan, confirm(plan));
+    QCOMPARE(report.succeededCount(), 1);
+    QCOMPARE(get(f.r("normal.txt")), QByteArray("new"));
+    QCOMPARE(get(f.l("normal.txt")), QByteArray("new"));
+    QVERIFY(QFileInfo::exists(report.journalPath));
+    QVERIFY(report.text().contains(QStringLiteral("odd\\tbackup\\nfolder")));
+    QVERIFY(!report.text().contains(backup));
+#else
+    QSKIP("Control characters in Unix paths");
+#endif
+}
 void SyncTests::explicitConfirmationAndSelectionBinding() {
     Fixture f; QVERIFY(put(f.l("file"), "content"));
     auto plan = Sync::preview(f.left, f.right, mirror());

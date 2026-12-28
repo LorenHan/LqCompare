@@ -365,22 +365,23 @@ QByteArray confirmationDigest(const Plan &plan) {
     }
     return QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex();
 }
+static QString reportField(QString value) {
+    // 保持每个操作独占一行；合法文件名里的制表符或换行不能伪装成另一个字段。
+    return value.replace(QLatin1Char('\\'), QStringLiteral("\\\\"))
+        .replace(QLatin1Char('\t'), QStringLiteral("\\t"))
+        .replace(QLatin1Char('\r'), QStringLiteral("\\r"))
+        .replace(QLatin1Char('\n'), QStringLiteral("\\n"));
+}
+
 QString exportPlanText(const Plan &plan) {
-    const auto field = [](QString value) {
-        // 保持每个操作独占一行；合法文件名里的制表符或换行不能伪装成另一个字段。
-        return value.replace(QLatin1Char('\\'), QStringLiteral("\\\\"))
-            .replace(QLatin1Char('\t'), QStringLiteral("\\t"))
-            .replace(QLatin1Char('\r'), QStringLiteral("\\r"))
-            .replace(QLatin1Char('\n'), QStringLiteral("\\n"));
-    };
     QStringList warnings;
     for (const auto &warning : plan.warnings)
-        warnings.append(field(warning));
+        warnings.append(reportField(warning));
     QString out = QStringLiteral("左：%1\n右：%2\n%3\n%4\n")
-        .arg(field(plan.leftRoot), field(plan.rightRoot), summarize(plan).text(), warnings.join(QLatin1Char('\n')));
+        .arg(reportField(plan.leftRoot), reportField(plan.rightRoot), summarize(plan).text(), warnings.join(QLatin1Char('\n')));
     for (const auto &item : plan.items)
         out += QStringLiteral("%1\t%2\t%3\t%4\n").arg(item.selected ? QStringLiteral("[x]") : QStringLiteral("[ ]"),
-            actionLabel(item.action), field(item.relativePath), field(item.reason));
+            actionLabel(item.action), reportField(item.relativePath), reportField(item.reason));
     return out;
 }
 
@@ -608,9 +609,9 @@ bool Executor::undoLastTrash(QString *error) {
 int Report::succeededCount() const { return std::count_if(items.cbegin(), items.cend(), [](const ItemResult &r) { return r.outcome == Outcome::Succeeded; }); }
 int Report::failedCount() const { return std::count_if(items.cbegin(), items.cend(), [](const ItemResult &r) { return r.outcome == Outcome::Failed; }); }
 QString Report::text() const {
-    QString out = QStringLiteral("成功 %1 项，失败 %2 项%3\n%4\n恢复记录：%5\n").arg(succeededCount()).arg(failedCount()).arg(cancelled ? QStringLiteral("，已取消") : QString(), error, journalPath);
+    QString out = QStringLiteral("成功 %1 项，失败 %2 项%3\n%4\n恢复记录：%5\n").arg(succeededCount()).arg(failedCount()).arg(cancelled ? QStringLiteral("，已取消") : QString(), reportField(error), reportField(journalPath));
     for (const auto &result : items)
-        out += QStringLiteral("%1\t%2\t%3\n").arg(actionLabel(result.item.action), result.item.relativePath, result.message);
+        out += QStringLiteral("%1\t%2\t%3\n").arg(actionLabel(result.item.action), reportField(result.item.relativePath), reportField(result.message));
     return out;
 }
 Baseline commonBaseline(const Plan &plan) {
