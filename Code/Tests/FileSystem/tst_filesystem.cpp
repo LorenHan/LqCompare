@@ -837,7 +837,10 @@ void TstFileSystem::nativeEnumerationPreservesLeadingFeff()
         QVERIFY2(expected.contains(entry.name), qPrintable(entry.name));
         QVERIFY2(!seen.contains(entry.name), qPrintable(entry.name));
         seen.insert(entry.name);
-        QCOMPARE(entry.path, directory.filePath(entry.name));
+        // The native Windows backend returns backslashes; compare only the
+        // platform-neutral separator spelling, not a canonicalized filename.
+        QCOMPARE(QDir::fromNativeSeparators(entry.path),
+                 QDir::fromNativeSeparators(directory.filePath(entry.name)));
         QCOMPARE(entry.size, quint64(expected.value(entry.name).size()));
         QFile file(entry.path);
         QVERIFY2(file.open(QIODevice::ReadOnly), qPrintable(file.errorString()));
