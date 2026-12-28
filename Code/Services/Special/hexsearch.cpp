@@ -77,6 +77,18 @@ bool textPattern(const QString &text, bool caseSensitive, bool wholeWords,
     // oversized input before allocating its encoded copy.
     if (text.size() > MaximumPatternBytes)
         return reject(error, QStringLiteral("UTF-8 search patterns are limited to 4096 bytes."));
+    // QString can contain unpaired UTF-16 surrogates. Do not let toUtf8()
+    // silently replace an invalid search character with an unrelated byte.
+    for (int i = 0; i < text.size(); ++i) {
+        const QChar ch = text.at(i);
+        if (ch.isHighSurrogate()) {
+            if (i + 1 >= text.size() || !text.at(i + 1).isLowSurrogate())
+                return reject(error, QStringLiteral("Search text contains invalid UTF-16 surrogate pairs."));
+            ++i;
+        } else if (ch.isLowSurrogate()) {
+            return reject(error, QStringLiteral("Search text contains invalid UTF-16 surrogate pairs."));
+        }
+    }
     const QByteArray bytes = text.toUtf8();
     if (bytes.size() > MaximumPatternBytes)
         return reject(error, QStringLiteral("UTF-8 search patterns are limited to 4096 bytes."));

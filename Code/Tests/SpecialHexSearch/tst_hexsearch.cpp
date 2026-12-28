@@ -164,6 +164,40 @@ private slots:
         QVERIFY(!parseHexPattern(QStringLiteral("ff"), nullptr, &error));
     }
 
+    void textPatternRejectsMalformedUtf16WithoutReplacingBytes_data()
+    {
+        QTest::addColumn<QString>("text");
+        QTest::newRow("high") << QString(QChar(0xd800));
+        QTest::newRow("low") << QString(QChar(0xdc00));
+        QTest::newRow("high-before-letter") << (QString(QChar(0xd800)) + QStringLiteral("A"));
+        QTest::newRow("reversed-pair") << (QString(QChar(0xdc00)) + QChar(0xd800));
+    }
+    void textPatternRejectsMalformedUtf16WithoutReplacingBytes()
+    {
+        QFETCH(QString, text);
+        SearchPattern pattern{QByteArray("sentinel"), false, true};
+        QString error;
+        QVERIFY(!textPattern(text, true, false, &pattern, &error));
+        QVERIFY(!error.isEmpty());
+        QCOMPARE(pattern.bytes, QByteArray("sentinel"));
+        QVERIFY(!pattern.caseSensitive);
+        QVERIFY(pattern.wholeWords);
+    }
+
+    void textPatternPreservesBomAndSupplementaryCharacter()
+    {
+        SearchPattern pattern;
+        QString error;
+        const QString good = QString(QChar(0xfeff)) + QString::fromUtf8("🙂");
+        QVERIFY(textPattern(good, true, false, &pattern, &error));
+        QCOMPARE(pattern.bytes, QByteArray::fromHex("efbbbff09f9982"));
+        QVERIFY(error.isEmpty());
+        Fixture fixture(QByteArray::fromHex("3fefbbbff09f9982"), QByteArray());
+        const SearchResult result = search(fixture.comparison, pattern);
+        QCOMPARE(result.state, SearchState::Found);
+        QCOMPARE(result.offset, qint64(1));
+    }
+
     void matchingSemantics_data()
     {
         QTest::addColumn<QByteArray>("bytes");
