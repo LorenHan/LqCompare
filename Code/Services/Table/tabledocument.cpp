@@ -137,6 +137,12 @@ bool decode(const QByteArray &bytes, const QByteArray &requestedEncoding,
     return true;
 }
 
+bool isTabSeparatedSource(const QString &source)
+{
+    const QString suffix = QFileInfo(source).suffix().toLower();
+    return suffix == QStringLiteral("tsv") || suffix == QStringLiteral("tab");
+}
+
 QString detectDelimiter(const QString &text, const QString &source)
 {
     const QString candidates = QStringLiteral(",\t;|");
@@ -178,7 +184,7 @@ QString detectDelimiter(const QString &text, const QString &source)
     }
     if (hasContent)
         finishRecord();
-    const int preferred = QFileInfo(source).suffix().compare(QStringLiteral("tsv"), Qt::CaseInsensitive) == 0 ? 1 : 0;
+    const int preferred = isTabSeparatedSource(source) ? 1 : 0;
     int best = preferred;
     qint64 bestScore = -1;
     for (int c = 0; c < 4; ++c) {
@@ -331,7 +337,7 @@ bool Document::parse(const QByteArray &bytes, Document *result, QString *error,
     QString text;
     const bool allowEmptyTsvCell = options.delimiter == QStringLiteral("\t")
         || (options.delimiter.isEmpty()
-            && QFileInfo(sourceName).suffix().compare(QStringLiteral("tsv"), Qt::CaseInsensitive) == 0);
+            && isTabSeparatedSource(sourceName));
     if (!decode(bytes, options.encoding, allowEmptyTsvCell, &text, &parsed.encoding, error))
         return false;
     parsed.delimiter = options.delimiter.isEmpty() ? detectDelimiter(text, sourceName) : options.delimiter;

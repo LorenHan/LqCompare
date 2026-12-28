@@ -9,6 +9,7 @@ class TableParserTest : public QObject {
     Q_OBJECT
 private slots:
     void bareTagKeepsTrailingTsvField();
+    void tabTagFieldIsNotHtml();
     void recordBoundaries_data();
     void recordBoundaries();
     void quotesUnicodeAndMultiline();
@@ -58,6 +59,31 @@ void TableParserTest::bareTagKeepsTrailingTsvField()
                                  options, QStringLiteral("not-html.tsv")));
         QVERIFY(error.contains(QStringLiteral("HTML tables are not supported")));
     }
+}
+
+void TableParserTest::tabTagFieldIsNotHtml()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const auto path = dir.filePath("sample.TAB");
+    const QByteArray bytes("<table>\t\r\n");
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write(bytes), qint64(bytes.size()));
+    file.close();
+    ParseOptions options;
+    options.firstRowHeader = false;
+    Document doc;
+    QString error;
+    QVERIFY2(Document::load(path, &doc, &error, options), qPrintable(error));
+    QCOMPARE(doc.delimiter, QStringLiteral("\t"));
+    QCOMPARE(doc.rows, (QVector<QStringList>{QStringList{QStringLiteral("<table>"), QString()}}));
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), bytes);
+    file.close();
+    QVERIFY(!Document::parse("<table>\t\r\n<tr><td>A</td></tr>\r\n</table>", &doc, &error,
+                             options, QStringLiteral("actual-html.tab")));
+    QVERIFY(error.contains(QStringLiteral("HTML tables are not supported")));
 }
 
 void TableParserTest::recordBoundaries_data()
@@ -151,6 +177,9 @@ void TableParserTest::automaticDelimiter_data()
     QTest::newRow("quoted-comma") << QByteArray("a;b\n\"x,y,z\";2\n") << QString() << QString(";");
     QTest::newRow("quoted-newline") << QByteArray("a\tb\n\"x,\ny\"\t2\n") << QString() << QString("\t");
     QTest::newRow("tsv-tie") << QByteArray("a,b\tc\n1,2\t3") << QString("data.TSV") << QString("\t");
+    QTest::newRow("tab-tie") << QByteArray("part,code\tqty\n001,ABC\t3") << QString("data.TAB") << QString("\t");
+    QTest::newRow("tab-grouped-numbers") << QByteArray("part\t1,234,567\n001\t2,345,678") << QString("data.tab") << QString("\t");
+    QTest::newRow("empty-tab") << QByteArray() << QString("data.tab") << QString("\t");
     QTest::newRow("tsv-grouped-numbers") << QByteArray("a\t1,234,567\nb\t2,345,678") << QString("data.tsv") << QString("\t");
     QTest::newRow("single-column-tsv") << QByteArray("a\nb") << QString("data.tsv") << QString("\t");
     QTest::newRow("empty-tsv") << QByteArray() << QString("data.tsv") << QString("\t");
