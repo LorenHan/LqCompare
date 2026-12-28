@@ -48,9 +48,18 @@ void appendString(QByteArray &out, const QString &text)
 /// 见 PLAT-007）。这里刻意不用那一套：转发的是命令行参数，一个非法 UTF-8 的
 /// 参数意味着对面不是我们自己的客户端，此时**拒绝**比保真更有用。
 ///
-bool isValidUtf8(const QByteArray &bytes)
+bool decodeUtf8(const QByteArray &bytes, QString *out)
 {
-    return QString::fromUtf8(bytes).toUtf8() == bytes;
+    // Each string is length-prefixed data, not a BOM-marked text file.
+    // A sentinel prevents QString::fromUtf8 from consuming a literal leading U+FEFF.
+    const QString converted = bytes.startsWith("\xEF\xBB\xBF")
+        ? QString::fromUtf8(QByteArray(1, 'x') + bytes).mid(1)
+        : QString::fromUtf8(bytes);
+    if (converted.toUtf8() != bytes) {
+        return false;
+    }
+    *out = converted;
+    return true;
 }
 
 ///
@@ -113,10 +122,9 @@ public:
         }
         const QByteArray raw = m_data.mid(m_position, static_cast<int>(length));
         m_position += static_cast<int>(length);
-        if (!isValidUtf8(raw)) {
+        if (!decodeUtf8(raw, out)) {
             return fail(QStringLiteral("字符串不是合法的 UTF-8（%1 字节）").arg(length), problem);
         }
-        *out = QString::fromUtf8(raw);
         return true;
     }
 

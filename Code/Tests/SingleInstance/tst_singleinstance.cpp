@@ -908,7 +908,10 @@ void Tst_SingleInstance::requestRoundTripsUnicodeArguments()
 {
     RelayRequest request;
     request.workingDirectory = QStringLiteral("/Users/loren/桌面");
-    request.arguments = QStringList{QStringLiteral("报告 v2.txt"), QStringLiteral("图像.png")};
+    request.arguments = QStringList{QStringLiteral("报告 v2.txt"), QStringLiteral("图像.png"),
+                                    QString(QChar(0xfeff)) + QStringLiteral("报告.txt"),
+                                    QString(2, QChar(0xfeff)),
+                                    QString(QChar(0xfffd)) + QStringLiteral("valid.txt")};
     RelayRequest decoded;
     QString problem;
     QVERIFY2(decodeRelayRequest(encodeRelayRequest(request), &decoded, &problem), qPrintable(problem));
@@ -933,7 +936,7 @@ void Tst_SingleInstance::replyRoundTripsAcceptance()
     RelayReply reply;
     reply.accepted = true;
     reply.argumentCount = 3;
-    reply.detail = QStringLiteral("已交给正在运行的实例");
+    reply.detail = QString(QChar(0xfeff)) + QStringLiteral("已交给正在运行的实例");
 
     RelayReply decoded;
     QString problem;
@@ -2222,7 +2225,8 @@ void Tst_SingleInstance::realRelayPreservesNewlinesAndEmptyArguments()
                      [&received, &count](const RelayRequest &request) { received = request; ++count; });
     QCOMPARE(primary.start(m_seed).role, InstanceRole::Primary);
     const QStringList arguments = {QString(), QStringLiteral("line\nbreak.txt"),
-                                   QStringLiteral(" leading\t中文 trailing ")};
+                                   QStringLiteral(" leading\t中文 trailing "),
+                                   QString(QChar(0xfeff)) + QStringLiteral("report.txt")};
     const QString cwd = QStringLiteral("/tmp/目录 with space");
     ChildProcess client(QStringLiteral("relay-and-exit"), m_seed, arguments, cwd);
     QVERIFY2(client.waitForFinished(), qPrintable(client.childOutput()));
