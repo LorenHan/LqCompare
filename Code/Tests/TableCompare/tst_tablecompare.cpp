@@ -104,6 +104,7 @@ private slots:
     void invalidNumericValuesStayLiteral();
     void statistics();
     void boundedContentWork();
+    void exactMatchesDoNotConsumeFuzzyTraversal();
     void longNumericContentWork();
     void resultCellBound();
 };
@@ -469,6 +470,30 @@ void TableCompareTests::boundedContentWork()
     QCOMPARE(result.statistics.rightOnlyRows, 650);
     QCOMPARE(result.statistics.equalRows, 0);
     QVERIFY(warningContains(result, QStringLiteral("work limit")));
+}
+
+void TableCompareTests::exactMatchesDoNotConsumeFuzzyTraversal()
+{
+    Document left, right;
+    left.headers = right.headers = QStringList{QStringLiteral("value")};
+    constexpr int count = 200000;
+    for (int i = 0; i < count; ++i) {
+        const QStringList row{QString::number(i)};
+        left.rows.append(row);
+        right.rows.append(row);
+    }
+    for (int i = 0; i < count; ++i)
+        left.rows.append(QStringList{QStringLiteral("extra-%1").arg(i)});
+    // Exact pairing consumes every right row. No fuzzy pairs remain.
+    QElapsedTimer timer;
+    timer.start();
+    const auto result = compare(left, right);
+    qInfo() << "large exact-alignment fixture ms:" << timer.elapsed();
+    verifyCoverage(result, count * 2, count);
+    QCOMPARE(result.statistics.equalRows, count);
+    QCOMPARE(result.statistics.leftOnlyRows, count);
+    QCOMPARE(result.statistics.rightOnlyRows, 0);
+    QVERIFY(!warningContains(result, QStringLiteral("work limit")));
 }
 
 void TableCompareTests::longNumericContentWork()

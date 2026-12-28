@@ -449,6 +449,16 @@ void alignContent(const Document &left, const Document &right, const CompareOpti
     for (int i = 0; i < right.rows.size(); ++i)
         rightRows.append(i);
     matchExact(left, right, result->columns, leftRows, rightRows, pairing);
+    // Compact the exact matches once. Repeatedly walking already paired
+    // rows would otherwise evade the fuzzy pair/work budgets.
+    leftRows.erase(std::remove_if(leftRows.begin(), leftRows.end(), [&](int row) {
+        return pairing->rightForLeft.at(row) >= 0;
+    }), leftRows.end());
+    rightRows.erase(std::remove_if(rightRows.begin(), rightRows.end(), [&](int row) {
+        return pairing->leftForRight.at(row) >= 0;
+    }), rightRows.end());
+    if (leftRows.isEmpty() || rightRows.isEmpty())
+        return;
 
     struct Candidate { int left; int right; double score; };
     QVector<Candidate> candidates;
@@ -456,11 +466,7 @@ void alignContent(const Document &left, const Document &right, const CompareOpti
     int remainingPairs = 200000;
     bool limitReached = false;
     for (int l : leftRows) {
-        if (pairing->rightForLeft.at(l) >= 0)
-            continue;
         for (int r : rightRows) {
-            if (pairing->leftForRight.at(r) >= 0)
-                continue;
             if (--remainingPairs < 0) {
                 limitReached = true;
                 break;
