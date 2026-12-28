@@ -21,7 +21,8 @@ QString normalized(const QString &path)
 
 bool descendant(const QString &child, const QString &parent)
 {
-    return child.startsWith(parent + QLatin1Char('/'), Qt::CaseSensitive);
+    const QString prefix = parent.endsWith(QLatin1Char('/')) ? parent : parent + QLatin1Char('/');
+    return child != parent && child.startsWith(prefix, Qt::CaseSensitive);
 }
 
 const Side *chosen(const Entry &entry, Decision decision)
@@ -312,8 +313,22 @@ Plan buildPlan(const Paths &paths, const Folder::Options &options, const std::at
     if (plan.paths.output.isEmpty()) plan.warnings << QObject::tr("尚未选择输出目录。");
     else {
         const auto canonicalOrAbsolute = [](const QString &path) {
-            const QString canonical = QFileInfo(path).canonicalFilePath();
-            return canonical.isEmpty() ? path : canonical;
+            // The output may not exist yet. Resolve its nearest existing
+            // ancestor so a directory symlink cannot hide an overlap.
+            QString candidate = path;
+            QStringList suffix;
+            while (!candidate.isEmpty()) {
+                const QFileInfo info(candidate);
+                const QString canonical = info.canonicalFilePath();
+                if (!canonical.isEmpty())
+                    return suffix.isEmpty() ? canonical
+                        : QDir::cleanPath(QDir(canonical).filePath(suffix.join(QLatin1Char('/'))));
+                const QString parent = info.absolutePath();
+                if (parent == candidate || info.fileName().isEmpty()) break;
+                suffix.prepend(info.fileName());
+                candidate = parent;
+            }
+            return path;
         };
         const QString output = canonicalOrAbsolute(plan.paths.output);
         for (const QString &input : {plan.paths.base, plan.paths.left, plan.paths.right}) {

@@ -490,6 +490,63 @@ private slots:
         QVERIFY(!plan.canExecute());
     }
 
+    void outputAtFilesystemRootWarnsOfOverlap()
+    {
+        Roots roots;
+        QVERIFY(putVersions(roots.paths, "item", "old", "left", "old"));
+#ifdef Q_OS_WIN
+        const QString canonical = QFileInfo(roots.paths.left).canonicalFilePath();
+        if (canonical.size() < 3 || canonical.mid(1, 2) != QStringLiteral(":/"))
+            QSKIP("Fixture does not reside on a drive-letter root.");
+        roots.paths.output = canonical.left(3);
+#else
+        roots.paths.output = QStringLiteral("/");
+#endif
+        const auto before = treeContents(roots.temp.path());
+        const Plan plan = buildPlan(roots.paths);
+        QVERIFY2(plan.error.isEmpty(), qPrintable(plan.error));
+        QVERIFY(plan.complete);
+        QCOMPARE(treeContents(roots.temp.path()), before);
+        QVERIFY(!plan.canExecute());
+        QVERIFY(plan.warnings.join('\n').contains(QStringLiteral("输出与输入重叠")));
+    }
+
+    void missingOutputBelowLinkedDirectoryWarnsOfOverlap()
+    {
+#ifndef Q_OS_UNIX
+        QSKIP("Requires a native POSIX directory symlink.");
+#else
+        Roots roots;
+        QVERIFY(putVersions(roots.paths, "item", "old", "left", "old"));
+        const QString alias = roots.temp.path() + "/input-alias";
+        QVERIFY(QFile::link(roots.paths.left, alias));
+        const QString separate = roots.temp.path() + "/left-separate";
+        QVERIFY(QDir().mkpath(separate));
+        const QString separateAlias = roots.temp.path() + "/separate-alias";
+        QVERIFY(QFile::link(separate, separateAlias));
+        roots.paths.output = alias + "/new/deep";
+        const auto before = treeContents(roots.temp.path());
+        QVERIFY(!QFileInfo::exists(roots.paths.output));
+        const Plan plan = buildPlan(roots.paths);
+        QVERIFY2(plan.error.isEmpty(), qPrintable(plan.error));
+        QVERIFY(plan.complete);
+        QCOMPARE(treeContents(roots.temp.path()), before);
+        QVERIFY(!QFileInfo::exists(roots.paths.output));
+        QVERIFY(!plan.canExecute());
+        QVERIFY(plan.warnings.join('\n').contains(QStringLiteral("输出与输入重叠")));
+
+        // A similarly named sibling through another symlink is not an overlap.
+        roots.paths.output = separateAlias + "/new/deep";
+        const Plan independent = buildPlan(roots.paths);
+        QVERIFY2(independent.error.isEmpty(), qPrintable(independent.error));
+        QVERIFY(independent.complete);
+        QVERIFY(!independent.warnings.join('\n').contains(QStringLiteral("输出与输入重叠")));
+        QCOMPARE(treeContents(roots.temp.path()), before);
+        QVERIFY(!QFileInfo::exists(roots.paths.output));
+        QVERIFY(!independent.canExecute());
+#endif
+    }
+
     void scannerReturnsPlanWithoutWritingOutput()
     {
         Roots roots;
