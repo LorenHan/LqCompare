@@ -231,6 +231,7 @@ private slots:
     void backupLocationIsConfigurable();
     void existingUnrelatedOrigIsPreserved();
     void retentionPolicyPrunesNumberedBackupsOnly();
+    void retentionTreatsTargetNameLiterally();
     void unsetRetentionKeepsEveryBackup();
     void missingBackupDirectoryFailsWithoutChanges();
     void backupWriteFailureLeavesTheTargetUnchanged();
@@ -796,6 +797,10 @@ void PatchApplyTests::retentionPolicyPrunesNumberedBackupsOnly()
     QVERIFY(putFile(target, original));
     QVERIFY(putFile(target + QStringLiteral(".orig.1"), "generation one\n"));
     QVERIFY(putFile(target + QStringLiteral(".orig.2"), "generation two\n"));
+    const QStringList unrelatedSuffixes = {QStringLiteral("01"), QStringLiteral("+1"),
+        QStringLiteral("-1"), QStringLiteral("0"), QStringLiteral(" 1"), QStringLiteral("100000")};
+    for (const QString &suffix : unrelatedSuffixes)
+        QVERIFY(putFile(target + QStringLiteral(".orig.") + suffix, "user-owned backup\n"));
     const Document document = documentFor(original, "alpha\nBETA\n");
 
     const ApplicationPlan plan = prepareApplication(document, root.path(), ApplyOptions(), inMemory());
@@ -806,6 +811,31 @@ void PatchApplyTests::retentionPolicyPrunesNumberedBackupsOnly()
     QVERIFY(QFileInfo::exists(target + QStringLiteral(".orig")));
     QVERIFY(!QFileInfo::exists(target + QStringLiteral(".orig.1")));
     QVERIFY(!QFileInfo::exists(target + QStringLiteral(".orig.2")));
+    for (const QString &suffix : unrelatedSuffixes)
+        QCOMPARE(bytesOf(target + QStringLiteral(".orig.") + suffix), QByteArray("user-owned backup\n"));
+}
+
+
+void PatchApplyTests::retentionTreatsTargetNameLiterally()
+{
+    EnvironmentGuard guard("LQCOMPARE_PATCH_BACKUP_KEEP");
+    QTemporaryDir root;
+    QVERIFY(root.isValid());
+    qputenv("LQCOMPARE_PATCH_BACKUP_KEEP", QByteArray("0"));
+    const QString target = root.filePath(QStringLiteral("sample[1].txt"));
+    const QString unrelated = root.filePath(QStringLiteral("sample1.txt.orig.123"));
+    const QByteArray original = "alpha\nbeta\n";
+    QVERIFY(putFile(target, original));
+    QVERIFY(putFile(target + QStringLiteral(".orig.1"), "real generation\n"));
+    QVERIFY(putFile(unrelated, "unrelated file\n"));
+    const Document document = documentFor(original, "alpha\nBETA\n", QStringLiteral("sample[1].txt"));
+    const ApplicationPlan plan = prepareApplication(document, root.path(), ApplyOptions(), inMemory());
+    QVERIFY(plan.isReady());
+    const ApplicationResult result = executeApplication(plan, true);
+    QCOMPARE(statusName(result.status), QStringLiteral("applied"));
+    QCOMPARE(bytesOf(result.backupPath), original);
+    QCOMPARE(bytesOf(unrelated), QByteArray("unrelated file\n"));
+    QVERIFY(!QFileInfo::exists(target + QStringLiteral(".orig.1")));
 }
 
 void PatchApplyTests::unsetRetentionKeepsEveryBackup()

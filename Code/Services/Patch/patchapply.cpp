@@ -194,14 +194,17 @@ void pruneNumberedBackups(const QString &directory, const QString &target, int k
         QString path;
     };
     QVector<Generation> generations;
-    const QStringList filter{prefix + QStringLiteral("*")};
-    const QFileInfoList entries = QDir(directory).entryInfoList(filter, QDir::Files | QDir::NoSymLinks);
+    // Match the literal filename prefix, not a wildcard pattern.
+    const QFileInfoList entries = QDir(directory).entryInfoList(QDir::Files | QDir::NoSymLinks);
     for (const QFileInfo &info : entries) {
         const QString absolute = info.absoluteFilePath();
         if (absolute == current.path) continue; // 本次的备份在报告里，不能自己删掉
+        if (!info.fileName().startsWith(prefix)) continue;
+        const QString suffix = info.fileName().mid(prefix.size());
         bool ok = false;
-        const int number = info.fileName().mid(prefix.size()).toInt(&ok);
-        if (!ok) continue; // 不是本工具命名的一代，不动它
+        const int number = suffix.toInt(&ok);
+        if (!ok || number <= 0 || number >= BackupNameSearchLimit
+            || suffix != QString::number(number)) continue; // 不是本工具命名的一代，不动它
         generations.append({number, absolute});
     }
     std::sort(generations.begin(), generations.end(),
