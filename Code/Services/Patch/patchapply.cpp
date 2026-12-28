@@ -735,13 +735,16 @@ ApplicationResult executeApplication(const ApplicationPlan &plan, bool confirmed
             verificationMessage = injected;
         }
     }
-    if (!verificationFailed) {
-        QString readBackError;
-        if (readAllBytes(data.targetPath, &readBackError) != data.resultBytes) {
-            verificationFailed = true;
-            verificationMessage = QStringLiteral("提交后校验失败：目标文件内容与预期结果不一致：%1")
-                                      .arg(data.targetPath);
-        }
+    // Keep the bytes actually observed during verification, including a
+    // mismatch. A rollback may proceed only while this observation is current.
+    QString readBackError;
+    QByteArray rollbackSnapshot;
+    if (targetStillSafe(data.canonicalRoot, data.targetPath, &readBackError))
+        rollbackSnapshot = readAllBytes(data.targetPath, &readBackError);
+    if (!verificationFailed && (!readBackError.isEmpty() || rollbackSnapshot != data.resultBytes)) {
+        verificationFailed = true;
+        verificationMessage = QStringLiteral("提交后校验失败：目标文件内容与预期结果不一致：%1")
+                                  .arg(data.targetPath);
     }
     if (!verificationFailed) {
         audit(ApplicationStage::Verification, true, data.targetPath, QStringLiteral("提交后校验通过"));
@@ -762,10 +765,27 @@ ApplicationResult executeApplication(const ApplicationPlan &plan, bool confirmed
         result.diagnostics.append({0, message});
         return conclude(ApplicationStatus::RecoveryRequired, data.targetPath, message);
     };
+    // Never overwrite an edit that arrived after the failed verification.
+    // If the target could not be inspected, retain the backup for recovery.
+    if (!readBackError.isEmpty()) return recoveryRequired(readBackError);
+    QString rollbackError;
+    const auto rollbackStillMatches = [&] {
+        rollbackError.clear();
+        if (!targetStillSafe(data.canonicalRoot, data.targetPath, &rollbackError)) return false;
+        const QByteArray current = readAllBytes(data.targetPath, &rollbackError);
+        if (!rollbackError.isEmpty()) return false;
+        if (current != rollbackSnapshot) {
+            rollbackError = QStringLiteral("目标文件在回滚过程中被外部改写，保留当前内容和备份：%1")
+                                .arg(data.targetPath);
+            return false;
+        }
+        return true;
+    };
     if (injectFailure) {
         const QString injected = injectFailure(ApplicationFailurePoint::BeforeRollback, data.targetPath);
         if (!injected.isEmpty()) return recoveryRequired(injected);
     }
+    if (!rollbackStillMatches()) return recoveryRequired(rollbackError);
     QSaveFile restore(data.targetPath);
     restore.setDirectWriteFallback(false);
     if (!restore.open(QIODevice::WriteOnly)) return recoveryRequired(restore.errorString());
@@ -787,6 +807,10 @@ ApplicationResult executeApplication(const ApplicationPlan &plan, bool confirmed
             restore.cancelWriting();
             return recoveryRequired(injected);
         }
+    }
+    if (!rollbackStillMatches()) {
+        restore.cancelWriting();
+        return recoveryRequired(rollbackError);
     }
     if (!restore.commit()) return recoveryRequired(restore.errorString());
 

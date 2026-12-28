@@ -244,6 +244,8 @@ private slots:
     void failedApplicationLeavesNoTemporaryFiles();
     void verificationFailureRollsBackByteExactly();
     void verificationMismatchRollsBack();
+    void rollbackPreservesExternalChanges_data();
+    void rollbackPreservesExternalChanges();
     void rollbackWriteFailureReportsRecoveryRequired();
     void rollbackCommitFailureReportsRecoveryRequired();
     void rollbackStartFailureReportsRecoveryRequired();
@@ -1058,6 +1060,41 @@ void PatchApplyTests::verificationMismatchRollsBack()
     const ApplicationResult result = executeApplication(plan, true, tamper);
     QCOMPARE(statusName(result.status), QStringLiteral("rolledBack"));
     QCOMPARE(bytesOf(target), original);
+}
+
+void PatchApplyTests::rollbackPreservesExternalChanges_data()
+{
+    QTest::addColumn<int>("where");
+    QTest::newRow("before-rollback") << int(ApplicationFailurePoint::BeforeRollback);
+    QTest::newRow("during-rollback-write") << int(ApplicationFailurePoint::DuringRollbackWrite);
+    QTest::newRow("before-rollback-commit") << int(ApplicationFailurePoint::BeforeRollbackCommit);
+}
+
+void PatchApplyTests::rollbackPreservesExternalChanges()
+{
+    QFETCH(int, where);
+    QTemporaryDir root;
+    QVERIFY(root.isValid());
+    const QString target = root.filePath(QStringLiteral("sample.txt"));
+    const QByteArray original = "alpha\nbeta\n";
+    const QByteArray external = "external writer won during rollback\n";
+    QVERIFY(putFile(target, original));
+    const auto plan = prepareApplication(documentFor(original, "alpha\nBETA\n"),
+                                         root.path(), ApplyOptions(), inMemory());
+    QVERIFY(plan.isReady());
+    bool changed = false;
+    const auto result = executeApplication(plan, true, [&](ApplicationFailurePoint point, const QString &) {
+        if (point == ApplicationFailurePoint::AfterCommit) return QStringLiteral("force verification failure");
+        if (int(point) == where) changed = putFile(target, external);
+        return QString();
+    });
+    QVERIFY(changed);
+    QCOMPARE(bytesOf(target), external);
+    QCOMPARE(statusName(result.status), QStringLiteral("recoveryRequired"));
+    QVERIFY(!result.backupPath.isEmpty());
+    QCOMPARE(bytesOf(result.backupPath), original);
+    QCOMPARE(entriesIn(root.path()), asList({"sample.txt", "sample.txt.orig"}));
+    QVERIFY(allDiagnostics(result.diagnostics).contains(QStringLiteral("回滚过程中被外部改写")));
 }
 
 void PatchApplyTests::rollbackWriteFailureReportsRecoveryRequired()
