@@ -77,6 +77,30 @@ QString childWorkingDirectory()
     return qEnvironmentVariable("LQCOMPARE_TST_SI_CWD");
 }
 
+// Qt 5 may consume a leading U+FEFF when reading an unescaped JSON string.
+// This test-only prefix keeps every argument intact in both fixture directions.
+QJsonArray fixtureArgumentArray(const QStringList &arguments)
+{
+    QJsonArray values;
+    for (const QString &argument : arguments) {
+        values.append(QLatin1Char('x') + argument);
+    }
+    return values;
+}
+
+QStringList fixtureArgumentsFromArray(const QJsonArray &values)
+{
+    QStringList arguments;
+    for (const QJsonValue &value : values) {
+        const QString marked = value.toString();
+        if (!value.isString() || !marked.startsWith(QLatin1Char('x'))) {
+            qFatal("Invalid test fixture argument marker");
+        }
+        arguments.append(marked.mid(1));
+    }
+    return arguments;
+}
+
 QStringList childArguments()
 {
     // QProcessEnvironment 传入的是 Unicode 字符串。Windows 的 qgetenv 会先
@@ -85,11 +109,12 @@ QStringList childArguments()
     if (raw.isEmpty()) {
         return QStringList();
     }
-    QStringList arguments;
-    for (const QJsonValue &value : QJsonDocument::fromJson(raw).array()) {
-        arguments.append(value.toString());
+    QJsonParseError error;
+    const QJsonDocument document = QJsonDocument::fromJson(raw, &error);
+    if (error.error != QJsonParseError::NoError || !document.isArray()) {
+        qFatal("Invalid test fixture argument JSON");
     }
-    return arguments;
+    return fixtureArgumentsFromArray(document.array());
 }
 
 void announceReady()
@@ -169,7 +194,7 @@ bool runChildProcessIfRequested(int *exitCode)
 
     if (mode == QLatin1String("fixture-environment-echo")) {
         QJsonObject report;
-        report.insert(QStringLiteral("arguments"), QJsonArray::fromStringList(childArguments()));
+        report.insert(QStringLiteral("arguments"), fixtureArgumentArray(childArguments()));
         report.insert(QStringLiteral("cwd"), childWorkingDirectory());
         report.insert(QStringLiteral("seed"), childSeed());
         report.insert(QStringLiteral("output"), childOutput());
@@ -500,7 +525,7 @@ public:
         }
         if (!forwardArguments.isEmpty()) {
             environment.insert(QStringLiteral("LQCOMPARE_TST_SI_ARGS"),
-                               QString::fromUtf8(QJsonDocument(QJsonArray::fromStringList(forwardArguments))
+                               QString::fromUtf8(QJsonDocument(fixtureArgumentArray(forwardArguments))
                                                     .toJson(QJsonDocument::Compact)));
         }
         m_process.setProcessEnvironment(environment);
@@ -1636,6 +1661,11 @@ void Tst_SingleInstance::childEnvironmentPreservesUnicode_data()
         << (QStringList{QString(), QStringLiteral("line one\nline two"),
                         QStringLiteral(" leading\t中文 \U0001F680 trailing "),
                         QStringLiteral("quote\" and backslash\\")});
+    QTest::newRow("leading-feff")
+        << (QStringList{QString(QChar(0xfeff)) + QStringLiteral("report.txt"),
+                        QString(2, QChar(0xfeff)), QString(QChar(0xfeff)),
+                        QStringLiteral("x") + QChar(0xfeff), QStringLiteral("x"),
+                        QString(), QString(QChar(0xfffd))});
     QTest::newRow("empty-list") << QStringList();
     QTest::newRow("single-empty-argument") << (QStringList{QString()});
 }
@@ -1661,8 +1691,19 @@ void Tst_SingleInstance::childEnvironmentPreservesUnicode()
     QCOMPARE(error.error, QJsonParseError::NoError);
     QVERIFY(document.isObject());
     const QJsonObject report = document.object();
-    QCOMPARE(report.value(QStringLiteral("arguments")).toArray(),
-             QJsonArray::fromStringList(arguments));
+    QVERIFY(report.value(QStringLiteral("arguments")).isArray());
+    const QStringList echoed = fixtureArgumentsFromArray(report.value(QStringLiteral("arguments")).toArray());
+    QCOMPARE(echoed, arguments);
+    // Feed the exact fixture data into the production codec without needing a socket.
+    // The real cross-process relay below still independently asserts the received list.
+    RelayRequest request;
+    request.workingDirectory = cwd;
+    request.arguments = echoed;
+    RelayRequest decoded;
+    QString problem;
+    QVERIFY2(decodeRelayRequest(encodeRelayRequest(request), &decoded, &problem), qPrintable(problem));
+    QCOMPARE(decoded.arguments, arguments);
+    QCOMPARE(decoded.workingDirectory, cwd);
     QCOMPARE(report.value(QStringLiteral("cwd")).toString(), cwd);
     QCOMPARE(report.value(QStringLiteral("seed")).toString(), seed);
     QCOMPARE(report.value(QStringLiteral("output")).toString(), output);
