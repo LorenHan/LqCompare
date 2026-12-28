@@ -43,6 +43,7 @@ protected:
 
 private:
     void refresh();
+    void refreshGrid();
     void choosePath(bool left);
     void loadPaths();
     void syncAppliedPaths(bool explicitSubmit = false);

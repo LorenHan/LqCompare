@@ -346,8 +346,8 @@ TableCompareView::TableCompareView(TableCompareSession *session, QWidget *parent
     updateNavigation();
     connect(previous, &QPushButton::clicked, session, &TableCompareSession::previousDifference);
     connect(next, &QPushButton::clicked, session, &TableCompareSession::nextDifference);
-    connect(m_differencesOnly, &QCheckBox::toggled, this, &TableCompareView::refresh);
-    connect(m_differenceColumns, &QCheckBox::toggled, this, &TableCompareView::refresh);
+    connect(m_differencesOnly, &QCheckBox::toggled, this, &TableCompareView::refreshGrid);
+    connect(m_differenceColumns, &QCheckBox::toggled, this, &TableCompareView::refreshGrid);
     m_error = new QLabel(this);
     m_error->setObjectName("tableError");
     m_error->setTextFormat(Qt::PlainText);
@@ -414,6 +414,17 @@ void TableCompareView::showError(const QString &error)
 }
 void TableCompareView::refresh()
 {
+    for (int side = 0; side < 2; ++side) {
+        const auto parse = m_session->parseOptions(side == 0);
+        setDelimiter(m_delimiters[side], parse.delimiter);
+        m_encodings[side]->setCurrentText(parse.encoding.isEmpty() ? tr("Auto encoding") : QString::fromLatin1(parse.encoding));
+        m_headers[side]->setChecked(parse.firstRowHeader);
+    }
+    refreshGrid();
+}
+
+void TableCompareView::refreshGrid()
+{
     const auto &result = m_session->comparison();
     QVector<bool> differentColumns(result.columns.size(), false);
     for (const auto &row : result.rows)
@@ -421,10 +432,6 @@ void TableCompareView::refresh()
             if (differs(row.cells[column])) differentColumns[column] = true;
     for (int side = 0; side < 2; ++side) {
         m_models[side]->refresh(m_differencesOnly->isChecked());
-        const auto parse = m_session->parseOptions(side == 0);
-        setDelimiter(m_delimiters[side], parse.delimiter);
-        m_encodings[side]->setCurrentText(parse.encoding.isEmpty() ? tr("Auto encoding") : QString::fromLatin1(parse.encoding));
-        m_headers[side]->setChecked(parse.firstRowHeader);
         for (int column = 0; column < result.columns.size(); ++column) {
             m_tables[side]->setColumnHidden(column, m_differenceColumns->isChecked() && !differentColumns[column]);
         }

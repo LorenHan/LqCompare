@@ -145,6 +145,47 @@ private slots:
         QVERIFY(error->text().contains("previous comparison"));
     }
 
+    void formatDraftSurvivesDifferenceFilters()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath("left.txt");
+        const auto rightPath = directory.filePath("right.txt");
+        const QByteArray leftBytes = "id||amount\n001||10\n002||20\n";
+        const QByteArray rightBytes = "id||amount\n002||20\n001||11\n";
+        writeFile(leftPath, leftBytes);
+        writeFile(rightPath, rightBytes);
+        TableCompareSession session(leftPath, rightPath);
+        QVERIFY(session.open());
+        QScopedPointer<QWidget> widget(session.createWidget());
+        auto *left = widget->findChild<QComboBox *>("leftTableDelimiter");
+        auto *right = widget->findChild<QComboBox *>("rightTableDelimiter");
+        auto *rows = widget->findChild<QCheckBox *>("differenceOnly");
+        auto *columns = widget->findChild<QCheckBox *>("differenceColumnsOnly");
+        auto *apply = button(widget.data(), "Apply formats");
+        QVERIFY(left && right && rows && columns && apply);
+        left->setEditText("||");
+        right->setEditText("||");
+        rows->setChecked(true);
+        QCOMPARE(left->currentText(), QString("||"));
+        QCOMPARE(right->currentText(), QString("||"));
+        columns->setChecked(true);
+        rows->setChecked(false);
+        columns->setChecked(false);
+        QCOMPARE(left->currentText(), QString("||"));
+        QCOMPARE(right->currentText(), QString("||"));
+        QCOMPARE(session.parseOptions(true).delimiter, QString());
+        QCOMPARE(session.parseOptions(false).delimiter, QString());
+        apply->click();
+        QCOMPARE(session.parseOptions(true).delimiter, QString("||"));
+        QCOMPARE(session.parseOptions(false).delimiter, QString("||"));
+        QCOMPARE(session.leftDocument().columnCount(), 2);
+        QCOMPARE(session.rightDocument().columnCount(), 2);
+        QCOMPARE(session.leftDocument().rows.at(0).at(0), QString("001"));
+        QCOMPARE(readFile(leftPath), leftBytes);
+        QCOMPARE(readFile(rightPath), rightBytes);
+    }
+
     void differenceRowNavigationKeepsActiveCellColumn()
     {
         QTemporaryDir directory;
