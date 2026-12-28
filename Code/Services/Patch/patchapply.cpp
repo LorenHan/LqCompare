@@ -592,8 +592,12 @@ ApplicationResult executeApplication(const ApplicationPlan &plan, bool confirmed
     // 再用同一份判定去查现在的事实，否则「回调改了文件」这条路径永远测不到。
     const auto snapshotStillMatches = [&data](QString *why) {
         QString error;
+        if (!targetStillSafe(data.canonicalRoot, data.targetPath, &error)) {
+            if (why) *why = error;
+            return false;
+        }
         const QByteArray now = readAllBytes(data.targetPath, &error);
-        if (now != data.sourceSnapshot) {
+        if (!error.isEmpty() || now != data.sourceSnapshot) {
             if (why)
                 *why = QStringLiteral("目标文件在应用过程中被外部改写，拒绝继续（请重新预演）：%1")
                            .arg(data.targetPath);
@@ -707,6 +711,15 @@ ApplicationResult executeApplication(const ApplicationPlan &plan, bool confirmed
             stage.cancelWriting();
             return failUnchanged(ApplicationStage::Commit, QString(), injected);
         }
+    }
+    // Recheck after the final callback as well: another editor may have
+    // replaced or changed the target while the staged bytes were pending.
+    if (!snapshotStillMatches(&revalidateError)) {
+        stage.cancelWriting();
+        audit(ApplicationStage::Commit, false, QString(), revalidateError);
+        result.diagnostics.append({0, revalidateError});
+        dropOwnBackup();
+        return conclude(ApplicationStatus::Rejected, data.targetPath, revalidateError);
     }
     if (!stage.commit())
         return failUnchanged(ApplicationStage::Commit, QString(), stage.errorString());

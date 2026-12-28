@@ -249,6 +249,8 @@ private slots:
     void rollbackStartFailureReportsRecoveryRequired();
     void stalePlanIsRejectedAndExternalChangePreserved();
     void externalChangeDuringStagingIsDetected();
+    void externalChangeBeforeCommitIsDetected();
+    void sameBytesSymlinkBeforeCommitIsRejected();
     void symlinkSwappedInAfterPrepareIsRejected();
     void cooperativeLockIsHonoured();
     void lockIsReleasedAfterApply();
@@ -1162,6 +1164,70 @@ void PatchApplyTests::externalChangeDuringStagingIsDetected()
     const ApplicationResult result = executeApplication(plan, true, externalChange);
     QCOMPARE(statusName(result.status), QStringLiteral("rejected"));
     QCOMPARE(bytesOf(target), QByteArray("external writer won\n"));
+    QCOMPARE(entriesIn(root.path()), QStringList{QStringLiteral("sample.txt")});
+}
+
+void PatchApplyTests::externalChangeBeforeCommitIsDetected()
+{
+    QTemporaryDir root;
+    QVERIFY(root.isValid());
+    const QString target = root.filePath(QStringLiteral("sample.txt"));
+    const QByteArray original = "alpha\nbeta\n";
+    QVERIFY(putFile(target, original));
+    const ApplicationPlan plan = prepareApplication(documentFor(original, "alpha\nBETA\n"),
+                                                    root.path(), ApplyOptions(), inMemory());
+    QVERIFY(plan.isReady());
+    const QByteArray external = "external writer won\n";
+    bool changed = false;
+    const auto result = executeApplication(plan, true, [&](ApplicationFailurePoint point, const QString &) {
+        if (point == ApplicationFailurePoint::BeforeCommit) changed = putFile(target, external);
+        return QString();
+    });
+    QVERIFY(changed);
+    QCOMPARE(bytesOf(target), external);
+    QCOMPARE(statusName(result.status), QStringLiteral("rejected"));
+    QCOMPARE(auditStages(result), asList({"validation", "backup", "staging", "commit", "finished"}));
+    QVERIFY(!result.audit.at(3).success);
+    QVERIFY(result.backupPath.isEmpty());
+    QCOMPARE(entriesIn(root.path()), QStringList{QStringLiteral("sample.txt")});
+}
+
+void PatchApplyTests::sameBytesSymlinkBeforeCommitIsRejected()
+{
+    QTemporaryDir root;
+    QTemporaryDir outside;
+    QVERIFY(root.isValid());
+    QVERIFY(outside.isValid());
+    const QString target = root.filePath(QStringLiteral("sample.txt"));
+    const QString outsideFile = outside.filePath(QStringLiteral("original.txt"));
+    const QByteArray original = "alpha\nbeta\n";
+    QVERIFY(putFile(target, original));
+    QVERIFY(putFile(outsideFile, original));
+    // Probe privilege before the callback; only a verified symlink privilege
+    // limitation may skip this regression on Windows.
+    const QString probe = root.filePath(QStringLiteral("probe"));
+    LQCOMPARE_REQUIRE_PATCH_SYMLINK(outsideFile, probe, false);
+    QVERIFY(QFile::remove(probe));
+    const ApplicationPlan plan = prepareApplication(documentFor(original, "alpha\nBETA\n"),
+                                                    root.path(), ApplyOptions(), inMemory());
+    QVERIFY(plan.isReady());
+    PatchTest::SymlinkResult swapped;
+    bool removed = false;
+    const auto result = executeApplication(plan, true, [&](ApplicationFailurePoint point, const QString &) {
+        if (point == ApplicationFailurePoint::BeforeCommit) {
+            removed = QFile::remove(target);
+            if (removed) swapped = PatchTest::createSymlink(outsideFile, target, false);
+        }
+        return QString();
+    });
+    QVERIFY(removed);
+    QVERIFY2(swapped.created, qPrintable(swapped.error));
+    QVERIFY(QFileInfo(target).isSymbolicLink());
+    QCOMPARE(bytesOf(outsideFile), original);
+    QCOMPARE(bytesOf(target), original);
+    QCOMPARE(statusName(result.status), QStringLiteral("rejected"));
+    QVERIFY(allDiagnostics(result.diagnostics).contains(QStringLiteral("符号链接")));
+    QVERIFY(result.backupPath.isEmpty());
     QCOMPARE(entriesIn(root.path()), QStringList{QStringLiteral("sample.txt")});
 }
 
