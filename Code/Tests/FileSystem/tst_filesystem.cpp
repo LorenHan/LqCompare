@@ -810,6 +810,42 @@ void TstFileSystem::nativeFileSystemReadsRealDirectory()
     QCOMPARE(error, FileSystemError::NotDirectory);
 }
 
+void TstFileSystem::nativeEnumerationPreservesLeadingFeff()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString plain = QStringLiteral("report.txt");
+    const QString marked = QChar(0xfeff) + plain;
+    const QMap<QString, QByteArray> expected{
+        {plain, QByteArrayLiteral("plain")},
+        {marked, QByteArrayLiteral("marked payload")},
+    };
+
+    for (auto it = expected.cbegin(); it != expected.cend(); ++it) {
+        QFile file(directory.filePath(it.key()));
+        QVERIFY2(file.open(QIODevice::WriteOnly), qPrintable(file.errorString()));
+        QCOMPARE(file.write(it.value()), qint64(it.value().size()));
+    }
+
+    const std::unique_ptr<FileSystem> fs(createNativeFileSystem());
+    ErrorCode error;
+    const QVector<FileInfo> entries = fs->enumerateDirectory(directory.path(), &error);
+    QCOMPARE(error, FileSystemError::None);
+    QCOMPARE(entries.size(), expected.size());
+    QSet<QString> seen;
+    for (const FileInfo &entry : entries) {
+        QVERIFY2(expected.contains(entry.name), qPrintable(entry.name));
+        QVERIFY2(!seen.contains(entry.name), qPrintable(entry.name));
+        seen.insert(entry.name);
+        QCOMPARE(entry.path, directory.filePath(entry.name));
+        QCOMPARE(entry.size, quint64(expected.value(entry.name).size()));
+        QFile file(entry.path);
+        QVERIFY2(file.open(QIODevice::ReadOnly), qPrintable(file.errorString()));
+        QCOMPARE(file.readAll(), expected.value(entry.name));
+    }
+    QCOMPARE(seen.size(), expected.size());
+}
+
 void TstFileSystem::nativeTimesRoundTrip_data()
 {
     QTest::addColumn<bool>("directory");
@@ -994,6 +1030,8 @@ void TstFileSystem::nativeLinkTargetPreservesStoredTarget_data()
         QTest::newRow(name.constData()) << QString(length, QLatin1Char('x'));
     }
     QTest::newRow("relative-dangling") << QStringLiteral("../sub/missing");
+    QTest::newRow("leading-feff") << (QChar(0xfeff) + QStringLiteral("report.txt"));
+    QTest::newRow("double-feff") << (QString(2, QChar(0xfeff)) + QStringLiteral("report.txt"));
     // 按编码后的字节数越过 512，字符数却不足 256，防止把字符数当缓冲长度。
     const QString unicodeTarget = QStringLiteral("目录/").repeated(80)
         + QStringLiteral("不存在.txt");

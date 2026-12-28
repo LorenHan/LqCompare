@@ -38,6 +38,16 @@ QByteArray toNative(const QString &path)
     return QFile::encodeName(path);
 }
 
+/// 文件名和链接目标不是带 BOM 的文本文件：开头的 U+FEFF 是路径数据。
+QString fromNative(const QByteArray &path)
+{
+    // 保留 QFile 的平台编码/规范化策略。仅在可能被当成 BOM 的前缀前
+    // 加上不会参与 Unicode 组合的 '/'，解码后移除这一枚标记。
+    if (path.startsWith("\xEF\xBB\xBF"))
+        return QFile::decodeName(QByteArray(1, '/') + path).mid(1);
+    return QFile::decodeName(path);
+}
+
 /// 取出「修改时间」。
 ///
 /// 字段名在两个平台上不同，这是 POSIX 里少见的显式差异：
@@ -224,7 +234,7 @@ public:
                 // 直接拿整个 buffer 解码会把不属于目标的尾部字节也读进来。
                 if (error)
                     *error = FileSystemError::None;
-                return QFile::decodeName(QByteArray(destination, static_cast<int>(length)));
+                return fromNative(QByteArray(destination, static_cast<int>(length)));
             }
             if (capacity >= kMaxBufferSize) {
                 // 不再无限增长：能到 64KB 的链接已经是异常输入了，
@@ -281,7 +291,7 @@ public:
             if (rawName == "." || rawName == "..")
                 continue;
 
-            const QString name = QFile::decodeName(rawName);
+            const QString name = fromNative(rawName);
             const QString childPath =
                 pathEndsWithSeparator ? path + name : path + separator + name;
 

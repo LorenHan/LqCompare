@@ -82,6 +82,7 @@ private slots:
     // --- 真实实现（本机平台）----------------------------------------------
     void nativeFileSystemReportsItsPlatform();
     void nativeFileSystemReadsRealDirectory();
+    void nativeEnumerationPreservesLeadingFeff();
     void nativeTimesRoundTrip_data();
     void nativeTimesRoundTrip();
     void nativeTimesPreserveUnspecifiedFields();
