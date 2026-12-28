@@ -82,6 +82,9 @@ bool samePath(const QString &left, const QString &right)
 bool checkSnapshot(const QString &path, const QByteArray &identity,
                    const QByteArray &bytes, QString *error)
 {
+    // A source replaced by a device or pipe must fail before opening it.
+    if (!QFileInfo(path).isFile())
+        return fail(error, QStringLiteral("The original file is no longer a readable regular file."));
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly))
         return fail(error, QStringLiteral("The original file is no longer readable: %1").arg(file.errorString()));
@@ -271,6 +274,8 @@ bool Document::load(const QString &path, Document *result, QString *error,
 {
     if (!result) return fail(error, QStringLiteral("No document destination was provided."));
     if (path.isEmpty()) return decode({}, result, error, codecName);
+    if (!QFileInfo(path).isFile())
+        return fail(error, QStringLiteral("The source is not a readable regular file."));
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) return fail(error, file.errorString());
     const auto identity = fileIdentity(file);

@@ -2,6 +2,9 @@
 #include <QFile>
 #include <QLocale>
 #include <QTemporaryDir>
+#ifdef Q_OS_UNIX
+#include <sys/stat.h>
+#endif
 #include <QElapsedTimer>
 #include "textdiff.h"
 
@@ -531,6 +534,51 @@ private slots:
         QVERIFY2(Document::load(copy, &reopened, &error), qPrintable(error));
         QCOMPARE(reopened.lines().size(), 1);
         QCOMPARE(qint64(reopened.lines().first().text.size()), Document::MaximumFileBytes - 3);
+    }
+
+    void loadSpecialFileDoesNotReplaceDraft()
+    {
+#ifdef Q_OS_UNIX
+        Document document = decoded("original");
+        QVERIFY(document.setNormalizedText(QStringLiteral("draft")));
+        QString error;
+        QVERIFY(!Document::load(QStringLiteral("/dev/null"), &document, &error));
+        QVERIFY(error.contains(QStringLiteral("regular file")));
+        QCOMPARE(document.normalizedText(), QStringLiteral("draft"));
+        QVERIFY(document.isModified());
+#else
+        QSKIP("Unix device file fixture");
+#endif
+    }
+
+    void saveRejectsSourceReplacedByNamedPipe()
+    {
+#ifdef Q_OS_UNIX
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString source = directory.filePath(QStringLiteral("source.txt"));
+        const QString copy = directory.filePath(QStringLiteral("copy.txt"));
+        writeFile(source, "original");
+        Document document;
+        QString error;
+        QVERIFY(Document::load(source, &document, &error));
+        QVERIFY(document.setNormalizedText(QStringLiteral("draft")));
+        QVERIFY(QFile::remove(source));
+        QCOMPARE(::mkfifo(QFile::encodeName(source).constData(), 0600), 0);
+        QVERIFY(!document.save(&error));
+        QVERIFY(error.contains(QStringLiteral("regular file")));
+        struct stat st {};
+        QCOMPARE(::lstat(QFile::encodeName(source).constData(), &st), 0);
+        QVERIFY(S_ISFIFO(st.st_mode));
+        QCOMPARE(document.normalizedText(), QStringLiteral("draft"));
+        QVERIFY(document.isModified());
+        QVERIFY2(document.saveAs(copy, false, &error), qPrintable(error));
+        QCOMPARE(readFile(copy), QByteArray("draft"));
+        QCOMPARE(::lstat(QFile::encodeName(source).constData(), &st), 0);
+        QVERIFY(S_ISFIFO(st.st_mode));
+#else
+        QSKIP("Unix named pipe fixture");
+#endif
     }
 
     void randomAlignmentsAreMinimal()
