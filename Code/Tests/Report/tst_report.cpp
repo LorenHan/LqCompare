@@ -391,6 +391,47 @@ private slots:
         QVERIFY(stats.hasDifferences());
     }
 
+    void folderReportPreservesDistinctRawBytePaths()
+    {
+        const QStringList paths{
+            QStringLiteral("dir/a") + QChar(0xdcff) + QStringLiteral(".txt"),
+            QStringLiteral("dir/a") + QChar(0xdcfe) + QStringLiteral(".txt"),
+            QStringLiteral("dir/a\\xFF.txt"),
+            QStringLiteral("dir/\U00020080.txt"),
+            QStringLiteral("dir/ a.txt"),
+            QStringLiteral("dir/·a.txt"),
+        };
+        const QStringList expected{
+            QStringLiteral("dir/a\\xFF.txt"),
+            QStringLiteral("dir/a\\xFE.txt"),
+            QStringLiteral("dir/a\\\\xFF.txt"),
+            QStringLiteral("dir/\U00020080.txt"),
+            QStringLiteral("dir/·a.txt"),
+            QStringLiteral("dir/\\u00B7a.txt"),
+        };
+        Folder::Result result;
+        for (const QString &path : paths)
+            result.entries.append(folderEntry(path, Folder::Status::Different));
+        const R::Model model = R::fromFolder(result);
+        QCOMPARE(model.rows.size(), paths.size());
+        for (int i = 0; i < paths.size(); ++i)
+            QCOMPARE(model.rows[i].path, paths.at(i));
+
+        for (const auto format : {R::Format::PlainText, R::Format::Html}) {
+            R::Options options;
+            options.format = format;
+            const QString output = R::render(model, options);
+            QVERIFY(!output.isEmpty());
+            for (const QString &path : expected) {
+                const QString row = format == R::Format::Html
+                    ? QStringLiteral("<td>") + path + QStringLiteral("</td>")
+                    : QStringLiteral("] ") + path + QLatin1Char('\n');
+                QCOMPARE(output.count(row), 1);
+            }
+            QVERIFY(!output.contains(QStringLiteral("dir/a?.txt")));
+        }
+    }
+
     void uncertainFolderDoesNotClaimNoDifferences_data()
     {
         QTest::addColumn<int>("condition");

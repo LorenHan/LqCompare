@@ -1,5 +1,6 @@
 #include "report.h"
 #include "compareconclusion.h"
+#include "pathname.h"
 
 #include <QBuffer>
 #include <QCoreApplication>
@@ -70,7 +71,19 @@ QString optionText(const Options &o)
 
 QString position(const Row &row, bool numbers)
 {
-    if (!row.path.isEmpty()) return row.path;
+    if (!row.path.isEmpty()) {
+        // Keep the model's exact filesystem name. UTF-8 report output cannot
+        // represent raw-byte surrogate escapes, so make them visible here.
+        QStringList components = row.path.split(QLatin1Char('/'));
+        for (QString &component : components) {
+            // Reserve escape syntax and the visible-space marker for actual
+            // escaped characters, never for indistinguishable literal text.
+            component.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
+            component.replace(QChar(0x00b7), QStringLiteral("\\u00B7"));
+            component = Files::PathName::forDisplay(component);
+        }
+        return components.join(QLatin1Char('/'));
+    }
     if (!numbers) return QString();
     return QStringLiteral("左 %1 / 右 %2")
         .arg(row.leftLine ? QString::number(row.leftLine) : QStringLiteral("—"),
