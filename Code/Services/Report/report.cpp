@@ -90,6 +90,22 @@ QString position(const Row &row, bool numbers)
              row.rightLine ? QString::number(row.rightLine) : QStringLiteral("—"));
 }
 
+// Encode UTF-16 code units explicitly, including unpaired surrogate-escape
+// bytes. Hex is safe in a quoted HTML attribute and lossless even when UTF-8
+// conversion would replace a raw byte. The browser uses the same code units.
+QString pathKey(const QString &path)
+{
+    static const char hex[] = "0123456789abcdef";
+    QString key;
+    key.reserve(path.size() * 4);
+    for (const QChar character : path) {
+        const ushort unit = character.unicode();
+        for (int shift = 12; shift >= 0; shift -= 4)
+            key.append(QLatin1Char(hex[(unit >> shift) & 0xf]));
+    }
+    return key;
+}
+
 QString sideText(const Folder::Side &side)
 {
     if (side.kind == Folder::Kind::Missing && !side.info.exists && side.error.isEmpty()) return QStringLiteral("不存在");
@@ -349,7 +365,11 @@ bool write(QIODevice *device, const Model &model, const Options &options, QStrin
         for (const QString &warning : model.warnings) writer.text(QStringLiteral("<p class=\"warning\">提示：") + escaped(warning) + QStringLiteral("</p>\n"));
         writer.text(QStringLiteral("</section>\n"));
         if (options.layout != Layout::Statistics) {
-            writer.text(QStringLiteral("<div class=\"controls\"><label>搜索 <input id=\"search\" type=\"search\"></label><label>状态 <select id=\"state\"><option value=\"\">全部</option>"));
+            writer.text(QStringLiteral("<div class=\"controls\">"));
+            if (model.kind == Kind::Folder)
+                writer.text(QStringLiteral("<label>搜索方式 <select id=\"search-mode\"><option value=\"display\">显示内容（模糊匹配）</option>"
+                    "<option value=\"original\">原始相对路径（精确匹配，区分大小写）</option></select></label>"));
+            writer.text(QStringLiteral("<label>搜索 <input id=\"search\" type=\"search\"></label><label>状态 <select id=\"state\"><option value=\"\">全部</option>"));
             for (State state : {State::Equal, State::Changed, State::LeftOnly, State::RightOnly, State::Ignored, State::Conflict, State::Error, State::Unknown})
                 writer.text(QStringLiteral("<option value=\"") + stateKey(state) + QStringLiteral("\">") + stateLabel(state) + QStringLiteral("</option>"));
             writer.text(QStringLiteral("</select></label><button id=\"expand\">展开全部</button><button id=\"collapse\">折叠全部</button></div>\n"));
@@ -389,7 +409,10 @@ bool write(QIODevice *device, const Model &model, const Options &options, QStrin
                     writer.text(QStringLiteral("</tr></thead><tbody>\n"));
                     groupOpen = true;
                 }
-                writer.text(QStringLiteral("<tr data-state=\"") + stateKey(row.state) + QStringLiteral("\"><td>") + stateLabel(row.state) + QStringLiteral("</td><td>") + escaped(pos) + QStringLiteral("</td>"));
+                writer.text(QStringLiteral("<tr data-state=\"") + stateKey(row.state) + QStringLiteral("\""));
+                if (model.kind == Kind::Folder && !row.path.isEmpty())
+                    writer.text(QStringLiteral(" data-path-key=\"") + pathKey(row.path) + QStringLiteral("\""));
+                writer.text(QStringLiteral("><td>") + stateLabel(row.state) + QStringLiteral("</td><td>") + escaped(pos) + QStringLiteral("</td>"));
                 const QString detail = QStringLiteral("<span class=\"detail\">") + escaped(row.detail) + QStringLiteral("</span>");
                 if (options.layout == Layout::SideBySide)
                     writer.text(QStringLiteral("<td class=\"content\">") + escaped(row.left) + QStringLiteral("</td><td class=\"content\">") + escaped(row.right) + detail + QStringLiteral("</td>"));
@@ -413,12 +436,14 @@ bool write(QIODevice *device, const Model &model, const Options &options, QStrin
     if (html) {
         if (groupOpen) writer.text(QStringLiteral("</tbody></table></details>\n"));
         if (!emitted && options.layout != Layout::Statistics) writer.text(QStringLiteral("<p>当前输出范围内没有条目。</p>\n"));
-        // This script is fixed application text. User values are only escaped text
-        // nodes, never JavaScript, URLs, CSS, attribute names, or event handlers.
-        writer.text(QStringLiteral("<script>const q=document.getElementById('search'),s=document.getElementById('state');"
-            "function filter(){const v=q.value.toLocaleLowerCase();document.querySelectorAll('tbody tr').forEach(r=>{r.hidden=!!((s.value&&r.dataset.state!==s.value)||(v&&!r.textContent.toLocaleLowerCase().includes(v)));});"
+        // Fixed script. User values are escaped text nodes or hex-only path keys,
+        // never JavaScript, URLs, CSS, attribute names, or event handlers.
+        writer.text(QStringLiteral("<script>const q=document.getElementById('search'),s=document.getElementById('state'),m=document.getElementById('search-mode');"
+            "function pathKey(value){let key='';for(let i=0;i<value.length;i++)key+=value.charCodeAt(i).toString(16).padStart(4,'0');return key;}"
+            "function filter(){const original=m&&m.value==='original',v=original?pathKey(q.value):q.value.toLocaleLowerCase();"
+            "document.querySelectorAll('tbody tr').forEach(r=>{r.hidden=!!((s.value&&r.dataset.state!==s.value)||(v&&(original?r.dataset.pathKey!==v:!r.textContent.toLocaleLowerCase().includes(v))));});"
             "document.querySelectorAll('details').forEach(d=>{d.hidden=!Array.from(d.querySelectorAll('tbody tr')).some(r=>!r.hidden);if(v||s.value)d.open=true;});}"
-            "if(q){q.addEventListener('input',filter);s.addEventListener('change',filter);document.getElementById('expand').addEventListener('click',()=>document.querySelectorAll('details').forEach(d=>d.open=true));"
+            "if(q){q.addEventListener('input',filter);s.addEventListener('change',filter);if(m)m.addEventListener('change',filter);document.getElementById('expand').addEventListener('click',()=>document.querySelectorAll('details').forEach(d=>d.open=true));"
             "document.getElementById('collapse').addEventListener('click',()=>document.querySelectorAll('details').forEach(d=>d.open=false));}"
             "let printState=[];window.addEventListener('beforeprint',()=>{printState=Array.from(document.querySelectorAll('details')).map(d=>{const o=d.open;d.open=true;return o;});});"
             "window.addEventListener('afterprint',()=>document.querySelectorAll('details').forEach((d,i)=>d.open=printState[i]));"

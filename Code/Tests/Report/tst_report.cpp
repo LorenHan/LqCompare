@@ -432,6 +432,53 @@ private slots:
         }
     }
 
+    void folderReportSearchDistinguishesOriginalAndDisplayedPaths()
+    {
+        const QStringList paths{
+            QStringLiteral("dir/ a.txt"),
+            QStringLiteral("dir/·a.txt"),
+            QStringLiteral("dir/a") + QChar(0xdcff) + QStringLiteral(".txt"),
+            QStringLiteral("dir/a\\xFF.txt"),
+            QStringLiteral("dir/\U00020080.txt"),
+            QStringLiteral("dir/A.txt"),
+            QStringLiteral("dir/a.txt"),
+            QStringLiteral("dir/\"><&.txt"),
+        };
+        const QStringList keys{
+            QStringLiteral("006400690072002f00200061002e007400780074"),
+            QStringLiteral("006400690072002f00b70061002e007400780074"),
+            QStringLiteral("006400690072002f0061dcff002e007400780074"),
+            QStringLiteral("006400690072002f0061005c007800460046002e007400780074"),
+            QStringLiteral("006400690072002fd840dc80002e007400780074"),
+            QStringLiteral("006400690072002f0041002e007400780074"),
+            QStringLiteral("006400690072002f0061002e007400780074"),
+            QStringLiteral("006400690072002f0022003e003c0026002e007400780074"),
+        };
+        Folder::Result result;
+        for (const QString &path : paths)
+            result.entries.append(folderEntry(path, Folder::Status::Different));
+        const R::Model model = R::fromFolder(result);
+        R::Options options;
+        options.format = R::Format::Html;
+        for (const R::Layout layout : {R::Layout::SideBySide, R::Layout::Interleaved, R::Layout::Summary}) {
+            options.layout = layout;
+            const QString html = R::render(model, options);
+            QVERIFY(html.contains(QStringLiteral("id=\"search-mode\"")));
+            QVERIFY(html.contains(QStringLiteral("value=\"original\"")));
+            QVERIFY(html.contains(QStringLiteral("显示内容")));
+            QVERIFY(html.contains(QStringLiteral("原始相对路径")));
+            for (const QString &key : keys)
+                QCOMPARE(html.count(QStringLiteral("data-path-key=\"") + key + QStringLiteral("\"")), 1);
+            QVERIFY(!html.contains(QStringLiteral("dir/\"><&.txt")));
+        }
+        options.layout = R::Layout::Statistics;
+        QVERIFY(!R::render(model, options).contains(QStringLiteral("id=\"search-mode\"")));
+        options.layout = R::Layout::SideBySide;
+        QVERIFY(!R::render(fixtureModel(), options).contains(QStringLiteral("id=\"search-mode\"")));
+        options.format = R::Format::PlainText;
+        QVERIFY(!R::render(model, options).contains(QStringLiteral("data-path-key=")));
+    }
+
     void uncertainFolderDoesNotClaimNoDifferences_data()
     {
         QTest::addColumn<int>("condition");
