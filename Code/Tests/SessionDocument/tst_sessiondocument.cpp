@@ -45,14 +45,63 @@ private slots:
         QVERIFY(doc.leftPath.isEmpty());
         QVERIFY(doc.settings.isEmpty());
     }
+    void corruptJsonReportsLine_data() {
+        QTest::addColumn<QByteArray>("prefix");
+        QTest::addColumn<int>("line");
+        QTest::newRow("lf") << QByteArray("\n") << 2;
+        QTest::newRow("cr") << QByteArray("\r") << 2;
+        QTest::newRow("crlf") << QByteArray("\r\n") << 2;
+        QTest::newRow("mixed") << QByteArray("\r\n \r") << 3;
+    }
     void corruptJsonReportsLine() {
+        QFETCH(QByteArray, prefix);
+        QFETCH(int, line);
         QTemporaryDir dir;
         QFile f(dir.filePath(QStringLiteral("bad.lqc")));
         QVERIFY(f.open(QIODevice::WriteOnly));
-        f.write("{\n\"type\":broken\n}"); f.close();
+        f.write("{" + prefix + "\"type\":broken\n}"); f.close();
         SessionDocument doc; QString error;
         QVERIFY(!SessionDocument::load(f.fileName(), &doc, &error));
-        QVERIFY(error.contains(QStringLiteral("line 2")));
+        QVERIFY2(error.contains(QStringLiteral("line %1:").arg(line)), qPrintable(error));
+    }
+    void typeIdMustMatchWholeString_data() {
+        QTest::addColumn<QString>("type");
+        QTest::addColumn<bool>("valid");
+        QTest::newRow("lf") << QStringLiteral("text\n") << false;
+        QTest::newRow("crlf") << QStringLiteral("text\r\n") << false;
+        QTest::newRow("cr") << QStringLiteral("text\r") << false;
+        QTest::newRow("space") << QStringLiteral("text ") << false;
+        QTest::newRow("uppercase") << QStringLiteral("Text") << false;
+        QTest::newRow("empty") << QString() << false;
+        QTest::newRow("text") << QStringLiteral("text") << true;
+        QTest::newRow("three-way") << QStringLiteral("three-way") << true;
+    }
+    void typeIdMustMatchWholeString() {
+        QFETCH(QString, type);
+        QFETCH(bool, valid);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QFile file(dir.filePath(QStringLiteral("old.lqc")));
+        QVERIFY(file.open(QIODevice::WriteOnly)); QCOMPARE(file.write("original"), qint64(8)); file.close();
+        SessionDocument saved; saved.typeId = type; QString error;
+        QCOMPARE(saved.save(file.fileName(), &error), valid);
+        SessionDocument doc; doc.notes = QStringLiteral("keep");
+        QCOMPARE(SessionDocument::fromJson(QJsonObject{{"type", type}}, dir.path(), &doc, &error), valid);
+        if (valid) {
+            QCOMPARE(doc.typeId, type);
+        } else {
+            QCOMPARE(doc.typeId, QStringLiteral("text"));
+            QCOMPARE(doc.notes, QStringLiteral("keep"));
+            QVERIFY(error.contains(QStringLiteral("type")));
+        }
+        if (valid) {
+            SessionDocument restored;
+            QVERIFY2(SessionDocument::load(file.fileName(), &restored, &error), qPrintable(error));
+            QCOMPARE(restored.typeId, type);
+        } else {
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            QCOMPARE(file.readAll(), QByteArray("original"));
+        }
     }
     void invalidSavePreservesDestination() {
         QTemporaryDir dir;

@@ -90,7 +90,7 @@ bool SessionDocument::fromJson(const QJsonObject &json, const QString &base,
     }
     SessionDocument result;
     result.typeId = json.value(QStringLiteral("type")).toString(QStringLiteral("text"));
-    if (!QRegularExpression(QStringLiteral("^[a-z][a-z0-9-]*$")).match(result.typeId).hasMatch())
+    if (!QRegularExpression(QRegularExpression::anchoredPattern(QStringLiteral("[a-z][a-z0-9-]*"))).match(result.typeId).hasMatch())
         return fail(error, QStringLiteral("Invalid session field: type."));
     if (json.contains(QStringLiteral("sources")) && !json.value(QStringLiteral("sources")).isObject())
         return fail(error, QStringLiteral("Session field sources must be an object."));
@@ -147,7 +147,17 @@ bool SessionDocument::load(const QString &path, SessionDocument *document, QStri
     QJsonParseError parse;
     const auto json = QJsonDocument::fromJson(bytes, &parse);
     if (parse.error != QJsonParseError::NoError) {
-        const int line = bytes.left(parse.offset).count('\n') + 1;
+        int line = 1;
+        const int end = qBound(0, parse.offset, bytes.size());
+        for (int i = 0; i < end; ++i) {
+            if (bytes.at(i) == '\r') {
+                ++line;
+                if (i + 1 < end && bytes.at(i + 1) == '\n')
+                    ++i;
+            } else if (bytes.at(i) == '\n') {
+                ++line;
+            }
+        }
         return fail(error, QStringLiteral("%1, line %2: %3").arg(path).arg(line).arg(parse.errorString()));
     }
     if (!json.isObject()) return fail(error, QStringLiteral("Session root must be a JSON object."));
