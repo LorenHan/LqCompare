@@ -395,6 +395,11 @@ bool Document::load(const QString &path, Document *result, QString *error, const
         return false;
     if (path.isEmpty())
         return parse({}, result, error, options);
+    // A read-only table preview must not open device files, directories or
+    // named pipes: a pipe can block before any size or read limit is checked.
+    const QFileInfo info(path);
+    if (!info.isFile())
+        return fail(error, QStringLiteral("Table input is not a readable regular file: %1").arg(path));
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly))
         return fail(error, QStringLiteral("Cannot open %1: %2").arg(path, file.errorString()));

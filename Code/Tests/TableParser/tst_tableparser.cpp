@@ -1,6 +1,9 @@
 #include <QtTest>
 #include <QFile>
 #include <QTemporaryDir>
+#ifdef Q_OS_UNIX
+#include <sys/stat.h>
+#endif
 #include "../../Services/Table/tabledocument.h"
 
 using namespace LqCompare::Table;
@@ -30,6 +33,8 @@ private slots:
     void unsupportedSources();
     void optionsAndLimits();
     void loadAndAtomicFailure();
+    void rejectsSpecialFileWithoutReplacingDocument();
+    void rejectsNamedPipeWithoutBlocking();
 };
 
 void TableParserTest::bareTagKeepsTrailingTsvField()
@@ -419,6 +424,40 @@ void TableParserTest::loadAndAtomicFailure()
     options.encoding.clear();
     options.delimiter = "\n";
     QVERIFY(!Document::load({}, &document, &error, options));
+}
+
+void TableParserTest::rejectsSpecialFileWithoutReplacingDocument()
+{
+#ifdef Q_OS_UNIX
+    Document document;
+    QString error;
+    QVERIFY(Document::parse("a,b\n1,2", &document, &error, {}, QStringLiteral("original.csv")));
+    QVERIFY(!Document::load(QStringLiteral("/dev/null"), &document, &error));
+    QVERIFY(error.contains(QStringLiteral("regular file")));
+    QCOMPARE(document.path, QStringLiteral("original.csv"));
+    QCOMPARE(document.rows.first(), QStringList({"1", "2"}));
+#else
+    QSKIP("Unix special file fixture");
+#endif
+}
+
+void TableParserTest::rejectsNamedPipeWithoutBlocking()
+{
+#ifdef Q_OS_UNIX
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString path = directory.filePath(QStringLiteral("input.csv"));
+    QCOMPARE(::mkfifo(QFile::encodeName(path).constData(), 0600), 0);
+    Document document;
+    QString error;
+    QVERIFY(Document::parse("a,b\n1,2", &document, &error, {}, QStringLiteral("original.csv")));
+    QVERIFY(!Document::load(path, &document, &error));
+    QVERIFY(error.contains(QStringLiteral("regular file")));
+    QCOMPARE(document.path, QStringLiteral("original.csv"));
+    QCOMPARE(document.rows.first(), QStringList({"1", "2"}));
+#else
+    QSKIP("Unix FIFO fixture");
+#endif
 }
 
 QTEST_GUILESS_MAIN(TableParserTest)
