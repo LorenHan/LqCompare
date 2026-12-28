@@ -211,6 +211,11 @@ bool hasRawBytes(const QString &text)
 {
     for (int i = 0; i < text.size(); ++i) {
         const ushort unit = text.at(i).unicode();
+        // A low surrogate in a valid pair is Unicode, not a raw byte escape.
+        if (QChar::isHighSurrogate(unit) && i + 1 < text.size() && text.at(i + 1).isLowSurrogate()) {
+            ++i;
+            continue;
+        }
         if (unit >= RawByteEscapeFirst && unit <= RawByteEscapeLast)
             return true;
     }
@@ -224,6 +229,11 @@ QString forDisplay(const QString &name)
 
     for (int i = 0; i < name.size(); ++i) {
         const ushort unit = name.at(i).unicode();
+        if (QChar::isHighSurrogate(unit) && i + 1 < name.size() && name.at(i + 1).isLowSurrogate()) {
+            result += name.at(i);
+            result += name.at(++i);
+            continue;
+        }
 
         if (unit >= RawByteEscapeFirst && unit <= RawByteEscapeLast) {
             // 用真实的字节值显示：用户想拿这个名字去写脚本或命令行时，

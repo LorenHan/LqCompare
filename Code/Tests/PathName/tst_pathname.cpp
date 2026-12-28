@@ -60,6 +60,9 @@ void TstPathName::validUtf8RoundTripThroughText()
         QStringLiteral("/tmp/café.txt"),
         QStringLiteral("/tmp/日本語のファイル.txt"),
         QStringLiteral("/tmp/mixed 中文 café.txt"),
+        QStringLiteral("/tmp/\U00020080.txt"),
+        QStringLiteral("/tmp/\U000200FF.txt"),
+        QStringLiteral("/tmp/\U0001F680.txt"),
     };
 
     for (const QString &sample : samples) {
@@ -323,6 +326,15 @@ void TstPathName::displayDiffersFromActualDetectsChanges()
     QVERIFY(PathName::displayDiffersFromActual(QStringLiteral("report.txt ")));
     QVERIFY(PathName::displayDiffersFromActual(QStringLiteral("a\nb")));
     QVERIFY(PathName::displayDiffersFromActual(QStringLiteral("café.txt")) == false);
+    for (const QString &name : {QStringLiteral("\U00020080.txt"), QStringLiteral("\U000200FF.txt"),
+                                QStringLiteral("\U0001F680.txt")}) {
+        QCOMPARE(PathName::forDisplay(name), name);
+        QVERIFY(!PathName::displayDiffersFromActual(name));
+        QVERIFY(!PathName::hasRawBytes(name));
+    }
+    const QString mixed = QStringLiteral("\U00020080") + rawByte(static_cast<char>(0xFF));
+    QCOMPARE(PathName::forDisplay(mixed), QStringLiteral("\U00020080\\xFF"));
+    QVERIFY(PathName::hasRawBytes(mixed));
 }
 
 // -----------------------------------------------------------------------------
@@ -559,6 +571,8 @@ void TstPathName::realNameWithSpacesAndQuotesRoundTrips_data()
     QTest::addColumn<QString>("name");
     QTest::addColumn<QString>("display");
     QTest::addColumn<bool>("portableName");
+    QTest::newRow("supplementary") << QStringLiteral("\U00020080.txt")
+        << QStringLiteral("\U00020080.txt") << true;
     QTest::newRow("unicode-spaces") << QStringLiteral(" 中文 文件.txt")
         << QStringLiteral("·中文 文件.txt") << true;
     QTest::newRow("single-quotes") << QStringLiteral(" a 'quoted' name .txt")
