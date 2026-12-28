@@ -460,7 +460,8 @@ Report Executor::execute(const Plan &plan, const Confirmation &confirmation,
     }
     report.backupDirectory = QDir(backupRoot).filePath(plan.id);
     report.journalPath = QDir(report.backupDirectory).filePath(QStringLiteral("journal.json"));
-    if (!QDir().mkpath(report.backupDirectory) || QFileInfo::exists(report.journalPath)) {
+    // Reserve a new plan directory exclusively; never reuse an existing directory or symlink.
+    if (!QDir().mkpath(backupRoot) || !QDir(backupRoot).mkdir(plan.id)) {
         report.error = QStringLiteral("无法创建独立恢复记录，或该计划已经执行过；请重新预演。"); return report;
     }
     QString journalError;

@@ -100,6 +100,8 @@ private slots:
     void emptyDirectoryAndRightToLeft();
     void readonlyFailurePreservesOriginalAndContinues();
     void backupCannotPolluteSyncedTree();
+    void existingPlanBackupDirectoryIsRejected();
+    void symlinkPlanBackupDirectoryIsRejected();
     void invalidRuleAndFilteredScanAreRefused();
     void cancelledBeforeExecutionWritesNothing();
     void replacedAncestorIsRejected();
@@ -351,6 +353,40 @@ void SyncTests::backupCannotPolluteSyncedTree() {
     const QString alias = f.temp.filePath("alias"); QVERIFY(QFile::link(f.right, alias));
     Sync::Executor aliased(QDir(alias).filePath("backup"));
     QVERIFY(!aliased.execute(plan, confirm(plan)).error.isEmpty()); QCOMPARE(get(f.r("a")), QByteArray("old"));
+}
+void SyncTests::existingPlanBackupDirectoryIsRejected() {
+    Fixture f; QVERIFY(put(f.l("a"), "new")); QVERIFY(put(f.r("a"), "old"));
+    auto plan = Sync::preview(f.left, f.right, mirror());
+    QVERIFY2(plan.executable(), qPrintable(plan.error));
+    const auto reserved = QDir(f.backup).filePath(plan.id);
+    QVERIFY(QDir().mkpath(reserved));
+    QVERIFY(put(QDir(reserved).filePath("user.txt"), "untouched"));
+    Sync::Executor executor(f.backup);
+    const auto collided = executor.execute(plan, confirm(plan));
+    QVERIFY(!QFileInfo::exists(QDir(reserved).filePath("journal.json")));
+    QVERIFY(!collided.error.isEmpty());
+    QCOMPARE(get(f.l("a")), QByteArray("new"));
+    QCOMPARE(get(f.r("a")), QByteArray("old"));
+    QCOMPARE(get(QDir(reserved).filePath("user.txt")), QByteArray("untouched"));
+}
+void SyncTests::symlinkPlanBackupDirectoryIsRejected() {
+#ifdef Q_OS_UNIX
+    Fixture f; QVERIFY(put(f.l("a"), "new")); QVERIFY(put(f.r("a"), "old"));
+    auto plan = Sync::preview(f.left, f.right, mirror());
+    QVERIFY2(plan.executable(), qPrintable(plan.error));
+    QVERIFY(QDir().mkpath(f.backup));
+    const auto alias = QDir(f.backup).filePath(plan.id);
+    QVERIFY(QFile::link(f.right, alias));
+    Sync::Executor executor(f.backup);
+    const auto throughLink = executor.execute(plan, confirm(plan));
+    QVERIFY(!QFileInfo::exists(f.r("journal.json")));
+    QVERIFY(!throughLink.error.isEmpty());
+    QCOMPARE(get(f.l("a")), QByteArray("new"));
+    QCOMPARE(get(f.r("a")), QByteArray("old"));
+    QVERIFY(QFileInfo(alias).isSymLink());
+#else
+    QSKIP("Directory symbolic links are covered on Unix");
+#endif
 }
 void SyncTests::invalidRuleAndFilteredScanAreRefused() {
     Fixture f; QVERIFY(put(f.l("a"), "content"));
