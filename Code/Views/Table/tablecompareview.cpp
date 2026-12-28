@@ -154,8 +154,16 @@ int TableGridModel::columnCount(const QModelIndex &parent) const
 {
     return parent.isValid() ? 0 : m_session->comparison().columns.size();
 }
-int TableGridModel::visibleRow(int row) const { return m_rows.indexOf(row); }
-int TableGridModel::resultRow(int row) const { return m_rows.value(row, -1); }
+int TableGridModel::visibleRow(int row) const
+{
+    return row >= 0 && row < m_session->comparison().rows.size() ? m_rows.indexOf(row) : -1;
+}
+int TableGridModel::resultRow(int row) const
+{
+    const int mapped = m_rows.value(row, -1);
+    // The session may publish a smaller result before the view resets its cached rows.
+    return mapped >= 0 && mapped < m_session->comparison().rows.size() ? mapped : -1;
+}
 void TableGridModel::refresh(bool differencesOnly)
 {
     beginResetModel();
@@ -169,7 +177,9 @@ QVariant TableGridModel::data(const QModelIndex &index, int role) const
 {
     if (!index.isValid() || index.row() >= m_rows.size() || index.column() >= columnCount()) return {};
     const auto &result = m_session->comparison();
-    const auto &row = result.rows[m_rows[index.row()]];
+    const int mappedRow = resultRow(index.row());
+    if (mappedRow < 0) return {};
+    const auto &row = result.rows.at(mappedRow);
     const auto &mapping = result.columns[index.column()];
     const auto &document = m_left ? m_session->leftDocument() : m_session->rightDocument();
     const int sourceRow = m_left ? row.left : row.right;
@@ -213,7 +223,9 @@ QVariant TableGridModel::headerData(int section, Qt::Orientation orientation, in
     const auto &result = m_session->comparison();
     if (orientation == Qt::Vertical) {
         if (section < 0 || section >= m_rows.size()) return {};
-        const auto &row = result.rows[m_rows[section]];
+        const int mappedRow = resultRow(section);
+        if (mappedRow < 0) return {};
+        const auto &row = result.rows.at(mappedRow);
         const int sourceRow = m_left ? row.left : row.right;
         if (role == Qt::DisplayRole) return QStringLiteral("%1 · %2%3")
             .arg(sourceRow >= 0 ? QString::number(sourceRow + 1) : QStringLiteral("—"),

@@ -186,6 +186,53 @@ private slots:
         QCOMPARE(readFile(rightPath), rightBytes);
     }
 
+    void shrinkingResultCannotExposeStaleModelRows()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath("left.csv");
+        const auto rightPath = directory.filePath("right.csv");
+        const auto emptyPath = directory.filePath("empty.csv");
+        writeFile(leftPath, "id,amount\na,10\nb,20\n");
+        writeFile(rightPath, "id,amount\na,11\nb,21\n");
+        writeFile(emptyPath, "id,amount\n");
+        TableCompareSession session(leftPath, rightPath);
+        QVERIFY(session.open());
+        QScopedPointer<QWidget> widget(session.createWidget());
+        auto *left = widget->findChild<QTableView *>("leftTable");
+        auto *right = widget->findChild<QTableView *>("rightTable");
+        QVERIFY(left && right);
+        auto *model = left->model();
+        auto *other = right->model();
+        QCOMPARE(model->rowCount(), 2);
+        QCOMPARE(other->rowCount(), 2);
+        const auto stale = model->index(1, 1);
+        const auto otherStale = other->index(1, 1);
+        QVERIFY(stale.isValid() && otherStale.isValid());
+        bool observed = false;
+        connect(&session, &TableCompareSession::pathsChanged, &session, [&] {
+            observed = true;
+            QVERIFY(session.comparison().rows.isEmpty());
+            QVERIFY(!model->data(stale).isValid());
+            QVERIFY(!other->data(otherStale).isValid());
+            QVERIFY(!model->headerData(1, Qt::Vertical, Qt::DisplayRole).isValid());
+            QVERIFY(!other->headerData(1, Qt::Vertical, Qt::DisplayRole).isValid());
+            auto *grid = qobject_cast<TableGridModel *>(model);
+            auto *otherGrid = qobject_cast<TableGridModel *>(other);
+            QVERIFY(grid && otherGrid);
+            QCOMPARE(grid->resultRow(1), -1);
+            QCOMPARE(otherGrid->resultRow(1), -1);
+            QCOMPARE(grid->visibleRow(1), -1);
+            QCOMPARE(otherGrid->visibleRow(1), -1);
+        });
+        QVERIFY(session.setPaths(emptyPath, emptyPath));
+        QVERIFY(observed);
+        QCOMPARE(model->rowCount(), 0);
+        QCOMPARE(other->rowCount(), 0);
+        QCOMPARE(readFile(leftPath), QByteArray("id,amount\na,10\nb,20\n"));
+        QCOMPARE(readFile(rightPath), QByteArray("id,amount\na,11\nb,21\n"));
+    }
+
     void differenceRowNavigationKeepsActiveCellColumn()
     {
         QTemporaryDir directory;
