@@ -33,6 +33,7 @@
 #include <QSignalSpy>
 #include <QSpinBox>
 #include <QTemporaryDir>
+#include <QTimer>
 #include <QToolButton>
 #include <QTreeView>
 
@@ -2339,6 +2340,142 @@ private slots:
             keys.insert(Folder::statusIconKey(row.value));
         QCOMPARE(keys.size(), Folder::mainStatusTable().size());
         session.close();
+    }
+
+    void statusMenuTracksTheRequestedFileAcrossProxyChanges_data()
+    {
+        QTest::addColumn<int>("change");
+        QTest::newRow("left-sort") << 0;
+        QTest::newRow("right-sort") << 1;
+        QTest::newRow("filter-keeps-file") << 2;
+    }
+
+    void statusMenuTracksTheRequestedFileAcrossProxyChanges()
+    {
+        QFETCH(int, change);
+        Pair pair;
+        for (const auto &name : {"a-same.txt", "b-requested.txt", "c-other.txt", "d-other.txt"}) {
+            QVERIFY(writeFile(pair.left + "/" + name, "left"));
+            QVERIFY(writeFile(pair.right + "/" + name,
+                              QByteArray(name) == "a-same.txt" ? "left" : "rght"));
+        }
+        FolderCompareSession session(pair.left, pair.right);
+        std::unique_ptr<QWidget> widget(session.createWidget());
+        QSignalSpy finished(&session, &FolderCompareSession::scanFinished);
+        QVERIFY(session.open());
+        QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 5000);
+        auto *view = session.view();
+        auto *tree = change == 1 ? view->rightTree() : view->leftTree();
+        auto *model = tree->model();
+        const QString name = QStringLiteral("b-requested.txt");
+        const QModelIndex initial = indexNamed(model, name);
+        QVERIFY(initial.isValid());
+        QCOMPARE(initial.row(), 1);
+        const QModelIndex initialSide = initial.siblingAtColumn(change == 1 ? 4 : 0);
+        std::unique_ptr<QMenu> menu(view->createStatusMenu(initialSide));
+        auto *why = menu->findChild<QAction *>(QStringLiteral("folderWhyStatusAction"));
+        QVERIFY(why && why->isEnabled());
+        bool changed = false, enabled = false;
+        QTimer::singleShot(0, menu.get(), [&] {
+            if (change == 2)
+                view->setStatusFilter(int(Folder::Status::Different));
+            else
+                tree->sortByColumn(change == 1 ? 4 : 0, Qt::DescendingOrder);
+            const QModelIndex current = indexNamed(model, name);
+            changed = current.isValid() && current.row() != 1;
+            enabled = why->isEnabled();
+            if (enabled) why->trigger();
+            menu->close();
+        });
+        QTimer::singleShot(5000, menu.get(), [&] { menu->close(); });
+        menu->exec(QPoint(20, 20));
+        QVERIFY(changed);
+        QVERIFY(enabled);
+        auto *box = view->findChild<QMessageBox *>(QStringLiteral("folderStatusReasonBox"));
+        QVERIFY(box);
+        QVERIFY2(box->windowTitle().contains(name), qPrintable(box->windowTitle()));
+        QCOMPARE(box->text(), view->statusExplanation(indexNamed(model, name)));
+        box->close();
+        QCOMPARE(finished.count(), 1);
+    }
+
+    void statusMenuInvalidatesRemovedOrRescannedRows_data()
+    {
+        QTest::addColumn<int>("change");
+        QTest::newRow("filtered-out-file") << 0;
+        QTest::newRow("rescanned-removed-file") << 1;
+        QTest::newRow("rescanned-same-path") << 2;
+    }
+
+    void statusMenuInvalidatesRemovedOrRescannedRows()
+    {
+        QFETCH(int, change);
+        Pair pair;
+        const QString selected = QStringLiteral("a-requested.txt");
+        QVERIFY(writeFile(pair.left + "/" + selected, "same"));
+        QVERIFY(writeFile(pair.right + "/" + selected, "same"));
+        QVERIFY(writeFile(pair.left + "/other.txt", "left"));
+        QVERIFY(writeFile(pair.right + "/other.txt", "rght"));
+        FolderCompareSession session(pair.left, pair.right);
+        std::unique_ptr<QWidget> widget(session.createWidget());
+        QSignalSpy finished(&session, &FolderCompareSession::scanFinished);
+        QVERIFY(session.open());
+        QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 5000);
+        auto *view = session.view();
+        auto *model = view->leftTree()->model();
+        const QModelIndex row = indexNamed(model, selected);
+        QVERIFY(row.isValid());
+        std::unique_ptr<QMenu> menu(view->createStatusMenu(row));
+        auto *why = menu->findChild<QAction *>(QStringLiteral("folderWhyStatusAction"));
+        QVERIFY(why && why->isEnabled());
+
+        bool changed = false, completed = false, enabledAfter = true;
+        const auto finish = [&] {
+            completed = true;
+            enabledAfter = why->isEnabled();
+            // Only trigger on the safe disabled path. The baseline fails by
+            // leaving the action enabled, without dereferencing stale memory.
+            if (!enabledAfter) why->trigger();
+            menu->close();
+        };
+        if (change != 0) {
+            connect(&session, &FolderCompareSession::scanFinished, menu.get(),
+                    [&](const Folder::Result &) { finish(); });
+        }
+        QTimer::singleShot(0, menu.get(), [&] {
+            if (change == 0) {
+                view->setStatusFilter(int(Folder::Status::Different));
+                changed = !indexNamed(model, selected).isValid();
+                finish();
+            } else {
+                const bool externalEdit = change == 1
+                    ? QFile::remove(pair.left + "/" + selected)
+                        && QFile::remove(pair.right + "/" + selected)
+                    : writeFile(pair.right + "/" + selected, "different");
+                changed = externalEdit && session.reload();
+                if (!changed) menu->close();
+            }
+        });
+        QTimer::singleShot(5000, menu.get(), [&] { menu->close(); });
+        menu->exec(QPoint(20, 20));
+        QVERIFY(changed);
+        QVERIFY(completed);
+        QCOMPARE(finished.count(), change == 0 ? 1 : 2);
+        QCOMPARE(indexNamed(model, selected).isValid(), change == 2);
+        QVERIFY(!enabledAfter);
+        QVERIFY(!view->findChild<QMessageBox *>(QStringLiteral("folderStatusReasonBox")));
+
+        const QModelIndex stillVisible = indexNamed(model, QStringLiteral("other.txt"));
+        QVERIFY(stillVisible.isValid());
+        std::unique_ptr<QMenu> fresh(view->createStatusMenu(stillVisible));
+        auto *freshAction = fresh->findChild<QAction *>(QStringLiteral("folderWhyStatusAction"));
+        QVERIFY(freshAction && freshAction->isEnabled());
+        freshAction->trigger();
+        auto *box = view->findChild<QMessageBox *>(QStringLiteral("folderStatusReasonBox"));
+        QVERIFY(box);
+        QVERIFY(box->windowTitle().contains(QStringLiteral("other.txt")));
+        QCOMPARE(box->text(), view->statusExplanation(stillVisible));
+        box->close();
     }
 
     // DIR-011 第 1 条的消费点守卫。状态整数要经「模型角色 → 下拉数据 → 筛选」三跳，

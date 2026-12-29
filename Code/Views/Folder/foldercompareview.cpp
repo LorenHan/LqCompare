@@ -22,6 +22,7 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPainter>
+#include <QPersistentModelIndex>
 #include <QPixmap>
 #include <QPushButton>
 #include <QPlainTextEdit>
@@ -1119,9 +1120,19 @@ QMenu *FolderCompareView::createStatusMenu(const QModelIndex &index)
     menu->setObjectName(QStringLiteral("folderStatusMenu"));
     QAction *why = menu->addAction(tr("为什么是这个状态…"));
     why->setObjectName(QStringLiteral("folderWhyStatusAction"));
-    why->setEnabled(entryForIndex(index) != nullptr);
-    const QModelIndex captured = index;
-    connect(why, &QAction::triggered, this, [this, captured] { showStatusReason(captured); });
+    // QMenu::exec runs a nested event loop: sorting and filtering can move a
+    // proxy row, and an asynchronous scan can reset the entire model. Preserve
+    // the clicked item's identity, not its old row or a dangling model node.
+    const QPersistentModelIndex captured(index.model() == m_filterModel ? index : QModelIndex());
+    const auto updateAvailability = [why, captured] { why->setEnabled(captured.isValid()); };
+    updateAvailability();
+    connect(m_filterModel, &QAbstractItemModel::rowsRemoved, why, updateAvailability);
+    connect(m_filterModel, &QAbstractItemModel::modelReset, why, updateAvailability);
+    connect(m_filterModel, &QAbstractItemModel::layoutChanged, why, updateAvailability);
+    connect(why, &QAction::triggered, this, [this, captured] {
+        if (captured.isValid())
+            showStatusReason(captured);
+    });
     return menu;
 }
 
