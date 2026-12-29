@@ -2866,6 +2866,54 @@ private slots:
         QCOMPARE(readFile(rightPath), rightBytes);
     }
 
+    void findCommandPrefillsSelection_data()
+    {
+        QTest::addColumn<bool>("leftSide");
+        QTest::newRow("left") << true;
+        QTest::newRow("right") << false;
+    }
+
+    void findCommandPrefillsSelection()
+    {
+        QFETCH(bool, leftSide);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath("left.txt"), rightPath = directory.filePath("right.txt");
+        const QByteArray leftBytes("top\nleft needle\nanchor\nleft needle\nend\n");
+        const QByteArray rightBytes("top\nright needle\nanchor\nright needle\nend\n");
+        writeFile(leftPath, leftBytes);
+        writeFile(rightPath, rightBytes);
+        MainWindow window;
+        window.resize(1280, 800);
+        window.show();
+        window.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&window));
+        auto *session = qobject_cast<TextCompareSession *>(window.openComparison("text", leftPath, rightPath));
+        QVERIFY(session && session->widget());
+        auto *pane = session->widget()->findChild<TextPane *>(leftSide ? "leftTextPane" : "rightTextPane");
+        QVERIFY(pane && session->goToLine(2, leftSide));
+        QTRY_VERIFY(pane->hasFocus());
+        const auto line = [pane] { return pane->lineNumbers().value(pane->textCursor().blockNumber(), -1); };
+        QCOMPARE(line(), 1);
+        auto cursor = pane->textCursor();
+        cursor.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
+        pane->setTextCursor(cursor);
+        const auto result = TestSupport::answerFindDialog(QString(), true, [&] {
+            QTest::keySequence(pane, QKeySequence::Find);
+        }, true);
+        QVERIFY2(result.ok(true), qPrintable(result.diagnostic));
+        QCOMPARE(result.initialText, leftSide ? QStringLiteral("left needle") : QStringLiteral("right needle"));
+        QCOMPARE(line(), 3);
+        TestSupport::settleFindDialogOwner(&window);
+        QVERIFY(QTest::qWaitForWindowActive(&window));
+        QTRY_VERIFY(pane->hasFocus());
+        QTest::keyClick(pane, Qt::Key_F3);
+        QTRY_COMPARE(line(), 1);
+        QVERIFY(!session->isDirty());
+        QCOMPARE(readFile(leftPath), leftBytes);
+        QCOMPARE(readFile(rightPath), rightBytes);
+    }
+
     void repeatFindCommandsFollowCurrentTextSession()
     {
         QTemporaryDir directory;

@@ -733,6 +733,112 @@ private slots:
         QVERIFY(!session.isDirty());
     }
 
+    void findDialogPrefillsOriginalSelectedText_data()
+    {
+        QTest::addColumn<bool>("leftSide");
+        QTest::addColumn<QString>("query");
+        QTest::addColumn<QString>("decoy");
+        QTest::addColumn<QString>("selection");
+        QTest::addColumn<bool>("accept");
+        const auto raw = QStringLiteral("A\u2028B\u2029C");
+        const auto marker = QStringLiteral("A\u21b5B\u00b6C");
+        QTest::newRow("left-single") << true << QStringLiteral("needle") << QStringLiteral("other")
+                                     << QStringLiteral("single") << true;
+        QTest::newRow("right-reversed") << false << QStringLiteral("汉字\U00020bb7") << QStringLiteral("other")
+                                        << QStringLiteral("reversed") << true;
+        QTest::newRow("source-separators") << true << raw << marker << QStringLiteral("single") << true;
+        QTest::newRow("literal-display-markers") << false << marker << raw << QStringLiteral("single") << true;
+        QTest::newRow("source-nonbreaking-space") << false << QStringLiteral("A\u00a0B") << QStringLiteral("A B")
+                                                 << QStringLiteral("single") << true;
+        QTest::newRow("cancel-prefilled") << true << QStringLiteral("needle") << QStringLiteral("other")
+                                          << QStringLiteral("single") << false;
+        QTest::newRow("no-selection-fallback") << true << QStringLiteral("needle") << QStringLiteral("other")
+                                               << QStringLiteral("none") << false;
+        QTest::newRow("multiline-fallback") << false << QStringLiteral("needle") << QStringLiteral("other")
+                                            << QStringLiteral("multiline") << false;
+    }
+
+    void findDialogPrefillsOriginalSelectedText()
+    {
+        QFETCH(bool, leftSide);
+        QFETCH(QString, query);
+        QFETCH(QString, decoy);
+        QFETCH(QString, selection);
+        QFETCH(bool, accept);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath("left.txt"), rightPath = directory.filePath("right.txt");
+        const QString body = QStringLiteral("top\nremember\nprefix ") + query
+            + QStringLiteral(" suffix\nprefix ") + decoy
+            + QStringLiteral(" suffix\nprefix ") + query
+            + QStringLiteral(" suffix\nremember\nend\n");
+        const QByteArray leftBytes = body.toUtf8();
+        const QByteArray rightBytes = (QStringLiteral("inserted on right\n") + body).toUtf8();
+        writeFile(leftPath, leftBytes);
+        writeFile(rightPath, rightBytes);
+        TextCompareSession session(leftPath, rightPath);
+        QVERIFY(session.open());
+        QScopedPointer<QWidget> widget(session.createWidget());
+        auto *pane = widget->findChild<TextPane *>(leftSide ? "leftTextPane" : "rightTextPane");
+        QVERIFY(pane);
+        widget->resize(1250, 700);
+        widget->show();
+        widget->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        const int sourceOffset = leftSide ? 0 : 1;
+        const auto sourceLine = [pane] {
+            return pane->lineNumbers().value(pane->textCursor().blockNumber(), -1);
+        };
+        QVERIFY(session.goToLine(1 + sourceOffset, leftSide));
+        QTRY_VERIFY(pane->hasFocus());
+        QVERIFY(session.findText(QStringLiteral("remember")));
+        QVERIFY(session.goToLine(3 + sourceOffset, leftSide));
+        QCOMPARE(sourceLine(), 2 + sourceOffset);
+        QTextCursor cursor = pane->textCursor();
+        const int start = cursor.block().position() + 7; // after "prefix "
+        const int end = start + query.size();
+        if (selection == QStringLiteral("reversed")) {
+            cursor.setPosition(end);
+            cursor.setPosition(start, QTextCursor::KeepAnchor);
+        } else if (selection == QStringLiteral("multiline")) {
+            cursor.setPosition(start);
+            cursor.setPosition(cursor.block().next().position() + 2, QTextCursor::KeepAnchor);
+        } else if (selection == QStringLiteral("single")) {
+            cursor.setPosition(start);
+            cursor.setPosition(end, QTextCursor::KeepAnchor);
+        }
+        pane->setTextCursor(cursor);
+        // Opening Find must not use or alter the user's clipboard.
+        const QString clipboard = QStringLiteral("find-dialog clipboard sentinel");
+        QApplication::clipboard()->setText(clipboard);
+        const auto result = TestSupport::answerFindDialog(QString(), accept, [&] {
+            QTest::keySequence(pane, QKeySequence::Find);
+        }, true);
+        QVERIFY2(result.ok(accept), qPrintable(result.diagnostic));
+        const bool prefill = selection == QStringLiteral("single") || selection == QStringLiteral("reversed");
+        QCOMPARE(result.initialText, prefill ? query : QStringLiteral("remember"));
+        QCOMPARE(QApplication::clipboard()->text(), clipboard);
+        TestSupport::settleFindDialogOwner(widget.data());
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        QTRY_VERIFY(pane->hasFocus());
+        if (accept) {
+            // The visually similar source decoy is not a match. Repeat Find
+            // now uses the accepted original query, including its raw characters.
+            QCOMPARE(sourceLine(), 4 + sourceOffset);
+            QTest::keyClick(pane, Qt::Key_F3);
+            QTRY_COMPARE(sourceLine(), 2 + sourceOffset);
+        } else {
+            QCOMPARE(pane->textCursor().position(), cursor.position());
+            QCOMPARE(pane->textCursor().anchor(), cursor.anchor());
+            QTest::keyClick(pane, Qt::Key_F3);
+            QTRY_COMPARE(sourceLine(), 5 + sourceOffset);
+            QCOMPARE(pane->textCursor().selectedText(), QStringLiteral("remember"));
+        }
+        QVERIFY(!session.isDirty());
+        QCOMPARE(readFile(leftPath), leftBytes);
+        QCOMPARE(readFile(rightPath), rightBytes);
+    }
+
     void repeatFindRetainsCaseModeAndMissPreservesSelection()
     {
         QTemporaryDir directory;

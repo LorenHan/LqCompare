@@ -14,6 +14,7 @@ struct FindDialogResult {
     bool clicked = false;
     bool finished = false;
     bool accepted = false;
+    QString initialText;
     QString diagnostic;
     bool ok(bool expectAccepted) const
     {
@@ -24,7 +25,7 @@ struct FindDialogResult {
 // Answer the actual text-input dialog opened by the Find command/shortcut.
 // Observe its result, rather than assuming that attempting a click accepted it.
 template<typename Trigger>
-FindDialogResult answerFindDialog(const QString &text, bool accept, Trigger trigger)
+FindDialogResult answerFindDialog(const QString &text, bool accept, Trigger trigger, bool keepInitialText = false)
 {
     FindDialogResult result;
     QPointer<QInputDialog> input;
@@ -48,11 +49,13 @@ FindDialogResult answerFindDialog(const QString &text, bool accept, Trigger trig
                 result.finished = true;
                 result.accepted = code == QDialog::Accepted;
             });
-            dialog->setTextValue(text);
+            result.initialText = dialog->textValue();
+            if (!keepInitialText) dialog->setTextValue(text);
         }
         auto *box = dialog->findChild<QDialogButtonBox *>();
         auto *button = box ? box->button(accept ? QDialogButtonBox::Ok : QDialogButtonBox::Cancel) : nullptr;
-        if (!button || !button->isVisible() || !button->isEnabled() || dialog->textValue() != text) return;
+        if (!button || !button->isVisible() || !button->isEnabled()
+            || dialog->textValue() != (keepInitialText ? result.initialText : text)) return;
         result.clicked = true;
         button->click();
     });

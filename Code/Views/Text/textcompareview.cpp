@@ -821,10 +821,31 @@ bool TextCompareView::goToLine(int oneBasedLine, bool left)
 
 void TextCompareView::promptFind()
 {
+    QString initialText = m_searchText;
+    const TextPane *pane = m_panes[m_activeSide];
+    const auto cursor = pane->textCursor();
+    if (cursor.hasSelection()) {
+        const auto block = pane->document()->findBlock(cursor.selectionStart());
+        // This dialog searches a single source line. A selection spanning
+        // multiple aligned rows (or a placeholder) keeps the previous query.
+        if (block.isValid() && cursor.selectionEnd() < block.position() + block.length()) {
+            const int sourceLine = pane->lineNumbers().value(block.blockNumber(), -1);
+            const auto &lines = (m_activeSide == 0 ? m_session->leftDocument()
+                                                   : m_session->rightDocument()).lines();
+            const int from = cursor.selectionStart() - block.position();
+            const int length = cursor.selectionEnd() - cursor.selectionStart();
+            if (sourceLine >= 0 && sourceLine < lines.size()
+                && from >= 0 && length <= lines.at(sourceLine).text.size() - from) {
+                // Display markers and original text have the same UTF-16
+                // offsets; use the source, not the painted substitute or clipboard.
+                initialText = lines.at(sourceLine).text.mid(from, length);
+            }
+        }
+    }
     bool accepted = false;
     const QString text = QInputDialog::getText(this, tr("Find text"),
         m_activeSide == 0 ? tr("Find in left file:") : tr("Find in right file:"),
-        QLineEdit::Normal, m_searchText, &accepted);
+        QLineEdit::Normal, initialText, &accepted);
     if (accepted) findText(text);
 }
 
