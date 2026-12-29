@@ -13,6 +13,7 @@
 #include <QTemporaryDir>
 #include <QWheelEvent>
 #include <QtEndian>
+#include <cmath>
 
 #include "picturediff.h"
 #include "picturecomparesession.h"
@@ -65,6 +66,9 @@ private slots:
     void settingsRecompute();
     void viewModesZoomAndSync();
     void controlWheelZoomUsesVerticalAngle();
+    void controlWheelKeepsOriginalPixelUnderCursor_data();
+    void controlWheelKeepsOriginalPixelUnderCursor();
+    void ordinaryWheelStillScrollsLinkedPanels();
     void viewFitUsesNarrowerPane();
     void viewNextRevealsEdgeInBothPanes_data();
     void viewNextRevealsEdgeInBothPanes();
@@ -370,6 +374,161 @@ void SpecialPictureTests::controlWheelZoomUsesVerticalAngle()
     QVERIFY(qAbs(view->zoomFactor() - 1.5625) < 0.001);
     wheel(QPoint(0, -240), Qt::NoScrollPhase, Qt::ControlModifier);
     QCOMPARE(view->zoomFactor(), 1.0);
+}
+
+void SpecialPictureTests::controlWheelKeepsOriginalPixelUnderCursor_data()
+{
+    QTest::addColumn<int>("mode");
+    QTest::addColumn<bool>("rightPane");
+    QTest::addColumn<double>("startZoom");
+    QTest::addColumn<int>("angle");
+    QTest::addColumn<int>("edge");
+    QTest::newRow("paired-left-in") << 0 << false << 1.0 << 120 << 0;
+    QTest::newRow("paired-right-out") << 0 << true << 2.0 << -120 << 0;
+    QTest::newRow("overlay-in") << 1 << false << 1.0 << 120 << 0;
+    QTest::newRow("difference-out") << 2 << false << 2.0 << -120 << 0;
+    QTest::newRow("fractional-rounded-zoom") << 1 << false << 1.3 << 60 << 0;
+    QTest::newRow("clamp-top-left") << 0 << false << 1.0 << -120 << 1;
+    QTest::newRow("clamp-bottom-right") << 0 << true << 2.0 << -120 << 2;
+    QTest::newRow("maximum-zoom") << 0 << true << 16.0 << 120 << 0;
+    QTest::newRow("minimum-zoom") << 1 << false << 0.01 << -120 << 3;
+}
+
+void SpecialPictureTests::controlWheelKeepsOriginalPixelUnderCursor()
+{
+    QFETCH(int, mode);
+    QFETCH(bool, rightPane);
+    QFETCH(double, startZoom);
+    QFETCH(int, angle);
+    QFETCH(int, edge);
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString left = dir.filePath(QStringLiteral("left.png")), right = dir.filePath(QStringLiteral("right.png"));
+    QImage a = solid({1600, 1000}, qRgba(28, 80, 160, 255)), b = a;
+    b.setPixel(250, 230, qRgba(210, 40, 80, 255));
+    QVERIFY(a.save(left));
+    QVERIFY(b.save(right));
+    const QByteArray originalLeft = readAll(left), originalRight = readAll(right);
+    QVERIFY(!originalLeft.isEmpty() && !originalRight.isEmpty());
+    PictureCompareSession session(left, right);
+    QVERIFY(session.open());
+    const auto pixelCount = session.comparison().differentPixels;
+    const int selected = session.currentDifference();
+    QCOMPARE(pixelCount, qint64(1));
+    std::unique_ptr<PictureCompareView> view(qobject_cast<PictureCompareView *>(session.createWidget()));
+    QVERIFY(view);
+    view->setLayoutDirection(Qt::LeftToRight);
+    view->resize(1080, 700);
+    view->show();
+    auto *leftScroll = view->findChild<QScrollArea *>(QStringLiteral("pictureLeftScroll"));
+    auto *rightScroll = view->findChild<QScrollArea *>(QStringLiteral("pictureRightScroll"));
+    auto *modeBox = view->findChild<QComboBox *>(QStringLiteral("pictureMode"));
+    QVERIFY(leftScroll && rightScroll && modeBox);
+    QScrollArea *composite = nullptr;
+    for (auto *scroll : view->findChildren<QScrollArea *>())
+        if (scroll != leftScroll && scroll != rightScroll) composite = scroll;
+    QVERIFY(composite);
+    modeBox->setCurrentIndex(mode);
+    view->setZoomFactor(startZoom);
+    QCoreApplication::processEvents();
+    QScrollArea *source = mode == 0 ? (rightPane ? rightScroll : leftScroll) : composite;
+    QVERIFY(source->isVisible() && source->widget());
+    auto *canvas = source->widget();
+    auto *horizontal = source->horizontalScrollBar(), *vertical = source->verticalScrollBar();
+    QCOMPARE(view->zoomFactor(), startZoom);
+    if (edge == 0) {
+        QVERIFY(horizontal->maximum() > 200 && vertical->maximum() > 150);
+        horizontal->setValue(200);
+        vertical->setValue(150);
+    } else if (edge == 1) {
+        horizontal->setValue(horizontal->minimum());
+        vertical->setValue(vertical->minimum());
+    } else if (edge == 2) {
+        QVERIFY(horizontal->maximum() > 0 && vertical->maximum() > 0);
+        horizontal->setValue(horizontal->maximum());
+        vertical->setValue(vertical->maximum());
+    }
+
+    // Choose a real point inside the current visible image, including the
+    // tiny canvas at minimum zoom. Map it using the actual viewport geometry.
+    const QPoint point = edge == 3
+        ? canvas->mapTo(source->viewport(), QPoint(4, 3))
+        : QPoint(qMin(73, source->viewport()->width() - 2), qMin(61, source->viewport()->height() - 2));
+    QVERIFY(source->viewport()->rect().contains(point));
+    const QPointF fraction(0.25, 0.5);
+    const QPointF canvasPoint = QPointF(canvas->mapFrom(source->viewport(), point)) + fraction;
+    QVERIFY(QRectF(canvas->rect()).contains(canvasPoint));
+    const QPointF viewportPoint = QPointF(point) + fraction;
+    const QPointF imageAnchor = canvasPoint / view->zoomFactor();
+    const QPointF globalPoint = QPointF(source->viewport()->mapToGlobal(point)) + fraction;
+    QWheelEvent wheel(canvasPoint, globalPoint, QPoint(), QPoint(0, angle),
+                      Qt::NoButton, Qt::ControlModifier, Qt::NoScrollPhase, false);
+    QApplication::sendEvent(canvas, &wheel);
+    QVERIFY(wheel.isAccepted());
+    QCoreApplication::processEvents();
+
+    const double expectedZoom = qRound(qBound(0.01, startZoom * std::pow(1.25, angle / 120.0), 16.0) * 1000.0) / 1000.0;
+    QVERIFY(qAbs(view->zoomFactor() - expectedZoom) < 0.0001);
+    // The source canvas uses top-left alignment and LTR horizontal scrolling.
+    // Compare computed legal offsets and the actual mapped post-zoom point.
+    const int wantedX = qRound(imageAnchor.x() * expectedZoom - viewportPoint.x());
+    const int wantedY = qRound(imageAnchor.y() * expectedZoom - viewportPoint.y());
+    const int clampedX = qBound(horizontal->minimum(), wantedX, horizontal->maximum());
+    const int clampedY = qBound(vertical->minimum(), wantedY, vertical->maximum());
+    QCOMPARE(horizontal->value(), clampedX);
+    QCOMPARE(vertical->value(), clampedY);
+    const QPointF actualPoint = QPointF(canvas->mapFrom(source->viewport(), point)) + fraction;
+    if (wantedX == clampedX)
+        QVERIFY(qAbs(actualPoint.x() - imageAnchor.x() * expectedZoom) <= 1.0);
+    if (wantedY == clampedY)
+        QVERIFY(qAbs(actualPoint.y() - imageAnchor.y() * expectedZoom) <= 1.0);
+    for (auto *peer : {leftScroll, rightScroll, composite}) {
+        QCOMPARE(peer->horizontalScrollBar()->value(),
+                 qBound(peer->horizontalScrollBar()->minimum(), clampedX, peer->horizontalScrollBar()->maximum()));
+        QCOMPARE(peer->verticalScrollBar()->value(),
+                 qBound(peer->verticalScrollBar()->minimum(), clampedY, peer->verticalScrollBar()->maximum()));
+    }
+    QCOMPARE(session.comparison().differentPixels, pixelCount);
+    QCOMPARE(session.currentDifference(), selected);
+    QVERIFY(!session.isDirty() && !session.canSave());
+    QCOMPARE(readAll(left), originalLeft);
+    QCOMPARE(readAll(right), originalRight);
+}
+
+void SpecialPictureTests::ordinaryWheelStillScrollsLinkedPanels()
+{
+    QTemporaryDir dir;
+    const QString left = dir.filePath(QStringLiteral("left.png")), right = dir.filePath(QStringLiteral("right.png"));
+    const QImage image = solid({1200, 900}, qRgb(25, 80, 150));
+    QVERIFY(image.save(left) && image.save(right));
+    const auto originalLeft = readAll(left), originalRight = readAll(right);
+    PictureCompareSession session(left, right);
+    QVERIFY(session.open());
+    std::unique_ptr<PictureCompareView> view(qobject_cast<PictureCompareView *>(session.createWidget()));
+    QVERIFY(view);
+    view->resize(1080, 700);
+    view->show();
+    view->setZoomFactor(2.0);
+    QCoreApplication::processEvents();
+    auto *source = view->findChild<QScrollArea *>(QStringLiteral("pictureLeftScroll"));
+    auto *peer = view->findChild<QScrollArea *>(QStringLiteral("pictureRightScroll"));
+    QVERIFY(source && peer && source->widget());
+    auto *bar = source->verticalScrollBar();
+    QVERIFY(bar->maximum() > 200);
+    bar->setValue(100);
+    const QPoint point(60, 60);
+    QVERIFY(source->viewport()->rect().contains(point));
+    // Normal scroll is handled by the actual scroll-area viewport, not zoom.
+    QWheelEvent wheel(QPointF(point), QPointF(source->viewport()->mapToGlobal(point)), QPoint(), QPoint(0, -120),
+                      Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+    QApplication::sendEvent(source->viewport(), &wheel);
+    QTRY_VERIFY(bar->value() > 100);
+    QCOMPARE(view->zoomFactor(), 2.0);
+    QCOMPARE(peer->verticalScrollBar()->value(), bar->value());
+    QCOMPARE(session.comparison().differentPixels, qint64(0));
+    QVERIFY(!session.isDirty() && !session.canSave());
+    QCOMPARE(readAll(left), originalLeft);
+    QCOMPARE(readAll(right), originalRight);
 }
 
 void SpecialPictureTests::viewModesZoomAndSync()

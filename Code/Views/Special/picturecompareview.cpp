@@ -15,6 +15,7 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QScopedValueRollback>
 #include <QSignalBlocker>
 #include <QSlider>
 #include <QSpinBox>
@@ -47,7 +48,7 @@ public:
     void setMode(int mode) { m_mode = mode; update(); }
     void setOpacity(double opacity) { m_opacity = opacity; update(); }
     void setShowRegions(bool show) { m_showRegions = show; update(); }
-    std::function<void(double)> zoomRequested;
+    std::function<void(double, QPointF)> zoomRequested;
     std::function<void(QPoint)> panRequested;
 protected:
     void paintEvent(QPaintEvent *event) override
@@ -106,7 +107,7 @@ protected:
         const int vertical = event->angleDelta().y();
         if ((event->modifiers() & Qt::ControlModifier) && vertical != 0) {
             // 横向滚动和触控板滚动结束事件没有垂直角度，不能触发缩小。
-            if (zoomRequested) zoomRequested(m_zoom * std::pow(1.25, vertical / 120.0));
+            if (zoomRequested) zoomRequested(m_zoom * std::pow(1.25, vertical / 120.0), event->position());
             event->accept();
         } else event->ignore();
     }
@@ -288,7 +289,9 @@ PictureCompareView::PictureCompareView(PictureCompareSession *session, QWidget *
     const QList<PictureCanvas *> canvases{m_leftCanvas, m_rightCanvas, m_compositeCanvas};
     const QList<QScrollArea *> scrolls{m_leftScroll, m_rightScroll, m_compositeScroll};
     for (int i = 0; i < canvases.size(); ++i) {
-        canvases[i]->zoomRequested = [this](double zoom) { setZoomFactor(zoom); };
+        canvases[i]->zoomRequested = [this, scroll = scrolls[i]](double zoom, QPointF point) {
+            zoomAt(scroll, zoom, point);
+        };
         canvases[i]->panRequested = [scroll = scrolls[i]](QPoint delta) {
             scroll->horizontalScrollBar()->setValue(scroll->horizontalScrollBar()->value() - delta.x());
             scroll->verticalScrollBar()->setValue(scroll->verticalScrollBar()->value() - delta.y());
@@ -350,6 +353,43 @@ void PictureCompareView::setZoomFactor(double zoom)
     const int x = source->horizontalScrollBar()->value(), y = source->verticalScrollBar()->value();
     for (auto *scroll : {m_leftScroll, m_rightScroll, m_compositeScroll}) {
         scroll->horizontalScrollBar()->setValue(x); scroll->verticalScrollBar()->setValue(y);
+    }
+}
+
+void PictureCompareView::zoomAt(QScrollArea *source, double zoom, const QPointF &canvasPoint)
+{
+    const double previousZoom = zoomFactor();
+    // The wheel event is relative to the scrolled canvas, not the viewport.
+    // Capture both the original image position and its viewport position before
+    // resizing any canvas or changing the scrollbar ranges.
+    const QPointF imageAnchor = canvasPoint / previousZoom;
+    const QPointF viewportAnchor = canvasPoint + QPointF(source->widget()->mapTo(source->viewport(), QPoint()));
+
+    const QSignalBlocker blocker(m_zoom);
+    m_zoom->setValue(qBound(0.01, zoom, 16.0) * 100.0);
+    const double appliedZoom = zoomFactor();
+    if (appliedZoom == previousZoom) return; // rounded or clamped to the existing zoom
+
+    const QScopedValueRollback<bool> syncing(m_syncing, true);
+    for (auto *canvas : {m_leftCanvas, m_rightCanvas, m_compositeCanvas}) canvas->setZoom(appliedZoom);
+
+    // Use the actual new canvas origin, including any clamping performed by
+    // QScrollArea on resize. Adjust the source first, then link the other views
+    // to its legal offsets without letting their smaller ranges move the source.
+    const QPointF newAnchor = imageAnchor * appliedZoom
+        + QPointF(source->widget()->mapTo(source->viewport(), QPoint()));
+    const QPointF movement = newAnchor - viewportAnchor;
+    auto *horizontal = source->horizontalScrollBar();
+    auto *vertical = source->verticalScrollBar();
+    const double horizontalMovement = source->layoutDirection() == Qt::RightToLeft
+        ? -movement.x() : movement.x();
+    horizontal->setValue(horizontal->value() + qRound(horizontalMovement));
+    vertical->setValue(vertical->value() + qRound(movement.y()));
+    const int x = horizontal->value(), y = vertical->value();
+    for (auto *scroll : {m_leftScroll, m_rightScroll, m_compositeScroll}) {
+        if (scroll == source) continue;
+        scroll->horizontalScrollBar()->setValue(x);
+        scroll->verticalScrollBar()->setValue(y);
     }
 }
 

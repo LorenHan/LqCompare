@@ -9,6 +9,7 @@ class QCheckBox;
 class QDoubleSpinBox;
 class QLabel;
 class QLineEdit;
+class QPointF;
 class QPushButton;
 class QScrollArea;
 class QSlider;
@@ -34,6 +35,7 @@ private:
     void syncAppliedPaths(bool explicitSubmit = false);
     void updateOptions();
     void updateNavigation(int index);
+    void zoomAt(QScrollArea *source, double zoom, const QPointF &canvasPoint);
     QPointer<PictureCompareSession> m_session;
     QString m_appliedPaths[2];
     QLineEdit *m_leftPath;
