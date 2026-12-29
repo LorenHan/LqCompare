@@ -362,11 +362,23 @@ TextCompareView::TextCompareView(TextCompareSession *session, QWidget *parent)
             // 仅切换窗格也要从该窗格的光标走，但不改变当前可合并的差异。
             updateNavigationAnchor();
         });
-        connect(m_panes[side]->verticalScrollBar(), &QScrollBar::valueChanged, this, [this, side](int value) {
+        auto *vertical = m_panes[side]->verticalScrollBar();
+        const auto syncVertical = [this, side](int value) {
             if (m_scrolling) return;
-            m_scrolling = true;
-            m_panes[1 - side]->verticalScrollBar()->setValue(value);
-            m_scrolling = false;
+            auto *peer = m_panes[1 - side]->verticalScrollBar();
+            const int clamped = qBound(peer->minimum(), value, peer->maximum());
+            if (peer->value() == clamped) return;
+            const QScopedValueRollback<bool> scrolling(m_scrolling, true);
+            peer->setValue(clamped);
+        };
+        connect(vertical, &QScrollBar::valueChanged, this, syncVertical);
+        connect(vertical, &QScrollBar::actionTriggered, this, [vertical, syncVertical](int action) {
+            if (action == QAbstractSlider::SliderNoAction
+                || vertical->minimum() == vertical->maximum()) return;
+            // QPlainTextEdit handles native page/track actions itself and may
+            // update the vertical slider without a public valueChanged signal.
+            // Relay the originating legal position without moving the source.
+            syncVertical(qBound(vertical->minimum(), vertical->sliderPosition(), vertical->maximum()));
         });
         auto *horizontal = m_panes[side]->horizontalScrollBar();
         connect(horizontal, &QScrollBar::actionTriggered, this, [this, side, horizontal](int action) {

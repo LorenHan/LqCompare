@@ -1407,6 +1407,173 @@ private slots:
         QCOMPARE(session.currentDifference(), oldDifference);
     }
 
+    void nativeVerticalTrackScrollMirrorsAlignedRows_data()
+    {
+        QTest::addColumn<bool>("leftFirst");
+        QTest::addColumn<bool>("horizontalLinked");
+        QTest::newRow("left-horizontal-independent") << true << false;
+        QTest::newRow("right-horizontal-independent") << false << false;
+        QTest::newRow("left-horizontal-linked") << true << true;
+        QTest::newRow("right-horizontal-linked") << false << true;
+    }
+
+    void nativeVerticalTrackScrollMirrorsAlignedRows()
+    {
+        QFETCH(bool, leftFirst);
+        QFETCH(bool, horizontalLinked);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto lp = directory.filePath("left.txt"), rp = directory.filePath("right.txt");
+        const QString prefix = QStringLiteral("\t A\u00a0B\u2028C ");
+        const QString tail(220, QLatin1Char('x'));
+        QStringList leftRows, rightRows;
+        for (int i = 0; i < 128; ++i) {
+            const QString line = prefix + QString::number(i).rightJustified(3, QLatin1Char('0')) + tail;
+            leftRows.append(line);
+            rightRows.append(i == 18 || i == 76 ? line + QStringLiteral(" changed") : line);
+            if (i == 52) leftRows.append(QStringLiteral("left only ") + tail);
+            if (i == 94) rightRows.append(QStringLiteral("right only ") + tail);
+        }
+        const QByteArray lb = (leftRows.join(QLatin1Char('\n')) + QLatin1Char('\n')).toUtf8();
+        const QByteArray rb = (rightRows.join(QLatin1Char('\n')) + QLatin1Char('\n')).toUtf8();
+        writeFile(lp, lb);
+        writeFile(rp, rb);
+        TextCompareSession session(lp, rp);
+        QVERIFY(session.open());
+        QScopedPointer<QWidget> widget(session.createWidget());
+        widget->resize(1280, 680);
+        widget->show();
+        widget->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        auto *left = widget->findChild<TextPane *>("leftTextPane");
+        auto *right = widget->findChild<TextPane *>("rightTextPane");
+        auto *link = widget->findChild<QCheckBox *>("syncHorizontalScroll");
+        QVERIFY(left && right && link && link->isVisible());
+        QVERIFY(!link->isChecked());
+        const auto leftNumbers = left->lineNumbers(), rightNumbers = right->lineNumbers();
+        QCOMPARE(leftNumbers.size(), rightNumbers.size());
+        QVERIFY(leftNumbers.contains(-1) && rightNumbers.contains(-1));
+        QVERIFY(session.differenceCount() >= 3);
+        session.firstDifference();
+        // Retain a genuine original selection inside an aligned unchanged row.
+        // Scrollbar movement is navigation of the viewport, not of the cursor.
+        for (auto *pane : {left, right}) {
+            const int row = pane->lineNumbers().indexOf(35);
+            QVERIFY(row >= 0);
+            QTextCursor cursor(pane->document()->findBlockByNumber(row));
+            const int start = cursor.position();
+            cursor.setPosition(start + prefix.size());
+            cursor.setPosition(start, QTextCursor::KeepAnchor);
+            pane->setTextCursor(cursor);
+        }
+        TextPane *sourcePane = leftFirst ? left : right;
+        TextPane *peerPane = leftFirst ? right : left;
+        sourcePane->setFocus();
+        QTRY_VERIFY(sourcePane->hasFocus());
+        auto *sv = sourcePane->verticalScrollBar(), *pv = peerPane->verticalScrollBar();
+        auto *lh = left->horizontalScrollBar(), *rh = right->horizontalScrollBar();
+        QVERIFY(sv->maximum() > 40 && pv->maximum() > 40);
+        QVERIFY(lh->maximum() > 300 && rh->maximum() > 300);
+        lh->setValue(80);
+        rh->setValue(170);
+        if (horizontalLinked) {
+            const int authoritative = leftFirst ? lh->value() : rh->value();
+            QTest::mouseClick(link, Qt::LeftButton);
+            QTRY_VERIFY(link->isChecked());
+            QCOMPARE(lh->value(), authoritative);
+            QCOMPARE(rh->value(), authoritative);
+        }
+        const int leftHorizontal = lh->value(), rightHorizontal = rh->value();
+        QCOMPARE(link->isChecked(), horizontalLinked);
+        if (!horizontalLinked) QVERIFY(leftHorizontal != rightHorizontal);
+
+        // Keep the existing programmatic/signal-driven synchronization as its
+        // own positive control. These calls establish the fixture's starting
+        // offset; the defect below is triggered by real native input instead.
+        sv->setValue(12);
+        QCOMPARE(sv->value(), 12);
+        QCOMPARE(pv->value(), 12);
+        pv->setValue(13);
+        QCOMPARE(pv->value(), 13);
+        QCOMPARE(sv->value(), 13);
+        sv->setValue(12);
+        QCOMPARE(pv->value(), 12);
+        const auto leftCursor = left->textCursor(), rightCursor = right->textCursor();
+        const auto leftRaw = left->document()->toRawText(), rightRaw = right->document()->toRawText();
+        const int difference = session.currentDifference(), count = session.differenceCount();
+        const quint64 revision = session.dirtyRevision();
+        QSignalSpy comparisons(&session, &TextCompareSession::comparisonChanged);
+        QSignalSpy navigation(&session, &TextCompareSession::currentDifferenceChanged);
+        QSignalSpy sourceActions(sv, &QScrollBar::actionTriggered);
+        QSignalSpy sourceValues(sv, &QScrollBar::valueChanged);
+        QSignalSpy peerValues(pv, &QScrollBar::valueChanged);
+
+        const int sourceBefore = sv->value(), peerBefore = pv->value();
+        QVERIFY(mouseScrollStep(sv, true));
+        QVERIFY(sv->value() > sourceBefore);
+        QVERIFY(!sourceActions.isEmpty());
+        qInfo() << "native vertical source/peer"
+                << sourceBefore << "->" << sv->value() << "max" << sv->maximum()
+                << peerBefore << "->" << pv->value() << "max" << pv->maximum()
+                << "native action/value signals" << sourceActions.count() << sourceValues.count() << peerValues.count();
+        // Qt may move QPlainTextEdit's vertical scrollbar inside its native
+        // page-action handler without a public valueChanged signal. Regardless
+        // of which signal is emitted, the visible aligned peer must follow.
+        QCOMPARE(pv->value(), qBound(pv->minimum(), sv->value(), pv->maximum()));
+        if (sv->value() == pv->value())
+            QCOMPARE(sourcePane->cursorForPosition(QPoint(1, 1)).blockNumber(),
+                     peerPane->cursorForPosition(QPoint(1, 1)).blockNumber());
+
+        // The other pane is now the real input source, not a mirror callback.
+        const int reverseBefore = pv->value();
+        QSignalSpy reverseActions(pv, &QScrollBar::actionTriggered);
+        QVERIFY(mouseScrollStep(pv, false));
+        QVERIFY(pv->value() < reverseBefore);
+        QVERIFY(!reverseActions.isEmpty());
+        QCOMPARE(sv->value(), qBound(sv->minimum(), pv->value(), sv->maximum()));
+
+        // Native track/line clicks also reach the actual scrollbar end points.
+        // The peer is clamped to its own legal range; never truncate the source.
+        QVERIFY(mouseScrollToEdge(sv, true));
+        QCOMPARE(sv->value(), sv->maximum());
+        QCOMPARE(pv->value(), qBound(pv->minimum(), sv->value(), pv->maximum()));
+        QVERIFY(mouseScrollToEdge(pv, false));
+        QCOMPARE(pv->value(), pv->minimum());
+        QCOMPARE(sv->value(), qBound(sv->minimum(), pv->value(), sv->maximum()));
+
+        QCOMPARE(left->textCursor().position(), leftCursor.position());
+        QCOMPARE(left->textCursor().anchor(), leftCursor.anchor());
+        QCOMPARE(right->textCursor().position(), rightCursor.position());
+        QCOMPARE(right->textCursor().anchor(), rightCursor.anchor());
+        QCOMPARE(left->lineNumbers(), leftNumbers);
+        QCOMPARE(right->lineNumbers(), rightNumbers);
+        QCOMPARE(left->document()->toRawText(), leftRaw);
+        QCOMPARE(right->document()->toRawText(), rightRaw);
+        QCOMPARE(lh->value(), leftHorizontal);
+        QCOMPARE(rh->value(), rightHorizontal);
+        QCOMPARE(link->isChecked(), horizontalLinked);
+        QCOMPARE(session.currentDifference(), difference);
+        QCOMPARE(session.differenceCount(), count);
+        QCOMPARE(session.dirtyRevision(), revision);
+        QCOMPARE(comparisons.count(), 0);
+        QCOMPARE(navigation.count(), 0);
+        QVERIFY(!session.isDirty());
+
+        sourcePane->setFocus();
+        QTRY_VERIFY(sourcePane->hasFocus());
+        auto *clipboard = QApplication::clipboard();
+        const QString oldClipboard = clipboard->text();
+        clipboard->setText(QStringLiteral("vertical-copy-sentinel"));
+        QTest::keySequence(sourcePane, QKeySequence::Copy);
+        const QString copied = clipboard->text();
+        clipboard->setText(oldClipboard);
+        QCOMPARE(copied, prefix);
+        QCOMPARE(session.leftDocument().bytes(), lb);
+        QCOMPARE(session.rightDocument().bytes(), rb);
+        QCOMPARE(readFile(lp), lb);
+        QCOMPARE(readFile(rp), rb);
+    }
+
     void horizontalScrollLinkUsesActivePaneAndRealScrollbars_data()
     {
         QTest::addColumn<bool>("leftActive");
@@ -1496,22 +1663,17 @@ private slots:
         QTRY_VERIFY(rh->value() < reverse);
         QTRY_COMPARE(lh->value(), rh->value());
 
-        // Vertical linkage is intentionally independent of the new option.
-        // The original Qt 5 text-control page action can update its own vertical
-        // scrollbar without emitting valueChanged (verified on exact 3209019).
-        // Characterize that unchanged native behavior separately from the
-        // existing signal-driven link; the horizontal feature must alter neither.
-        const int oldVertical = lv->value(), oldPeerVertical = rv->value();
+        // Vertical linkage is intentionally independent of this option.
+        // A native page action can move QPlainTextEdit without valueChanged;
+        // the peer must still follow via the native scrollbar action.
+        const int oldVertical = lv->value();
         QSignalSpy leftVerticalActions(lv, &QScrollBar::actionTriggered);
         QSignalSpy leftVerticalValues(lv, &QScrollBar::valueChanged);
         QVERIFY(mouseScrollStep(lv, true));
         QTRY_VERIFY(lv->value() > oldVertical);
         QVERIFY(leftVerticalActions.count() > 0);
-        if (leftVerticalValues.isEmpty())
-            QCOMPARE(rv->value(), oldPeerVertical);
-        else
-            QCOMPARE(rv->value(), qBound(rv->minimum(), leftVerticalValues.last().first().toInt(), rv->maximum()));
-        qInfo() << "existing vertical track behavior while linked horizontally"
+        QCOMPARE(rv->value(), qBound(rv->minimum(), lv->value(), rv->maximum()));
+        qInfo() << "native vertical track behavior while linked horizontally"
                 << lv->value() << rv->value() << "value signals" << leftVerticalValues.count();
         // Explicitly exercise the existing valueChanged synchronization route too.
         const int leftSignalValue = lv->value() - 1;
@@ -1529,17 +1691,14 @@ private slots:
         QVERIFY(mouseScrollStep(rh, true));
         QTRY_VERIFY(rh->value() > oldHorizontal);
         QCOMPARE(lh->value(), oldHorizontal);
-        const int oldRightVertical = rv->value(), oldLeftVertical = lv->value();
+        const int oldRightVertical = rv->value();
         QSignalSpy rightVerticalActions(rv, &QScrollBar::actionTriggered);
         QSignalSpy rightVerticalValues(rv, &QScrollBar::valueChanged);
         QVERIFY(mouseScrollStep(rv, false));
         QTRY_VERIFY(rv->value() < oldRightVertical);
         QVERIFY(rightVerticalActions.count() > 0);
-        if (rightVerticalValues.isEmpty())
-            QCOMPARE(lv->value(), oldLeftVertical);
-        else
-            QCOMPARE(lv->value(), qBound(lv->minimum(), rightVerticalValues.last().first().toInt(), lv->maximum()));
-        qInfo() << "existing vertical track behavior while unlinked horizontally"
+        QCOMPARE(lv->value(), qBound(lv->minimum(), rv->value(), lv->maximum()));
+        qInfo() << "native vertical track behavior while unlinked horizontally"
                 << rv->value() << lv->value() << "value signals" << rightVerticalValues.count();
         const int rightSignalValue = rv->value() + 1;
         QVERIFY(rightSignalValue <= rv->maximum() && rightSignalValue != lv->value());
