@@ -10,6 +10,7 @@
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QScrollBar>
+#include <QScopedValueRollback>
 #include <QSignalBlocker>
 #include <QSplitter>
 #include <QTextBlock>
@@ -175,16 +176,31 @@ TextMergeView::TextMergeView(TextMergeSession *session, QWidget *parent)
     connect(m_output, &QPlainTextEdit::textChanged, this, [this] {
         if (m_refreshing || !m_session) return;
         QString error;
-        if (!m_session->setOutputText(mergeEditorText(m_output), &error)) { refresh(); showError(error); }
+        bool accepted;
+        {
+            // The edit changes block ranges. Remap the caret only after those
+            // ranges are current, without navigating to the selected block's
+            // beginning or refreshing the view using the previous selection.
+            const QScopedValueRollback<bool> refreshing(m_refreshing, true);
+            accepted = m_session->setOutputText(mergeEditorText(m_output), &error);
+            if (accepted && m_session)
+                m_session->selectOutputPosition(m_output->textCursor().position());
+        }
+        refresh();
+        if (!accepted) showError(error);
     });
     connect(m_output, &QPlainTextEdit::cursorPositionChanged, this, [this] {
         if (m_refreshing || !m_session) return;
-        // Cursor selection should change actions without jumping away from typing.
-        m_refreshing = true;
-        m_session->selectOutputPosition(m_output->textCursor().position());
-        m_refreshing = false;
-        // QTextEdit may emit cursorPositionChanged before textChanged while
-        // typing. Refresh after the edit has reached the session model.
+        // Qt can move the caret before emitting textChanged. A newer editor
+        // revision still has the old session ranges; the textChanged handler
+        // will select against the updated ranges instead.
+        if (m_output->document()->revision() != m_outputRevision) return;
+        {
+            const QScopedValueRollback<bool> refreshing(m_refreshing, true);
+            m_session->selectOutputPosition(m_output->textCursor().position());
+        }
+        // Only repaint here. Re-selecting in a queued callback could undo an
+        // explicit conflict-list or toolbar navigation performed in between.
         QTimer::singleShot(0, this, [this] { refresh(); });
     });
     refresh();
@@ -211,6 +227,8 @@ void TextMergeView::refresh()
     setText(m_base, m_session->baseDocument().normalizedText());
     setText(m_right, m_session->rightDocument().normalizedText());
     setText(m_output, m_session->outputText());
+    // The editor text and the session's output/ranges now have this revision.
+    m_outputRevision = m_output->document()->revision();
     m_outputLabel->setText(tr("MERGED OUTPUT · editable\n%1").arg(m_session->outputPath().isEmpty() ? tr("Choose a path when saving") : m_session->outputPath()));
     m_status->setText(m_session->statusText());
     m_conflicts->clear();

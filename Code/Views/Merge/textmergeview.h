@@ -26,6 +26,7 @@ private:
     QAction *m_acceptLeft = nullptr, *m_acceptRight = nullptr, *m_acceptBase = nullptr;
     QAction *m_leftRight = nullptr, *m_rightLeft = nullptr, *m_resolve = nullptr, *m_reopen = nullptr;
     QAction *m_undo = nullptr, *m_redo = nullptr, *m_save = nullptr;
+    int m_outputRevision = -1;
     bool m_refreshing = false;
 };
 }

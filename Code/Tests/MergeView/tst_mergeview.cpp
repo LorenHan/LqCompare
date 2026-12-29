@@ -1,5 +1,8 @@
 #include <QtTest>
 #include <QAction>
+#include <QApplication>
+#include <QClipboard>
+#include <QListWidget>
 #include <QFile>
 #include <QPlainTextEdit>
 #include <QTemporaryDir>
@@ -66,6 +69,12 @@ private slots:
     void twoWayMode();
     void invalidInputs();
     void viewAndTyping();
+    void typingAndPasteKeepCaretConflict_data();
+    void typingAndPasteKeepCaretConflict();
+    void explicitNavigationWinsOverPendingCursorRefresh();
+    void plainCaretNavigationStillSelectsBlocks();
+    void typingIntoEmptyConflictKeepsSelection();
+    void pasteIntoZeroWidthConflictPreservesItsOwnership();
     void typingKeepsNonbreakingSpaceInMergeOutput();
     void localShortcutsCanBeDelegated();
     void standaloneShortcutsExecuteOnce();
@@ -358,6 +367,224 @@ void MergeViewTests::viewAndTyping()
     }
     s.close(); QVERIFY(!view->isEnabled());
 }
+void MergeViewTests::typingAndPasteKeepCaretConflict_data()
+{
+    QTest::addColumn<bool>("second");
+    QTest::addColumn<QString>("text");
+    QTest::addColumn<bool>("paste");
+    QTest::addColumn<bool>("flush");
+    for (bool second : {false, true}) {
+        for (int mode = 0; mode < 3; ++mode) {
+            for (bool flush : {false, true}) {
+                const QByteArray row = QByteArray(second ? "second-" : "first-")
+                    + (mode == 0 ? "type" : mode == 1 ? "paste-short" : "paste-long")
+                    + (flush ? "-event-loop" : "-immediate");
+                QTest::newRow(row.constData()) << second
+                    << QString::fromLatin1(mode == 0 ? "X" : mode == 1 ? "PASTE!" : "LONG_INPUT")
+                    << (mode != 0) << flush;
+            }
+        }
+    }
+}
+void MergeViewTests::typingAndPasteKeepCaretConflict()
+{
+    QFETCH(bool, second);
+    QFETCH(QString, text);
+    QFETCH(bool, paste);
+    QFETCH(bool, flush);
+    Fixture f;
+    const QByteArray base("a\nmid\nb\ntail\n"), left("first left\nmid\nsecond left\ntail\n"),
+        right("first right\nmid\nsecond right\ntail\n"), oldOutput("previous merged output");
+    QVERIFY(f.write(base, left, right));
+    QVERIFY(writeFile(f.output, oldOutput));
+    TextMergeSession s(f.base, f.left, f.right, f.output);
+    QVERIFY(s.open());
+    const auto ids = conflicts(s);
+    QCOMPARE(ids.size(), 2);
+    const int selected = ids[second ? 1 : 0], other = ids[second ? 0 : 1];
+    QScopedPointer<QWidget> view(s.createWidget());
+    view->resize(1400, 600);
+    view->show();
+    auto *editor = view->findChild<QPlainTextEdit *>("mergeOutputPane");
+    auto *leftAction = view->findChild<QAction *>("mergeAcceptLeft");
+    auto *rightAction = view->findChild<QAction *>("mergeAcceptRight");
+    QVERIFY(editor && leftAction && rightAction);
+    auto caret = editor->textCursor();
+    const int start = s.outputRanges()[selected].start + 1;
+    caret.setPosition(start);
+    editor->setTextCursor(caret);
+    editor->setFocus();
+    QCoreApplication::processEvents();
+    QCOMPARE(s.currentBlock(), selected);
+    QVERIFY(leftAction->isEnabled());
+    QSignalSpy selectedBlocks(&s, &TextMergeSession::currentBlockChanged);
+    if (paste) {
+        QApplication::clipboard()->setText(text);
+        QTest::keySequence(editor, QKeySequence::Paste);
+    } else {
+        QTest::keyClicks(editor, text);
+    }
+    if (flush) QCoreApplication::processEvents();
+
+    const QString edited = second ? QStringLiteral("a\nmid\nb") + text + QStringLiteral("\ntail\n")
+                                  : QStringLiteral("a") + text + QStringLiteral("\nmid\nb\ntail\n");
+    QCOMPARE(s.outputText(), edited);
+    QCOMPARE(editor->toPlainText(), edited);
+    QCOMPARE(editor->textCursor().position(), start + text.size());
+    const auto range = s.outputRanges()[selected];
+    QVERIFY(editor->textCursor().position() >= range.start);
+    QVERIFY(editor->textCursor().position() < range.start + range.length);
+    QCOMPARE(s.currentBlock(), selected);
+    for (const auto &event : selectedBlocks) QCOMPARE(event.at(0).toInt(), selected);
+    QVERIFY(leftAction->isEnabled());
+    leftAction->trigger();
+    QCOMPARE(s.outputText(), second ? QStringLiteral("a\nmid\nsecond left\ntail\n")
+                                   : QStringLiteral("first left\nmid\nb\ntail\n"));
+    QCOMPARE(s.outputRanges()[selected].resolution, Resolution::Left);
+    QCOMPARE(s.outputRanges()[other].resolution, Resolution::Unresolved);
+    QCOMPARE(s.unresolvedCount(), 1);
+    QCOMPARE(readFile(f.output), oldOutput);
+    QVERIFY(s.selectBlock(other));
+    QVERIFY(rightAction->isEnabled());
+    rightAction->trigger();
+    QCOMPARE(s.unresolvedCount(), 0);
+    QVERIFY(s.save());
+    QCOMPARE(readFile(f.output), second ? QByteArray("first right\nmid\nsecond left\ntail\n")
+                                        : QByteArray("first left\nmid\nsecond right\ntail\n"));
+    QCOMPARE(readFile(f.base), base);
+    QCOMPARE(readFile(f.left), left);
+    QCOMPARE(readFile(f.right), right);
+    verifyRanges(s);
+}
+
+void MergeViewTests::explicitNavigationWinsOverPendingCursorRefresh()
+{
+    Fixture f;
+    QVERIFY(f.write("a\nmid\nb\n", "first left\nmid\nsecond left\n",
+                    "first right\nmid\nsecond right\n"));
+    TextMergeSession s(f.base, f.left, f.right, f.output);
+    QVERIFY(s.open());
+    const auto ids = conflicts(s);
+    QCOMPARE(ids.size(), 2);
+    QScopedPointer<QWidget> view(s.createWidget());
+    view->show();
+    auto *editor = view->findChild<QPlainTextEdit *>("mergeOutputPane");
+    auto *list = view->findChild<QListWidget *>("mergeConflictList");
+    auto *rightAction = view->findChild<QAction *>("mergeAcceptRight");
+    QVERIFY(editor && list && rightAction);
+    auto caret = editor->textCursor();
+    caret.setPosition(1);
+    editor->setTextCursor(caret);
+    editor->setFocus();
+    QTest::keyClicks(editor, "X");
+    // A later, explicit user selection must not be superseded by deferred caret refresh.
+    list->setCurrentRow(1);
+    QCoreApplication::processEvents();
+    QCOMPARE(s.currentBlock(), ids[1]);
+    QCOMPARE(editor->textCursor().position(), s.outputRanges()[ids[1]].start);
+    QVERIFY(rightAction->isEnabled());
+    rightAction->trigger();
+    QCOMPARE(s.outputText(), QStringLiteral("aX\nmid\nsecond right\n"));
+    QCOMPARE(s.outputRanges()[ids[0]].resolution, Resolution::Unresolved);
+    QCOMPARE(s.unresolvedCount(), 1);
+    QVERIFY(!QFile::exists(f.output));
+}
+
+void MergeViewTests::plainCaretNavigationStillSelectsBlocks()
+{
+    Fixture f;
+    QVERIFY(f.write("a\nmid\nb\ntail\n", "left-a\nmid\nleft-b\ntail\n",
+                    "right-a\nmid\nright-b\ntail\n"));
+    TextMergeSession s(f.base, f.left, f.right, f.output);
+    QVERIFY(s.open());
+    const auto ids = conflicts(s);
+    QCOMPARE(ids.size(), 2);
+    QScopedPointer<QWidget> view(s.createWidget());
+    view->resize(1400, 600);
+    view->show();
+    auto *editor = view->findChild<QPlainTextEdit *>("mergeOutputPane");
+    auto *leftAction = view->findChild<QAction *>("mergeAcceptLeft");
+    QVERIFY(editor && leftAction);
+    editor->setFocus();
+    auto cursor = editor->textCursor();
+    cursor.setPosition(s.outputRanges()[ids[0]].start);
+    editor->setTextCursor(cursor);
+    QCoreApplication::processEvents();
+    QCOMPARE(s.currentBlock(), ids[0]);
+    QVERIFY(leftAction->isEnabled());
+    QTest::keyClick(editor, Qt::Key_Down);
+    QCoreApplication::processEvents();
+    QCOMPARE(s.currentBlock(), ids[0] + 1);
+    QVERIFY(!leftAction->isEnabled());
+    QTest::keyClick(editor, Qt::Key_Down);
+    QCoreApplication::processEvents();
+    QCOMPARE(s.currentBlock(), ids[1]);
+    QVERIFY(leftAction->isEnabled());
+    QVERIFY(!s.isDirty());
+}
+
+void MergeViewTests::typingIntoEmptyConflictKeepsSelection()
+{
+    Fixture f;
+    QVERIFY(f.write("", "left", "right"));
+    TextMergeSession s(f.base, f.left, f.right, f.output);
+    QVERIFY(s.open());
+    const auto ids = conflicts(s);
+    QCOMPARE(ids.size(), 1);
+    QScopedPointer<QWidget> view(s.createWidget());
+    auto *editor = view->findChild<QPlainTextEdit *>("mergeOutputPane");
+    auto *resolve = view->findChild<QAction *>("mergeMarkResolved");
+    QVERIFY(editor && resolve);
+    QTest::keyClicks(editor, "M");
+    QCOMPARE(s.currentBlock(), ids[0]);
+    QCOMPARE(s.outputText(), QStringLiteral("M"));
+    QCOMPARE(editor->textCursor().position(), 1);
+    QVERIFY(resolve->isEnabled());
+    resolve->trigger();
+    QVERIFY(s.save());
+    QCOMPARE(readFile(f.output), QByteArray("M"));
+    QCOMPARE(readFile(f.base), QByteArray());
+    QCOMPARE(readFile(f.left), QByteArray("left"));
+    QCOMPARE(readFile(f.right), QByteArray("right"));
+}
+
+void MergeViewTests::pasteIntoZeroWidthConflictPreservesItsOwnership()
+{
+    Fixture f;
+    const QByteArray base("tail\n"), left("left\ntail\n"), right("right\ntail\n");
+    QVERIFY(f.write(base, left, right));
+    TextMergeSession s(f.base, f.left, f.right, f.output);
+    QVERIFY(s.open());
+    const auto ids = conflicts(s);
+    QCOMPARE(ids.size(), 1);
+    const int conflict = ids[0];
+    QCOMPARE(s.outputRanges()[conflict].length, 0);
+    QScopedPointer<QWidget> view(s.createWidget());
+    auto *editor = view->findChild<QPlainTextEdit *>("mergeOutputPane");
+    auto *markResolved = view->findChild<QAction *>("mergeMarkResolved");
+    QVERIFY(editor && markResolved);
+    QVERIFY(s.selectBlock(conflict));
+    QCOMPARE(editor->textCursor().position(), 0);
+    QApplication::clipboard()->setText(QStringLiteral("custom\n"));
+    QTest::keySequence(editor, QKeySequence::Paste);
+    QCOMPARE(s.outputText(), QStringLiteral("custom\ntail\n"));
+    QCOMPARE(editor->textCursor().position(), 7);
+    verifyRanges(s);
+    // The first edit selected the zero-width conflict, not the following
+    // unchanged block. Keep the edited draft in the conflict's own range.
+    QCOMPARE(s.outputRanges()[conflict].length, 7);
+    QVERIFY(s.selectBlock(conflict));
+    QVERIFY(markResolved->isEnabled());
+    markResolved->trigger();
+    QCOMPARE(s.outputText(), QStringLiteral("custom\ntail\n"));
+    QCOMPARE(s.unresolvedCount(), 0);
+    QVERIFY(s.save());
+    QCOMPARE(readFile(f.output), QByteArray("custom\ntail\n"));
+    QCOMPARE(readFile(f.base), base);
+    QCOMPARE(readFile(f.left), left);
+    QCOMPARE(readFile(f.right), right);
+}
+
 void MergeViewTests::typingKeepsNonbreakingSpaceInMergeOutput()
 {
     Fixture f;
