@@ -190,13 +190,16 @@ void TextCompareSession::recompute(bool ruleRefresh)
             : qBound(0, m_currentDifference, m_differenceRuns.size() - 1);
     }
     const QScopedValueRollback<bool> refreshing(m_refreshingRules, ruleRefresh);
-    refreshComparisonState();
+    refreshComparisonState(!ruleRefresh);
 }
 
-void TextCompareSession::refreshComparisonState()
+void TextCompareSession::refreshComparisonState(bool contentMayHaveChanged)
 {
     // 只改保存状态时复用现有比较结果，不会隐式选中另一处差异。
-    setDirty(m_left.isModified() || m_right.isModified());
+    const bool dirty = m_left.isModified() || m_right.isModified();
+    // Pure comparison-rule refreshes do not edit either document. They
+    // must not invalidate close approval for unchanged dirty content.
+    if (contentMayHaveChanged || dirty != isDirty()) setDirty(dirty);
     emit comparisonChanged();
     updateStatus();
 }

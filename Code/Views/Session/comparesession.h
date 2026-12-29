@@ -155,6 +155,10 @@ public:
     /// 是否有未保存的改动。
     bool isDirty() const { return m_dirty; }
 
+    /// Revision of dirty notifications, including edits while already dirty.
+    /// A close approval refers to that revision, not just the dirty boolean.
+    quint64 dirtyRevision() const { return m_dirtyRevision; }
+
     /// 现在能不能保存。默认实现是 `canSaveNow()`，即「已打开 + 有改动」。
     bool canSave() const;
 
@@ -165,6 +169,8 @@ public:
 public slots:
     /// 显式设置脏标记。界面在「用户已确认丢弃改动」之后需要把它清掉
     /// （例如确认过再重新加载），因此它必须是可调用的，而不是只能由子类内部设置。
+    /// Report true after a potentially new unsaved edit even if already dirty.
+    /// dirtyChanged still only reports changes of the boolean flag.
     void setDirty(bool dirty);
 
 signals:
@@ -239,6 +245,7 @@ private:
     QString m_title;
     State m_state = State::Created;
     bool m_dirty = false;
+    quint64 m_dirtyRevision = 0;
     QPointer<QWidget> m_widget;
     SessionSettings *m_settings = nullptr;
     QString m_statusText;

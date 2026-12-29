@@ -202,10 +202,21 @@ bool SessionArea::hasCloseTarget(const CloseTarget &target) const
             && m_sessions.value(target.page.data()) == target.session.data();
 }
 
-bool SessionArea::mayClose(const CloseTarget &target)
+bool SessionArea::approvalStillCurrent(const CloseTarget &target)
 {
-    if (!hasCloseTarget(target) || !target.session->isDirty()) return true;
+    if (!hasCloseTarget(target) || !target.session->isDirty()
+        || target.session->dirtyRevision() == target.approvedRevision) return true;
+    emit errorReported(tr("New unsaved changes appeared while closing tabs."),
+                       tr("Review the changes in %1 and try closing again.").arg(target.session->title()));
+    return false;
+}
+
+bool SessionArea::mayClose(CloseTarget &target)
+{
+    if (!hasCloseTarget(target)) return true;
     auto *session = target.session.data();
+    target.approvedRevision = session->dirtyRevision();
+    if (!session->isDirty()) return true;
     CloseChoice choice;
     if (m_closePrompt) {
         choice = m_closePrompt(session);
@@ -223,10 +234,17 @@ bool SessionArea::mayClose(const CloseTarget &target)
     // operations. An answer applies only to this exact still-attached session.
     // An explicit Cancel still vetoes the batch, even if its target is gone.
     if (choice == CloseChoice::Cancel) return false;
-    if (!hasCloseTarget(target) || choice == CloseChoice::Discard) return true;
+    if (!hasCloseTarget(target)) return true;
+    // The same live tab may have received another edit in the meantime.
+    // Do not use an old prompt to save or discard that newer revision.
+    if (!approvalStillCurrent(target)) return false;
+    if (choice == CloseChoice::Discard || !target.session->isDirty()) return true;
     QString error;
     const bool saved = target.session->save(&error);
-    return !hasCloseTarget(target) || (saved && !target.session->isDirty());
+    if (!hasCloseTarget(target)) return true;
+    if (!saved || target.session->isDirty()) return false;
+    target.approvedRevision = target.session->dirtyRevision();
+    return true;
 }
 
 bool SessionArea::closePages(const QList<QWidget *> &pages)
@@ -240,11 +258,20 @@ bool SessionArea::closePages(const QList<QWidget *> &pages)
     }
     // Complete all decisions before removing any tab. Cancel keeps the
     // remaining original workspace intact; externally closed tabs are skipped.
-    for (const auto &target : targets) {
+    for (auto &target : targets) {
         if (!mayClose(target)) return false;
     }
+    // A later modal prompt may have changed an earlier approved session.
+    // Verify the WHOLE batch before closing any remaining original page.
+    for (const auto &target : targets) {
+        if (!approvalStillCurrent(target)) return false;
+    }
+    bool completed = true;
     for (const auto &target : targets) {
         if (!hasCloseTarget(target)) continue;
+        // Closing callbacks can edit another remaining target. Stop before
+        // discarding its new data; any earlier completed closes stay closed.
+        if (!approvalStillCurrent(target)) { completed = false; break; }
         m_sessions.remove(target.page.data());
         emit sessionClosing(target.session.data());
         if (target.session) target.session->close();
@@ -258,7 +285,7 @@ bool SessionArea::closePages(const QList<QWidget *> &pages)
     if (m_sessions.isEmpty()) setCurrentWidget(m_home);
     emit sessionCountChanged(sessionCount());
     emit activeSessionStateChanged();
-    return true;
+    return completed;
 }
 
 bool SessionArea::closeSession(int index)

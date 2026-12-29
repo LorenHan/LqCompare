@@ -382,16 +382,25 @@ void TstSession::saveClearsDirtyOnSuccess()
     connect(&probe, &CompareSession::dirtyChanged, this,
             [&dirtySignals](bool dirty) { dirtySignals << dirty; });
 
+    const quint64 cleanRevision = probe.dirtyRevision();
     probe.setDirty(true);
     QVERIFY(probe.canSave());
     QCOMPARE(dirtySignals.size(), 1);
+    const quint64 firstRevision = probe.dirtyRevision();
+    QVERIFY(firstRevision != cleanRevision);
 
     // 与状态文本同一条纪律：值没变就不发信号。容器把 dirtyChanged 直接接到
     // 标签上的「*」标记，重复发会让它在批量操作里反复重绘。
     probe.setDirty(true);
     QCOMPARE(dirtySignals.size(), 1);
+    QVERIFY(probe.dirtyRevision() != firstRevision);
+    const quint64 latestRevision = probe.dirtyRevision();
+    probe.setStatusText(QStringLiteral("only status"));
+    probe.reportProgress(1, 2);
+    QCOMPARE(probe.dirtyRevision(), latestRevision);
 
     QVERIFY(probe.save());
+    QCOMPARE(probe.dirtyRevision(), latestRevision);
     QCOMPARE(probe.saveCalls, 1);
     QVERIFY(!probe.isDirty());
     QCOMPARE(dirtySignals.size(), 2);

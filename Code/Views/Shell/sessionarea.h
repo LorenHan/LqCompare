@@ -49,9 +49,11 @@ private:
     struct CloseTarget {
         QPointer<QWidget> page;
         QPointer<CompareSession> session;
+        quint64 approvedRevision = 0;
     };
     bool hasCloseTarget(const CloseTarget &target) const;
-    bool mayClose(const CloseTarget &target);
+    bool approvalStillCurrent(const CloseTarget &target);
+    bool mayClose(CloseTarget &target);
     bool closePages(const QList<QWidget *> &pages);
     void updateLabel(CompareSession *session);
     HomePage *m_home = nullptr;

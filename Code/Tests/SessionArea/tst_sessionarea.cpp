@@ -366,6 +366,110 @@ private slots:
         QVERIFY(!session->closed && session->isDirty());
     }
 
+    void subsequentDirtyReportInvalidatesEarlierDecision_data()
+    {
+        QTest::addColumn<int>("firstChoice"); // 0 clean, 1 Save, 2 Discard
+        QTest::newRow("clean-then-dirty") << 0;
+        QTest::newRow("saved-then-dirty") << 1;
+        QTest::newRow("discard-approved-then-dirty-again") << 2;
+    }
+    void subsequentDirtyReportInvalidatesEarlierDecision()
+    {
+        QFETCH(int, firstChoice);
+        SessionArea area;
+        auto *first = addOpened(area, QStringLiteral("A"), firstChoice != 0);
+        auto *second = addOpened(area, QStringLiteral("B"), true);
+        QSignalSpy errors(&area, &SessionArea::errorReported);
+        QStringList prompts;
+        area.setClosePrompt([&](CompareSession *session) {
+            prompts.append(session->title());
+            if (session == second) {
+                // Real mutable sessions report a dirty edit even if the dirty
+                // marker was already true (no dirtyChanged signal).
+                first->setDirty(true);
+                return SessionArea::CloseChoice::Discard;
+            }
+            return firstChoice == 1 ? SessionArea::CloseChoice::Save : SessionArea::CloseChoice::Discard;
+        });
+        QVERIFY(!area.closeAllSessions());
+        QCOMPARE(prompts, firstChoice == 0 ? QStringList{QStringLiteral("B")}
+                                           : (QStringList{QStringLiteral("A"), QStringLiteral("B")}));
+        QCOMPARE(area.sessionCount(), 2);
+        QVERIFY(!first->closed && !second->closed);
+        QVERIFY(first->isDirty() && second->isDirty());
+        QCOMPARE(first->saves, firstChoice == 1 ? 1 : 0);
+        QCOMPARE(second->saves, 0);
+        QCOMPARE(errors.count(), 1);
+        // The next explicit attempt can approve the current content normally.
+        area.setClosePrompt([](CompareSession *) { return SessionArea::CloseChoice::Discard; });
+        QVERIFY(area.closeAllSessions());
+        QCOMPARE(area.sessionCount(), 0);
+    }
+
+    void dirtyReportDuringOwnPromptDoesNotUseStaleSave()
+    {
+        SessionArea area;
+        auto *session = addOpened(area, QStringLiteral("current"), true);
+        QSignalSpy errors(&area, &SessionArea::errorReported);
+        area.setClosePrompt([](CompareSession *session) {
+            session->setDirty(true);
+            return SessionArea::CloseChoice::Save;
+        });
+        QVERIFY(!area.closeSession(1));
+        QCOMPARE(session->saves, 0);
+        QVERIFY(session->isDirty() && !session->closed);
+        QCOMPARE(errors.count(), 1);
+    }
+
+    void closingCallbackCannotDiscardNewEditInLaterTarget()
+    {
+        SessionArea area;
+        auto *first = addOpened(area, QStringLiteral("first"), true);
+        auto *second = addOpened(area, QStringLiteral("second"), true);
+        QSignalSpy errors(&area, &SessionArea::errorReported);
+        area.setClosePrompt([](CompareSession *) { return SessionArea::CloseChoice::Discard; });
+        QObject::connect(&area, &SessionArea::sessionClosing, &area, [&](CompareSession *closing) {
+            if (closing == first) second->setDirty(true);
+        });
+        // The callback is in the commit phase: already closed first cannot
+        // be rolled back, but the newly modified later page must remain.
+        QVERIFY(!area.closeAllSessions());
+        QVERIFY(first->closed);
+        QCOMPARE(area.sessionCount(), 1);
+        QCOMPARE(area.sessionAt(1), second);
+        QVERIFY(second->isDirty() && !second->closed);
+        QCOMPARE(second->saves, 0);
+        QCOMPARE(errors.count(), 1);
+    }
+
+    void benignStatusAndIndependentCleanDoNotInvalidateDecision_data()
+    {
+        QTest::addColumn<bool>("savedIndependently");
+        QTest::newRow("status-progress") << false;
+        QTest::newRow("independent-save-now-clean") << true;
+    }
+    void benignStatusAndIndependentCleanDoNotInvalidateDecision()
+    {
+        QFETCH(bool, savedIndependently);
+        SessionArea area;
+        auto *first = addOpened(area, QStringLiteral("first"), true);
+        auto *second = addOpened(area, QStringLiteral("second"), true);
+        bool saved = false;
+        QSignalSpy errors(&area, &SessionArea::errorReported);
+        area.setClosePrompt([&](CompareSession *session) {
+            if (session == second) {
+                first->setStatusText(QStringLiteral("updated status"));
+                first->reportProgress(1, 2);
+                if (savedIndependently) saved = first->save();
+            }
+            return SessionArea::CloseChoice::Discard;
+        });
+        QVERIFY(area.closeAllSessions());
+        QCOMPARE(area.sessionCount(), 0);
+        QCOMPARE(saved, savedIndependently);
+        QCOMPARE(errors.count(), 0);
+    }
+
     void homeStaysProtectedWhenReordered() {
         SessionArea area;
         auto *first = new TestSession;

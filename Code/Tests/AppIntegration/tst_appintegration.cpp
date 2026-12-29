@@ -3,6 +3,7 @@
 #include "clioptions.h"
 #include "commandregistry.h"
 #include "foldercomparesession.h"
+#include "foldermergesession.h"
 #include "hexcomparesession.h"
 #include "homepage.h"
 #include "optionsrepository.h"
@@ -751,6 +752,194 @@ private slots:
         QCOMPARE(readFile(newRight), replacementRight);
         if (mode == 2) QCOMPARE(readFile(output), sourceLeft);
         else QVERIFY(!QFile::exists(output));
+    }
+
+    void closeBatchRequiresCurrentUnsavedApproval_data()
+    {
+        QTest::addColumn<int>("scenario");
+        QTest::newRow("clean-earlier-tab-edited") << 0;
+        QTest::newRow("saved-earlier-tab-edited") << 1;
+        QTest::newRow("discarded-earlier-tab-edited") << 2;
+        QTest::newRow("normal-save-discard") << 3;
+        QTest::newRow("save-then-cancel") << 4;
+        QTest::newRow("discard-with-benign-rule-and-navigation") << 5;
+        QTest::newRow("new-edit-during-own-save-prompt") << 6;
+        QTest::newRow("new-edit-during-own-discard-prompt") << 7;
+        QTest::newRow("independently-saved-during-later-prompt") << 8;
+    }
+
+    void closeBatchRequiresCurrentUnsavedApproval()
+    {
+        QFETCH(int, scenario);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto aLeft = directory.filePath(QStringLiteral("a-left.txt"));
+        const auto aRight = directory.filePath(QStringLiteral("a-right.txt"));
+        const auto bLeft = directory.filePath(QStringLiteral("b-left.txt"));
+        const auto bRight = directory.filePath(QStringLiteral("b-right.txt"));
+        const QByteArray originalALeft("A left\n"), originalARight("A right\n");
+        const QByteArray originalBLeft("B left\n"), originalBRight("B right\n");
+        const QByteArray approvedA("A originally approved edit\n");
+        const QByteArray newA("A new unapproved edit\n");
+        writeFile(aLeft, originalALeft);
+        writeFile(aRight, originalARight);
+        writeFile(bLeft, originalBLeft);
+        writeFile(bRight, originalBRight);
+        MainWindow window;
+        window.show();
+        auto *area = sessions(window);
+        QVERIFY(area);
+        QPointer<TextCompareSession> first = qobject_cast<TextCompareSession *>(
+            window.openComparison(QStringLiteral("text"), aLeft, aRight));
+        QPointer<TextCompareSession> second = qobject_cast<TextCompareSession *>(
+            window.openComparison(QStringLiteral("text"), bLeft, bRight));
+        QVERIFY(first && second);
+        if (scenario != 0) QVERIFY(first->setText(false, QString::fromUtf8(approvedA)));
+        QVERIFY(second->setText(false, QStringLiteral("B unsaved\n")));
+        QCOMPARE(first->isDirty(), scenario != 0);
+        QVERIFY(second->isDirty());
+
+        const bool mutateBeforeAnswer = scenario == 6 || scenario == 7;
+        const bool mutateEarlier = scenario <= 2;
+        const bool shouldAbort = mutateBeforeAnswer || mutateEarlier;
+        const bool firstSave = scenario == 1 || scenario == 3 || scenario == 4 || scenario == 6;
+        const QByteArray expectedADisk = scenario == 1 || scenario == 3 || scenario == 4 || scenario == 8
+            ? approvedA : originalARight;
+        const QString aTitle = first->title(), bTitle = second->title();
+        QSignalSpy errors(area, &SessionArea::errorReported);
+        QStringList prompts;
+        QPointer<QMessageBox> previous;
+        bool edited = false, independentSave = false, timedOut = false, unexpectedPrompt = false;
+        QElapsedTimer elapsed;
+        elapsed.start();
+        QTimer poll;
+        poll.setInterval(5);
+        QObject::connect(&poll, &QTimer::timeout, &window, [&] {
+            auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (!box) box = window.findChild<QMessageBox *>();
+            if (!box || !box->isVisible()) return;
+            if (elapsed.elapsed() >= 10000) {
+                timedOut = true;
+                box->done(QMessageBox::Cancel);
+                return;
+            }
+            if (box == previous.data()) return;
+            previous = box;
+            const QString question = box->text();
+            int response = QMessageBox::Cancel;
+            if (question.contains(aTitle)) {
+                prompts << QStringLiteral("A");
+                if (mutateBeforeAnswer)
+                    edited = first && first->setText(false, QString::fromUtf8(newA)) && first->isDirty();
+                response = firstSave ? QMessageBox::Save : QMessageBox::Discard;
+            } else if (question.contains(bTitle)) {
+                prompts << QStringLiteral("B");
+                if (mutateEarlier)
+                    edited = first && first->setText(false, QString::fromUtf8(newA)) && first->isDirty();
+                if (scenario == 5) {
+                    first->nextDifference();
+                    auto options = first->comparisonOptions();
+                    options.ignoreCase = !options.ignoreCase;
+                    first->setComparisonOptions(options); // purely changes comparison, not unsaved bytes
+                    first->setStatusText(QStringLiteral("navigation only"));
+                }
+                if (scenario == 8) independentSave = first && first->save();
+                response = scenario == 4 ? QMessageBox::Cancel : QMessageBox::Discard;
+            } else {
+                unexpectedPrompt = true;
+            }
+            if (previous) previous->done(response);
+        });
+        poll.start();
+        const bool closed = window.close(); // actual MainWindow closeEvent and real modal prompts
+        poll.stop();
+        QVERIFY(!timedOut && !unexpectedPrompt);
+        const QStringList expectedPrompts = mutateBeforeAnswer ? QStringList{QStringLiteral("A")}
+            : scenario == 0 ? QStringList{QStringLiteral("B")}
+            : QStringList{QStringLiteral("A"), QStringLiteral("B")};
+        QCOMPARE(prompts, expectedPrompts);
+        if (shouldAbort) {
+            QVERIFY(edited);
+            QVERIFY(!closed && window.isVisible());
+            QCOMPARE(area->sessionCount(), 2);
+            QVERIFY(first && first->isDirty() && first->state() == CompareSession::State::Open);
+            QVERIFY(second && second->isDirty() && second->state() == CompareSession::State::Open);
+            QCOMPARE(first->rightDocument().normalizedText(), QString::fromUtf8(newA));
+            QCOMPARE(errors.count(), 1);
+        } else if (scenario == 4) {
+            QVERIFY(!closed && window.isVisible());
+            QCOMPARE(area->sessionCount(), 2);
+            QVERIFY(first && !first->isDirty() && second && second->isDirty());
+            QCOMPARE(errors.count(), 0);
+        } else {
+            QVERIFY(closed);
+            QCOMPARE(area->sessionCount(), 0);
+            QCOMPARE(errors.count(), 0);
+        }
+        if (scenario == 8) QVERIFY(independentSave);
+        QCOMPARE(readFile(aLeft), originalALeft);
+        QCOMPARE(readFile(aRight), expectedADisk);
+        QCOMPARE(readFile(bLeft), originalBLeft);
+        QCOMPARE(readFile(bRight), originalBRight);
+    }
+
+    void folderMergeCloseApprovalTracksLaterManualDecision()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        Cli::Request request;
+        request.sessionType = QStringLiteral("folder-merge");
+        request.base = directory.filePath(QStringLiteral("base"));
+        request.left = directory.filePath(QStringLiteral("left"));
+        request.right = directory.filePath(QStringLiteral("right"));
+        request.output = directory.filePath(QStringLiteral("output"));
+        const QString file = QStringLiteral("/conflict.txt");
+        for (const QString &path : {request.base, request.left, request.right}) QVERIFY(QDir().mkpath(path));
+        writeFile(request.base + file, "ancestor\n");
+        writeFile(request.left + file, "left\n");
+        writeFile(request.right + file, "right\n");
+        const QString otherLeft = directory.filePath(QStringLiteral("other-left.txt"));
+        const QString otherRight = directory.filePath(QStringLiteral("other-right.txt"));
+        writeFile(otherLeft, "other left\n");
+        writeFile(otherRight, "other right\n");
+
+        MainWindow window;
+        window.show();
+        auto *area = sessions(window);
+        QVERIFY(window.openRequest(request));
+        QPointer<FolderMergeSession> folder = qobject_cast<FolderMergeSession *>(area->currentSession());
+        QVERIFY(folder);
+        QTRY_VERIFY_WITH_TIMEOUT(!folder->isScanning(), 5000);
+        QVERIFY(folder->plan().complete);
+        QVERIFY(folder->setDecision(QStringLiteral("conflict.txt"), FolderMerge::Decision::TakeLeft));
+        QVERIFY(folder->isDirty() && !folder->canSave());
+        QPointer<TextCompareSession> other = qobject_cast<TextCompareSession *>(
+            window.openComparison(QStringLiteral("text"), otherLeft, otherRight));
+        QVERIFY(other && other->setText(false, QStringLiteral("unsaved other\n")));
+
+        QSignalSpy errors(area, &SessionArea::errorReported);
+        bool updated = false;
+        int prompts = 0;
+        area->setClosePrompt([&](CompareSession *session) {
+            ++prompts;
+            if (session == other.data()) {
+                updated = folder && folder->setDecision(QStringLiteral("conflict.txt"), FolderMerge::Decision::TakeRight);
+            }
+            return SessionArea::CloseChoice::Discard;
+        });
+        QVERIFY(!window.close());
+        QVERIFY(updated);
+        QCOMPARE(prompts, 2);
+        QCOMPARE(area->sessionCount(), 2);
+        QVERIFY(folder && folder->isDirty() && other && other->isDirty());
+        QCOMPARE(folder->plan().find(QStringLiteral("conflict.txt"))->decision, FolderMerge::Decision::TakeRight);
+        QCOMPARE(errors.count(), 1);
+        QCOMPARE(readFile(request.base + file), QByteArray("ancestor\n"));
+        QCOMPARE(readFile(request.left + file), QByteArray("left\n"));
+        QCOMPARE(readFile(request.right + file), QByteArray("right\n"));
+        QCOMPARE(readFile(otherLeft), QByteArray("other left\n"));
+        QCOMPARE(readFile(otherRight), QByteArray("other right\n"));
+        QVERIFY(!QFileInfo::exists(request.output));
     }
 
     void homeAvailabilityAndQuickAccessAreReal()

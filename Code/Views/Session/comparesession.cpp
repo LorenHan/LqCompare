@@ -257,6 +257,9 @@ SessionSettings *CompareSession::sessionSettings()
 
 void CompareSession::setDirty(bool dirty)
 {
+    // A second edit to an already dirty session invalidates an earlier close
+    // decision, but must not emit a redundant boolean/UI notification.
+    if (dirty) ++m_dirtyRevision;
     if (m_dirty == dirty) {
         return;
     }
