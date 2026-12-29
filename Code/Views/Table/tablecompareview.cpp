@@ -377,7 +377,7 @@ TableCompareView::TableCompareView(TableCompareSession *session, QWidget *parent
     connect(previous, &QPushButton::clicked, session, &TableCompareSession::previousDifference);
     connect(next, &QPushButton::clicked, session, &TableCompareSession::nextDifference);
     connect(m_differencesOnly, &QCheckBox::toggled, this, &TableCompareView::refreshGrid);
-    connect(m_differenceColumns, &QCheckBox::toggled, this, &TableCompareView::refreshGrid);
+    connect(m_differenceColumns, &QCheckBox::toggled, this, &TableCompareView::refreshColumns);
     m_error = new QLabel(this);
     m_error->setObjectName("tableError");
     m_error->setTextFormat(Qt::PlainText);
@@ -490,7 +490,7 @@ void TableCompareView::refresh()
     refreshGrid();
 }
 
-void TableCompareView::refreshGrid()
+void TableCompareView::refreshColumns()
 {
     const auto &result = m_session->comparison();
     QVector<bool> differentColumns(result.columns.size(), false);
@@ -498,14 +498,39 @@ void TableCompareView::refreshGrid()
         for (int column = 0; column < row.cells.size(); ++column)
             if (differs(row.cells[column])) differentColumns[column] = true;
     for (int side = 0; side < 2; ++side) {
-        // Reset/filter-driven current indexes are not user navigation.
+        // Column visibility alone does not change the result row mapping.
+        // Keep the existing selection (including Ctrl/Shift multi-row ranges).
         const QScopedValueRollback<int> refreshing(m_selectionOrigin, side);
-        m_models[side]->refresh(m_differencesOnly->isChecked());
-        for (int column = 0; column < result.columns.size(); ++column) {
-            m_tables[side]->setColumnHidden(column, m_differenceColumns->isChecked() && !differentColumns[column]);
+        auto *table = m_tables[side];
+        const QModelIndex current = table->currentIndex();
+        for (int column = 0; column < result.columns.size(); ++column)
+            table->setColumnHidden(column, m_differenceColumns->isChecked() && !differentColumns[column]);
+        if (current.isValid() && table->isColumnHidden(current.column())) {
+            const auto *header = table->horizontalHeader();
+            for (int visual = 0; visual < header->count(); ++visual) {
+                const int column = header->logicalIndex(visual);
+                if (column < 0 || table->isColumnHidden(column)) continue;
+                // Changing the current cell must not replace the selected rows.
+                table->selectionModel()->setCurrentIndex(m_models[side]->index(current.row(), column),
+                                                         QItemSelectionModel::NoUpdate);
+                break;
+            }
+            // If every column is hidden, retain the current row/cell for when
+            // columns are shown again. Both Copy actions reject hidden cells.
         }
         updateCopyActions(side);
     }
+}
+
+void TableCompareView::refreshGrid()
+{
+    const auto &result = m_session->comparison();
+    for (int side = 0; side < 2; ++side) {
+        // Reset/filter-driven current indexes are not user navigation.
+        const QScopedValueRollback<int> refreshing(m_selectionOrigin, side);
+        m_models[side]->refresh(m_differencesOnly->isChecked());
+    }
+    refreshColumns();
     m_alignment->setCurrentIndex(static_cast<int>(m_session->comparisonOptions().alignment));
     m_mapping->setCurrentIndex(static_cast<int>(m_session->comparisonOptions().columnMode));
     m_summary->setText(m_session->statusText());

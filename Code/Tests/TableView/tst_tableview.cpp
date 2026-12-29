@@ -21,6 +21,7 @@
 #include <QTextDocumentFragment>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <algorithm>
 #include "tablecomparesession.h"
 #include "tablecompareview.h"
 
@@ -927,6 +928,286 @@ private slots:
         QVERIFY(!session.isDirty() && !session.canSave());
         QCOMPARE(readFile(leftPath), leftBytes);
         QCOMPARE(readFile(rightPath), rightBytes);
+    }
+
+    void columnVisibilityPreservesSelectedRows_data()
+    {
+        QTest::addColumn<bool>("leftSide");
+        QTest::addColumn<bool>("filterRows");
+        QTest::addColumn<bool>("shiftRange");
+        QTest::newRow("left-ctrl-current-column-hidden") << true << false << false;
+        QTest::newRow("right-shift-current-column-visible") << false << false << true;
+        QTest::newRow("left-filtered-ctrl") << true << true << false;
+        QTest::newRow("right-filtered-shift") << false << true << true;
+    }
+
+    void columnVisibilityPreservesSelectedRows()
+    {
+        QFETCH(bool, leftSide);
+        QFETCH(bool, filterRows);
+        QFETCH(bool, shiftRange);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString leftPath = directory.filePath("left.csv"), rightPath = directory.filePath("right.csv");
+        const QByteArray leftBytes = "id,name,constant,value\n"
+            "1,left-one,same,L1\n2,equal-two,same,E2\n3,left-three,same,L3\n"
+            "4,equal-four,same,E4\n5,left-five,same,L5\n";
+        const QByteArray rightBytes = "value,id,constant,name\n"
+            "R1,1,same,right-one\nE2,2,same,equal-two\nR3,3,same,right-three\n"
+            "E4,4,same,equal-four\nR5,5,same,right-five\n";
+        writeFile(leftPath, leftBytes);
+        writeFile(rightPath, rightBytes);
+        TableCompareSession session(leftPath, rightPath);
+        QVERIFY(session.open());
+        auto options = session.comparisonOptions();
+        options.columnMode = Table::ColumnMappingMode::AutoName;
+        options.alignment = Table::RowAlignment::Position;
+        QVERIFY(session.setComparisonOptions(options));
+        QCOMPARE(session.comparison().differences, QVector<int>({0, 2, 4}));
+        QCOMPARE(session.comparison().columns.size(), 4);
+        QCOMPARE(session.comparison().columns[0].right, 1);
+        QCOMPARE(session.comparison().columns[1].right, 3);
+        QCOMPARE(session.comparison().columns[2].right, 2);
+        QCOMPARE(session.comparison().columns[3].right, 0);
+
+        QScopedPointer<QWidget> widget(session.createWidget());
+        auto *active = widget->findChild<QTableView *>(leftSide ? "leftTable" : "rightTable");
+        auto *other = widget->findChild<QTableView *>(leftSide ? "rightTable" : "leftTable");
+        auto *cols = widget->findChild<QCheckBox *>("differenceColumnsOnly");
+        auto *rows = widget->findChild<QCheckBox *>("differenceOnly");
+        auto *previous = button(widget.data(), "Previous difference");
+        QVERIFY(active && other && cols && rows && previous);
+        auto *model = qobject_cast<TableGridModel *>(active->model());
+        auto *otherModel = qobject_cast<TableGridModel *>(other->model());
+        QVERIFY(model && otherModel);
+        auto *copyCell = active->findChild<QAction *>("tableCopyCell");
+        auto *copyRows = active->findChild<QAction *>("tableCopyRows");
+        QVERIFY(copyCell && copyRows);
+        widget->resize(1550, 720);
+        widget->show();
+        widget->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        if (filterRows) QTest::mouseClick(rows, Qt::LeftButton);
+        QCOMPARE(rows->isChecked(), filterRows);
+        QCOMPARE(model->rowCount(), filterRows ? 3 : 5);
+        QVERIFY(!cols->isChecked());
+        const int startingColumn = shiftRange ? 3 : 0;
+        auto click = [&](int row, Qt::KeyboardModifiers modifiers) {
+            const QPoint pos = active->visualRect(model->index(row, startingColumn)).center();
+            if (!active->viewport()->rect().contains(pos)) return false;
+            QTest::mouseClick(active->viewport(), Qt::LeftButton, modifiers, pos);
+            return active->currentIndex().row() == row;
+        };
+        QVERIFY(click(0, Qt::NoModifier));
+        QTRY_VERIFY(active->hasFocus());
+        if (shiftRange) {
+            QTest::keyClick(active, Qt::Key_Down, Qt::ShiftModifier);
+            QTest::keyClick(active, Qt::Key_Down, Qt::ShiftModifier);
+        } else {
+            QVERIFY(click(2, Qt::ControlModifier));
+        }
+        const auto selected = [](QTableView *table) {
+            QVector<int> result;
+            const auto *grid = qobject_cast<TableGridModel *>(table->model());
+            for (const QModelIndex &index : table->selectionModel()->selectedRows()) {
+                result.append(grid->resultRow(index.row()));
+            }
+            std::sort(result.begin(), result.end());
+            return result;
+        };
+        const QVector<int> expected = filterRows
+            ? (shiftRange ? QVector<int>{0, 2, 4} : QVector<int>{0, 4})
+            : (shiftRange ? QVector<int>{0, 1, 2} : QVector<int>{0, 2});
+        QCOMPARE(selected(active), expected);
+        QCOMPARE(active->currentIndex().column(), startingColumn);
+        QCOMPARE(model->resultRow(active->currentIndex().row()), expected.last());
+        const auto otherSelection = selected(other);
+        const int otherResultRow = otherModel->resultRow(other->currentIndex().row());
+        const int originalOtherCol = other->currentIndex().column();
+        const int currentDifference = session.currentDifference();
+        QCOMPARE(currentDifference, filterRows ? 2 : 1);
+        const int expectedColumn = shiftRange ? 3 : 1;
+
+        QSignalSpy resetActive(model, &QAbstractItemModel::modelReset);
+        QSignalSpy resetOther(otherModel, &QAbstractItemModel::modelReset);
+        QSignalSpy navigation(&session, &TableCompareSession::currentDifferenceChanged);
+        QSignalSpy recompare(&session, &TableCompareSession::comparisonChanged);
+        auto *clipboard = QApplication::clipboard();
+        const QString originalClipboard = clipboard->text();
+        const auto tsv = [&](bool onlyDifferences) {
+            QStringList records;
+            const QStringList leftNames{"left-one", "equal-two", "left-three", "equal-four", "left-five"};
+            const QStringList rightNames{"right-one", "equal-two", "right-three", "equal-four", "right-five"};
+            const QStringList leftValues{"L1", "E2", "L3", "E4", "L5"};
+            const QStringList rightValues{"R1", "E2", "R3", "E4", "R5"};
+            for (int resultRow : expected) {
+                const QString name = (leftSide ? leftNames : rightNames).at(resultRow);
+                const QString value = (leftSide ? leftValues : rightValues).at(resultRow);
+                records.append(onlyDifferences ? QStringList{name, value}.join(QLatin1Char('\t'))
+                    : QStringList{QString::number(resultRow + 1), name, "same", value}.join(QLatin1Char('\t')));
+            }
+            return records.join(QLatin1Char('\n'));
+        };
+        const auto copy = [&]() {
+            clipboard->setText(QStringLiteral("before table copy"));
+            active->setFocus(Qt::OtherFocusReason);
+            QTest::keySequence(active, QKeySequence::Copy);
+            const QString copied = clipboard->text();
+            clipboard->setText(originalClipboard);
+            return copied;
+        };
+
+        QTest::mouseClick(cols, Qt::LeftButton);
+        QTRY_VERIFY(cols->isChecked());
+        for (auto *table : {active, other}) {
+            QVERIFY(table->isColumnHidden(0) && !table->isColumnHidden(1));
+            QVERIFY(table->isColumnHidden(2) && !table->isColumnHidden(3));
+        }
+        // Capture the real symptomatic copy before asserting the selection.
+        const QString copied = copy();
+        qInfo() << "column-only filter selected" << selected(active) << "expected" << expected
+                << "model resets" << resetActive.count() << resetOther.count()
+                << "actual TSV" << copied << "expected TSV" << tsv(true);
+        QCOMPARE(copied, tsv(true));
+        QCOMPARE(selected(active), expected);
+        QCOMPARE(selected(other), otherSelection);
+        QCOMPARE(model->resultRow(active->currentIndex().row()), expected.last());
+        QCOMPARE(active->currentIndex().column(), expectedColumn);
+        QCOMPARE(otherModel->resultRow(other->currentIndex().row()), otherResultRow);
+        QCOMPARE(other->currentIndex().column(),
+                 (originalOtherCol == 0 || originalOtherCol == 2) ? 1 : originalOtherCol);
+        QCOMPARE(session.currentDifference(), currentDifference);
+        QVERIFY(copyCell->isEnabled() && copyRows->isEnabled());
+        const QString currentText = active->currentIndex().data(Qt::EditRole).toString();
+        clipboard->setText(QStringLiteral("before current cell"));
+        copyCell->trigger();
+        const QString copiedCell = clipboard->text();
+        clipboard->setText(originalClipboard);
+        QCOMPARE(copiedCell, currentText);
+
+        QTest::mouseClick(cols, Qt::LeftButton);
+        QTRY_VERIFY(!cols->isChecked());
+        for (auto *table : {active, other})
+            for (int c = 0; c < 4; ++c) QVERIFY(!table->isColumnHidden(c));
+        QCOMPARE(selected(active), expected);
+        QCOMPARE(selected(other), otherSelection);
+        QCOMPARE(model->resultRow(active->currentIndex().row()), expected.last());
+        QCOMPARE(active->currentIndex().column(), expectedColumn);
+        QCOMPARE(copy(), tsv(false));
+        QCOMPARE(resetActive.count(), 0);
+        QCOMPARE(resetOther.count(), 0);
+        QCOMPARE(navigation.count(), 0);
+        QCOMPARE(recompare.count(), 0);
+
+        // A later explicit difference command still performs its ordinary
+        // single-row navigation, instead of being frozen by the display filter.
+        QVERIFY(previous->isEnabled());
+        QTest::mouseClick(previous, Qt::LeftButton);
+        QCOMPARE(session.currentDifference(), currentDifference - 1);
+        const int previousRow = session.comparison().differences.at(currentDifference - 1);
+        QCOMPARE(selected(active), QVector<int>{previousRow});
+        QCOMPARE(selected(other), QVector<int>{previousRow});
+        QCOMPARE(navigation.count(), 1);
+        QVERIFY(!session.isDirty() && !session.canSave());
+        QCOMPARE(readFile(leftPath), leftBytes);
+        QCOMPARE(readFile(rightPath), rightBytes);
+    }
+
+    void allDifferenceColumnsHiddenPreserveSelection_data()
+    {
+        QTest::addColumn<bool>("selectRows");
+        QTest::newRow("selected-rows") << true;
+        QTest::newRow("no-selection") << false;
+    }
+
+    void allDifferenceColumnsHiddenPreserveSelection()
+    {
+        QFETCH(bool, selectRows);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString left = directory.filePath("left.csv"), right = directory.filePath("right.csv");
+        const QByteArray bytes = "id,name,constant,value\n1,one,same,A\n2,two,same,B\n3,three,same,C\n4,four,same,D\n";
+        writeFile(left, bytes); writeFile(right, bytes);
+        TableCompareSession session(left, right);
+        QVERIFY(session.open());
+        QVERIFY(session.comparison().differences.isEmpty());
+        QCOMPARE(session.currentDifference(), -1);
+        QScopedPointer<QWidget> widget(session.createWidget());
+        auto *table = widget->findChild<QTableView *>("leftTable");
+        auto *other = widget->findChild<QTableView *>("rightTable");
+        auto *cols = widget->findChild<QCheckBox *>("differenceColumnsOnly");
+        QVERIFY(table && other && cols);
+        auto *copyCell = table->findChild<QAction *>("tableCopyCell");
+        auto *copyRows = table->findChild<QAction *>("tableCopyRows");
+        QVERIFY(copyCell && copyRows);
+        widget->resize(1550, 720); widget->show(); widget->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        if (selectRows) {
+            const auto first = table->model()->index(0, 2), last = table->model()->index(2, 2);
+            QVERIFY(table->viewport()->rect().contains(table->visualRect(first).center()));
+            QVERIFY(table->viewport()->rect().contains(table->visualRect(last).center()));
+            QTest::mouseClick(table->viewport(), Qt::LeftButton, Qt::NoModifier, table->visualRect(first).center());
+            QTest::mouseClick(table->viewport(), Qt::LeftButton, Qt::ControlModifier, table->visualRect(last).center());
+            QCOMPARE(table->currentIndex(), last);
+        }
+        const auto selected = [table] {
+            QVector<int> result;
+            for (const auto &row : table->selectionModel()->selectedRows()) result.append(row.row());
+            std::sort(result.begin(), result.end());
+            return result;
+        };
+        const QVector<int> expected = selectRows ? QVector<int>{0, 2} : QVector<int>{};
+        QCOMPARE(selected(), expected);
+        // Compare row/column rather than persisting a QModelIndex across a
+        // potential regression-caused model reset.
+        const int oldRow = table->currentIndex().row(), oldColumn = table->currentIndex().column();
+        QSignalSpy reset(table->model(), &QAbstractItemModel::modelReset);
+        QSignalSpy resetOther(other->model(), &QAbstractItemModel::modelReset);
+        QSignalSpy navigation(&session, &TableCompareSession::currentDifferenceChanged);
+        QSignalSpy recompare(&session, &TableCompareSession::comparisonChanged);
+        auto *clipboard = QApplication::clipboard();
+        const QString originalClipboard = clipboard->text();
+
+        QTest::mouseClick(cols, Qt::LeftButton);
+        QTRY_VERIFY(cols->isChecked());
+        for (auto *grid : {table, other})
+            for (int c = 0; c < grid->model()->columnCount(); ++c) QVERIFY(grid->isColumnHidden(c));
+        QVERIFY(!copyCell->isEnabled() && !copyRows->isEnabled());
+        clipboard->setText(QStringLiteral("no visible columns"));
+        table->setFocus(Qt::OtherFocusReason);
+        QTest::keySequence(table, QKeySequence::Copy);
+        const QString notCopied = clipboard->text();
+        clipboard->setText(originalClipboard);
+        QCOMPARE(notCopied, QStringLiteral("no visible columns"));
+        qInfo() << "all columns hidden selected" << selected() << "expected" << expected
+                << "current" << table->currentIndex().row() << table->currentIndex().column();
+        QCOMPARE(selected(), expected);
+        if (selectRows) {
+            QCOMPARE(table->currentIndex().row(), oldRow);
+            QCOMPARE(table->currentIndex().column(), oldColumn);
+        }
+        QTest::mouseClick(cols, Qt::LeftButton);
+        QTRY_VERIFY(!cols->isChecked());
+        QCOMPARE(selected(), expected);
+        for (int c = 0; c < table->model()->columnCount(); ++c) QVERIFY(!table->isColumnHidden(c));
+        if (selectRows) {
+            QCOMPARE(table->currentIndex().row(), oldRow);
+            QCOMPARE(table->currentIndex().column(), oldColumn);
+            QVERIFY(copyCell->isEnabled() && copyRows->isEnabled());
+            clipboard->setText(QStringLiteral("before restored copy"));
+            table->setFocus(Qt::OtherFocusReason);
+            QTest::keySequence(table, QKeySequence::Copy);
+            const QString copied = clipboard->text();
+            clipboard->setText(originalClipboard);
+            QCOMPARE(copied, QStringLiteral("1\tone\tsame\tA\n3\tthree\tsame\tC"));
+        }
+        QCOMPARE(reset.count(), 0);
+        QCOMPARE(resetOther.count(), 0);
+        QCOMPARE(navigation.count(), 0);
+        QCOMPARE(recompare.count(), 0);
+        QVERIFY(!session.isDirty() && !session.canSave());
+        QCOMPARE(readFile(left), bytes);
+        QCOMPARE(readFile(right), bytes);
     }
 
     void gridCopyRowsPreservesSourceTextAndMappedColumns_data()
