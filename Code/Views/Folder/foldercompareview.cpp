@@ -1,6 +1,7 @@
 #include "foldercompareview.h"
 #include "entrystatus.h"
 #include "maskfilter.h"
+#include "pathname.h"
 
 #include <QAbstractItemModel>
 #include <QApplication>
@@ -50,6 +51,20 @@ namespace {
 bool usesDarkPalette()
 {
     return QApplication::palette().color(QPalette::Base).lightness() < 128;
+}
+
+QString statusDisplayPath(const QString &path)
+{
+    QStringList components = path.split(QLatin1Char('/'));
+    for (QString &component : components) {
+        // Use the same display-only spelling as report export. Preserve
+        // component-edge spaces, and reserve escapes/markers so a literal
+        // backslash or middle dot cannot impersonate a raw byte or space.
+        component.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
+        component.replace(QChar(0x00b7), QStringLiteral("\\u00B7"));
+        component = Files::PathName::forDisplay(component);
+    }
+    return components.join(QLatin1Char('/'));
 }
 
 QString timeDifferenceText(const Folder::TimeDifference &difference)
@@ -1144,8 +1159,14 @@ void FolderCompareView::showStatusReason(const QModelIndex &index)
     // 连点两次右键不留一叠窗口。
     if (auto *previous = findChild<QMessageBox *>(QStringLiteral("folderStatusReasonBox")))
         previous->deleteLater();
-    auto *box = new QMessageBox(QMessageBox::NoIcon, tr("为什么是这个状态：%1").arg(entry->relativePath),
-                                statusExplanation(index), QMessageBox::Close, this);
+    // Native message boxes (notably macOS) may omit the window title.
+    // Keep the selected path in the actual message, and set plain text
+    // before supplying any filename or explanation that might resemble HTML.
+    auto *box = new QMessageBox(QMessageBox::NoIcon, tr("为什么是这个状态"),
+                                QString(), QMessageBox::Close, this);
+    box->setTextFormat(Qt::PlainText);
+    box->setText(tr("相对路径：%1\n\n%2")
+                     .arg(statusDisplayPath(entry->relativePath), statusExplanation(index)));
     box->setObjectName(QStringLiteral("folderStatusReasonBox"));
     // 刻意不用 exec()：模态对话框会在这里开一个嵌套事件循环，
     // 右键之后视图只能靠人去点掉——离屏测试与自动化会一起卡在这一行。

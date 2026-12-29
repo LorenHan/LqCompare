@@ -181,6 +181,11 @@ public:
     QString platformName() const override { return native->platformName(); }
 };
 
+QString statusReasonBody(const QString &displayPath, const QString &reason)
+{
+    return QStringLiteral("相对路径：%1\n\n%2").arg(displayPath, reason);
+}
+
 QModelIndex indexNamed(QAbstractItemModel *model, const QString &name, const QModelIndex &parent = {})
 {
     for (int row = 0; row < model->rowCount(parent); ++row) {
@@ -2326,7 +2331,8 @@ private slots:
             auto *box = view->findChild<QMessageBox *>(QStringLiteral("folderStatusReasonBox"));
             QVERIFY(box);
             QVERIFY(!box->isModal());
-            QVERIFY(box->text().contains(Folder::statusLabel(entry->status)));
+            QCOMPARE(box->text(), statusReasonBody(fileName, reason));
+            QCOMPARE(box->textFormat(), Qt::PlainText);
             box->close();
             box->deleteLater();
             // 逐个删干净再进下一轮：`findChild` 返回第一个同名对象，
@@ -2393,8 +2399,8 @@ private slots:
         QVERIFY(enabled);
         auto *box = view->findChild<QMessageBox *>(QStringLiteral("folderStatusReasonBox"));
         QVERIFY(box);
-        QVERIFY2(box->windowTitle().contains(name), qPrintable(box->windowTitle()));
-        QCOMPARE(box->text(), view->statusExplanation(indexNamed(model, name)));
+        QCOMPARE(box->text(), statusReasonBody(name, view->statusExplanation(indexNamed(model, name))));
+        QCOMPARE(box->textFormat(), Qt::PlainText);
         box->close();
         QCOMPARE(finished.count(), 1);
     }
@@ -2473,9 +2479,124 @@ private slots:
         freshAction->trigger();
         auto *box = view->findChild<QMessageBox *>(QStringLiteral("folderStatusReasonBox"));
         QVERIFY(box);
-        QVERIFY(box->windowTitle().contains(QStringLiteral("other.txt")));
-        QCOMPARE(box->text(), view->statusExplanation(stillVisible));
+        QCOMPARE(box->text(), statusReasonBody(QStringLiteral("other.txt"), view->statusExplanation(stillVisible)));
+        QCOMPARE(box->textFormat(), Qt::PlainText);
         box->close();
+    }
+
+    void statusReasonDisplaysExactRelativePathInPlainBody_data()
+    {
+        QTest::addColumn<QString>("relative");
+        QTest::addColumn<QString>("display");
+        QTest::newRow("portable-unicode-literal-entity-and-arg")
+            << QStringLiteral("资料/%1 &amp; \U0001f680 %2.txt")
+            << QStringLiteral("资料/%1 &amp; \U0001f680 %2.txt");
+        QTest::newRow("portable-literal-middle-dot")
+            << QStringLiteral("资料/·file.txt")
+            << QStringLiteral("资料/\\u00B7file.txt");
+#ifndef Q_OS_WIN
+        // These are genuine POSIX names, not valid Windows filenames.
+        QTest::newRow("markup-and-component-edge-spaces")
+            << QStringLiteral(" dir / <img src=x>.txt ")
+            << QStringLiteral("·dir·/·<img src=x>.txt·");
+        QTest::newRow("line-and-tab-in-name")
+            << QStringLiteral("dir/line\n\tfile.txt")
+            << QStringLiteral("dir/line\\n\\tfile.txt");
+        QTest::newRow("literal-escape-spelling")
+            << QStringLiteral("dir/line\\n\\tfile.txt")
+            << QStringLiteral("dir/line\\\\n\\\\tfile.txt");
+#endif
+    }
+
+    void statusReasonDisplaysExactRelativePathInPlainBody()
+    {
+        QFETCH(QString, relative);
+        QFETCH(QString, display);
+        Pair pair;
+        const QString leftPath = pair.left + QLatin1Char('/') + relative;
+        const QString rightPath = pair.right + QLatin1Char('/') + relative;
+        QVERIFY(writeFile(leftPath, "left"));
+        QVERIFY(writeFile(rightPath, "rght"));
+        FolderCompareSession session(pair.left, pair.right);
+        std::unique_ptr<QWidget> widget(session.createWidget());
+        QSignalSpy finished(&session, &FolderCompareSession::scanFinished);
+        QVERIFY(session.open());
+        QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 5000);
+        const auto *entry = findEntry(session.result(), relative);
+        QVERIFY(entry);
+        auto *view = session.view();
+        const QString leaf = relative.mid(relative.lastIndexOf(QLatin1Char('/')) + 1);
+        const QModelIndex index = indexNamed(view->leftTree()->model(), leaf);
+        QVERIFY(index.isValid());
+        std::unique_ptr<QMenu> menu(view->createStatusMenu(index));
+        auto *action = menu->findChild<QAction *>(QStringLiteral("folderWhyStatusAction"));
+        QVERIFY(action && action->isEnabled());
+        action->trigger();
+        auto *box = view->findChild<QMessageBox *>(QStringLiteral("folderStatusReasonBox"));
+        QVERIFY(box && !box->isModal());
+        // Native macOS message boxes do not reliably display a window title.
+        // The actual visible message must identify the exact relative path.
+        QCOMPARE(box->text(), statusReasonBody(display, view->statusExplanation(index)));
+        QCOMPARE(box->textFormat(), Qt::PlainText);
+        QFile left(leftPath), right(rightPath);
+        QVERIFY(left.open(QIODevice::ReadOnly));
+        QVERIFY(right.open(QIODevice::ReadOnly));
+        QCOMPARE(left.readAll(), QByteArray("left"));
+        QCOMPARE(right.readAll(), QByteArray("rght"));
+        box->close();
+    }
+
+    void statusReasonDistinguishesRawBytesFromLiteralEscapes()
+    {
+        // Raw byte names are normally produced by POSIX enumeration. Use the
+        // lossless surrogate representation here so the display contract is
+        // also tested on filesystems which cannot create such a filename.
+        const QStringList names{
+            QStringLiteral("raw") + QChar(0xdcff) + QStringLiteral(".txt"),
+            QStringLiteral("raw") + QChar(0xdcfe) + QStringLiteral(".txt"),
+            QStringLiteral("raw\\xFF.txt"),
+            QStringLiteral(" file.txt"),
+            QStringLiteral("·file.txt"),
+        };
+        const QStringList displayed{
+            QStringLiteral("raw\\xFF.txt"),
+            QStringLiteral("raw\\xFE.txt"),
+            QStringLiteral("raw\\\\xFF.txt"),
+            QStringLiteral("·file.txt"),
+            QStringLiteral("\\u00B7file.txt"),
+        };
+        Folder::Result result;
+        for (const auto &name : names) {
+            Folder::Entry entry;
+            entry.relativePath = entry.left.info.name = entry.right.info.name = name;
+            entry.left.kind = entry.right.kind = Folder::Kind::File;
+            entry.left.info.exists = entry.right.info.exists = true;
+            entry.status = Folder::Status::Different;
+            entry.contentEvidence = Folder::ContentEvidence::ByteDifferent;
+            result.entries.append(entry);
+        }
+        FolderCompareView view;
+        view.setResult(result);
+        QSet<QString> seen;
+        for (int i = 0; i < names.size(); ++i) {
+            const QModelIndex index = indexNamed(view.leftTree()->model(), names[i]);
+            QVERIFY(index.isValid());
+            std::unique_ptr<QMenu> menu(view.createStatusMenu(index));
+            auto *action = menu->findChild<QAction *>(QStringLiteral("folderWhyStatusAction"));
+            QVERIFY(action && action->isEnabled());
+            action->trigger();
+            auto *box = view.findChild<QMessageBox *>(QStringLiteral("folderStatusReasonBox"));
+            QVERIFY(box);
+            const QString body = box->text();
+            QCOMPARE(body, statusReasonBody(displayed[i], view.statusExplanation(index)));
+            QCOMPARE(box->textFormat(), Qt::PlainText);
+            QVERIFY(!seen.contains(body.section(QLatin1Char('\n'), 0, 0)));
+            seen.insert(body.section(QLatin1Char('\n'), 0, 0));
+            box->close();
+            box->deleteLater();
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        }
+        QCOMPARE(seen.size(), names.size());
     }
 
     // DIR-011 第 1 条的消费点守卫。状态整数要经「模型角色 → 下拉数据 → 筛选」三跳，
