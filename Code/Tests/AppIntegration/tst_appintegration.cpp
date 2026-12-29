@@ -3168,6 +3168,228 @@ private slots:
         QCOMPARE(readFile(leftPath),leftBytes); QCOMPARE(readFile(rightPath),rightBytes);
     }
 
+    void tableClipboardReportCommunicatesAppliedScope_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::newRow("all-differences-not-selection") << 0;
+        QTest::newRow("zero-under-tolerance-not-identical") << 1;
+        QTest::newRow("pending-parse-format-then-applied") << 2;
+        QTest::newRow("pending-source-path-then-applied") << 3;
+    }
+
+    void tableClipboardReportCommunicatesAppliedScope()
+    {
+        QFETCH(int,mode);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto lp=directory.filePath("left.csv"),rp=directory.filePath("right.csv");
+        const auto replacement=directory.filePath("other-left.csv");
+        const QByteArray lb("id,reading\r\nA,10.00\r\nB,20.00\r\nC,30.00\r\n");
+        const QByteArray rb=mode==0
+            ? QByteArray("id,reading\r\nA,11.00\r\nB,22.00\r\nC,30.00\r\n")
+            : QByteArray("id,reading\r\nA,10.04\r\nB,20.00\r\nC,30.00\r\n");
+        const QByteArray replacementBytes("id,reading\r\nA,50.00\r\nB,20.00\r\nC,30.00\r\n");
+        QVERIFY(lb!=rb); // Even a zero semantic result has different raw bytes.
+        writeFile(lp,lb); writeFile(rp,rb); writeFile(replacement,replacementBytes);
+        MainWindow window;
+        window.resize(1320,820); window.show(); window.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&window));
+        QVERIFY(window.openPaths({lp,rp},QStringLiteral("table")));
+        auto *table=qobject_cast<TableCompareSession *>(sessions(window)->currentSession());
+        QVERIFY(table && table->widget());
+        Table::CompareOptions options;
+        options.columnMode=Table::ColumnMappingMode::Explicit;
+        options.alignment=Table::RowAlignment::Position;
+        options.columns={{0,0,Table::ColumnRole::Compare},{1,1,Table::ColumnRole::Compare,true,0.1}};
+        QString error;
+        QVERIFY2(table->setComparisonOptions(options,&error),qPrintable(error));
+        QVERIFY(table->comparison().ok());
+        QCOMPARE(table->comparison().differences.size(),mode==0?2:0);
+        const QString id=QStringLiteral("report.clipboard");
+        auto &commands=CommandRegistry::instance();
+        QVERIFY(commands.find(id)&&commands.find(id)->enabled);
+        QAction *action=nullptr;
+        for(auto *candidate:window.findChildren<QAction *>())
+            if(candidate->property("commandId").toString()==id
+               && candidate->objectName()==QStringLiteral("cmd_")+id) { action=candidate; break; }
+        QVERIFY(action && action->isEnabled());
+        const QString tooltip=action->toolTip();
+        const QString registryDescription=commands.find(id)->description;
+        auto *left=table->widget()->findChild<QTableView *>("leftTable");
+        auto *rows=table->widget()->findChild<QCheckBox *>("differenceOnly");
+        auto *cols=table->widget()->findChild<QCheckBox *>("differenceColumnsOnly");
+        auto *pathEdit=table->widget()->findChild<QLineEdit *>("leftTablePath");
+        QVERIFY(left && rows && cols && pathEdit);
+        if(mode==0) {
+            QTest::mouseClick(rows,Qt::LeftButton,Qt::NoModifier,QPoint(6,rows->height()/2));
+            QTest::mouseClick(cols,Qt::LeftButton,Qt::NoModifier,QPoint(6,cols->height()/2));
+            QTRY_VERIFY(rows->isChecked()&&cols->isChecked());
+            QCOMPARE(left->model()->rowCount(),2);
+            table->firstDifference(); left->setFocus(); QTRY_VERIFY(left->hasFocus());
+            QTest::keyClick(left,Qt::Key_Down);
+            QCOMPARE(left->selectionModel()->selectedRows().size(),1);
+            QCOMPARE(table->currentDifference(),1);
+        }
+        auto *clipboard=QApplication::clipboard();
+        struct RestoreClipboard { QClipboard *cb; QString old; ~RestoreClipboard(){ cb->setText(old); } };
+        const RestoreClipboard restore{clipboard,clipboard->text()};
+        struct Observation { QString csv; QString status; bool exact=false; int differences=0; };
+        const auto copy=[&]() {
+            QString expected,reason;
+            if(!Table::differenceReportCsv(table->leftDocument(),table->rightDocument(),
+                                           table->comparison(),&expected,&reason)) {
+                qWarning()<<"report fixture render failed"<<reason;
+                return Observation{};
+            }
+            clipboard->setText(QStringLiteral("scope-report-sentinel"));
+            action->trigger();
+            Observation result{clipboard->text(),window.statusBar()->currentMessage(),
+                               clipboard->text()==expected,table->comparison().differences.size()};
+            qInfo()<<"actual report scope status"<<result.status
+                   <<"semantic differences"<<result.differences<<"exact CSV"<<result.exact;
+            return result;
+        };
+        const auto selection=left->selectionModel()->selectedIndexes();
+        const int difference=table->currentDifference();
+        QVector<Observation> observations;
+        const auto initial=copy();
+        QVERIFY(initial.exact && initial.csv!=QStringLiteral("scope-report-sentinel"));
+        observations.append(initial);
+        QCOMPARE(left->selectionModel()->selectedIndexes(),selection);
+        QCOMPARE(table->currentDifference(),difference);
+        Table::Document parsed;
+        Table::ParseOptions parse; parse.delimiter=QStringLiteral(",");
+        QVERIFY2(Table::Document::parse(initial.csv.toUtf8(),&parsed,&error,parse),qPrintable(error));
+        QCOMPARE(parsed.headers.size(),14);
+        if(mode==0) {
+            // Both semantic changes are present although the active grid
+            // selects only the second displayed row.
+            QCOMPARE(parsed.rows.size(),2);
+            QCOMPARE(parsed.rows.at(0).at(3),QStringLiteral("1"));
+            QCOMPARE(parsed.rows.at(1).at(3),QStringLiteral("2"));
+        } else {
+            QVERIFY(parsed.rows.isEmpty());
+            QCOMPARE(initial.differences,0);
+        }
+
+        if(mode==2) {
+            // Find the actual top/left-source header checkbox by the layout
+            // position of the two native format fields, not private members.
+            QCheckBox *header=nullptr;
+            for(auto *candidate:table->widget()->findChildren<QCheckBox *>()) {
+                if(candidate->text()!=QStringLiteral("First row is header")) continue;
+                if(!header||candidate->mapTo(table->widget(),QPoint()).y()
+                           <header->mapTo(table->widget(),QPoint()).y()) header=candidate;
+            }
+            QPushButton *apply=nullptr;
+            for(auto *candidate:table->widget()->findChildren<QPushButton *>())
+                if(candidate->text()==QStringLiteral("Apply formats")) { apply=candidate; break; }
+            QVERIFY(header && apply && header->isChecked());
+            QTest::mouseClick(header,Qt::LeftButton,Qt::NoModifier,QPoint(6,header->height()/2));
+            QTRY_VERIFY(!header->isChecked());
+            QVERIFY(table->parseOptions(true).firstRowHeader);
+            const auto pending=copy();
+            QVERIFY(pending.exact);
+            QCOMPARE(pending.csv,initial.csv);
+            QCOMPARE(pending.differences,0);
+            QVERIFY(!header->isChecked() && table->parseOptions(true).firstRowHeader);
+            observations.append(pending);
+            QTest::mouseClick(apply,Qt::LeftButton);
+            QTRY_VERIFY(!table->parseOptions(true).firstRowHeader);
+            QVERIFY(table->comparison().ok()&&table->comparison().differences.size()>0);
+            const auto applied=copy();
+            QVERIFY(applied.exact && applied.csv!=initial.csv && applied.differences>0);
+            observations.append(applied);
+        } else if(mode==3) {
+            // A real draft path edit is not the applied table source until
+            // the user submits Compare paths.
+            pathEdit->setFocus(); QTRY_VERIFY(pathEdit->hasFocus());
+            clipboard->setText(replacement);
+            QTest::keySequence(pathEdit,QKeySequence::SelectAll);
+            QTest::keySequence(pathEdit,QKeySequence::Paste);
+            QCOMPARE(pathEdit->text(),replacement);
+            QCOMPARE(table->leftPath(),lp);
+            const auto pending=copy();
+            QVERIFY(pending.exact);
+            QCOMPARE(pending.csv,initial.csv);
+            QCOMPARE(pending.differences,0);
+            QCOMPARE(pathEdit->text(),replacement);
+            QCOMPARE(table->leftPath(),lp);
+            observations.append(pending);
+            QPushButton *compare=nullptr;
+            for(auto *candidate:table->widget()->findChildren<QPushButton *>())
+                if(candidate->text()==QStringLiteral("Compare paths")) { compare=candidate; break; }
+            QVERIFY(compare);
+            QTest::mouseClick(compare,Qt::LeftButton);
+            QTRY_COMPARE(table->leftPath(),replacement);
+            QVERIFY(table->comparison().ok()&&table->comparison().differences.size()>0);
+            const auto applied=copy();
+            QVERIFY(applied.exact && applied.csv!=initial.csv && applied.differences>0);
+            observations.append(applied);
+        }
+
+        QVERIFY(!table->isDirty()&&!table->canSave());
+        QCOMPARE(readFile(lp),lb); QCOMPARE(readFile(rp),rb); QCOMPARE(readFile(replacement),replacementBytes);
+
+        // Check the user-visible explanation only after proving the actual
+        // clipboard payload and pending/applied behavior. The old report
+        // already generates the right CSV; its misleading/sparse feedback
+        // must fail these scope assertions, not a fabricated report error.
+        const auto describesScope=[](const QString &message) {
+            return message.contains(QStringLiteral("all semantic differences"),Qt::CaseInsensitive)
+                && message.contains(QStringLiteral("applied rules"),Qt::CaseInsensitive)
+                && message.contains(QStringLiteral("selection"),Qt::CaseInsensitive)
+                && message.contains(QStringLiteral("filter"),Qt::CaseInsensitive);
+        };
+        for(const auto &observation:observations) {
+            QVERIFY(observation.status.contains(QStringLiteral("CSV"),Qt::CaseInsensitive));
+            QVERIFY(observation.status.contains(QStringLiteral("text:")));
+            if(observation.differences==0) {
+                QVERIFY2(observation.status.contains(QStringLiteral("no differences under applied rules"),
+                                                      Qt::CaseInsensitive),qPrintable(observation.status));
+                QVERIFY(!observation.status.contains(QStringLiteral("identical"),Qt::CaseInsensitive));
+            } else {
+                QVERIFY2(describesScope(observation.status),qPrintable(observation.status));
+                QVERIFY(observation.status.contains(QString::number(observation.differences)));
+            }
+        }
+        QVERIFY2(describesScope(registryDescription),qPrintable(registryDescription));
+        QVERIFY2(describesScope(tooltip),qPrintable(tooltip));
+    }
+
+    void clipboardReportTextAndFolderMessagesStayGeneric()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto lp=directory.filePath("left.txt"),rp=directory.filePath("right.txt");
+        writeFile(lp,"old value\n"); writeFile(rp,"new value\n");
+        const auto ld=directory.filePath("left-folder"),rd=directory.filePath("right-folder");
+        QVERIFY(QDir().mkpath(ld)&&QDir().mkpath(rd));
+        writeFile(ld+"/item.txt","old file\n"); writeFile(rd+"/item.txt","new file longer\n");
+        MainWindow window;
+        auto &commands=CommandRegistry::instance();
+        const QString id=QStringLiteral("report.clipboard");
+        auto *clipboard=QApplication::clipboard();
+        struct RestoreClipboard { QClipboard *cb; QString old; ~RestoreClipboard(){cb->setText(old);} };
+        const RestoreClipboard restore{clipboard,clipboard->text()};
+        QVERIFY(window.openComparison(QStringLiteral("text"),lp,rp));
+        QTRY_VERIFY(commands.find(id)->enabled);
+        QVERIFY(commands.trigger(id));
+        QCOMPARE(window.statusBar()->currentMessage(),QStringLiteral("Report copied."));
+        QVERIFY(clipboard->text().contains(QStringLiteral("old value")));
+        auto *folder=qobject_cast<FolderCompareSession *>(window.openComparison(QStringLiteral("folder"),ld,rd));
+        QVERIFY(folder);
+        QTRY_VERIFY_WITH_TIMEOUT(!folder->isScanning(),5000);
+        QTRY_VERIFY(folder->canExportReport()&&commands.find(id)->enabled);
+        QVERIFY(commands.trigger(id));
+        QCOMPARE(window.statusBar()->currentMessage(),QStringLiteral("Report copied."));
+        QVERIFY(clipboard->text().contains(QStringLiteral("item.txt")));
+        QCOMPARE(readFile(lp),QByteArray("old value\n"));
+        QCOMPARE(readFile(rp),QByteArray("new value\n"));
+        QCOMPARE(readFile(ld+"/item.txt"),QByteArray("old file\n"));
+        QCOMPARE(readFile(rd+"/item.txt"),QByteArray("new file longer\n"));
+    }
+
     void tableClipboardReportBudgetPreservesPreviousClipboard()
     {
         QTemporaryDir directory;

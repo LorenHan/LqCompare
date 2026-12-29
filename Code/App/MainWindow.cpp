@@ -440,7 +440,9 @@ void MainWindow::registerCommands()
          icon("ribbon_shortcuts.svg"), {}, [this] { QSettings settings; ShortcutSettingsDialog dialog(settings, CommandRegistry::instance(), this); dialog.exec(); }});
     add({"report.file", "RPT-002", "报表导出", tr("To File"), tr("Export the current comparison as HTML or text."),
          icon("ribbon_report.svg"), {}, [this] { exportReport(); }});
-    add({"report.clipboard", "RPT-002", "报表导出", tr("To Clipboard"), tr("Copy a text or folder report, or a table difference CSV (text:JSON fields)."),
+    add({"report.clipboard", "RPT-002", "报表导出", tr("To Clipboard"),
+         tr("Copy a text or folder report, or a table CSV of all semantic differences under applied rules, "
+            "regardless of selection or display filters (text:JSON fields)."),
          icon("ribbon_copy.svg"), {}, [this] { exportReport(true); }});
     add({"patch.generate", "PAT-001", "补丁", tr("Generate Patch"), tr("Export a unified patch from the original file bytes."),
          icon("ribbon_report.svg"), {}, [this] { exportPatch(); }});
@@ -1225,10 +1227,18 @@ void MainWindow::exportReport(bool clipboard)
             showError(error);
             return;
         }
+        const int differingRows = table->comparison().differences.size();
         QApplication::clipboard()->setText(csv);
-        statusBar()->showMessage(tr("Table difference CSV copied (%1 changed rows). "
-                                    "Text fields are text: followed by a JSON string.")
-                                 .arg(table->comparison().differences.size()), 10000);
+        statusBar()->showMessage(differingRows == 0
+            ? tr("Table difference CSV copied: no differences under applied rules. "
+                 "Text fields are text: followed by a JSON string.")
+            : differingRows == 1
+                ? tr("Table difference CSV copied: all semantic differences under applied rules "
+                     "(1 different row; not limited by selection or display filters). "
+                     "Text fields are text: followed by a JSON string.")
+                : tr("Table difference CSV copied: all semantic differences under applied rules "
+                     "(%1 different rows; not limited by selection or display filters). "
+                     "Text fields are text: followed by a JSON string.").arg(differingRows), 10000);
         return;
     }
     Report::Model model;
