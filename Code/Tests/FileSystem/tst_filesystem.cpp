@@ -145,6 +145,12 @@ void TstFileSystem::normalizeHandlesWindowsDriveRoot()
 
 void TstFileSystem::normalizeHandlesUncPath()
 {
+    QCOMPARE(PathUtils::normalize(QStringLiteral("//server//share/report.txt"), kWindows),
+             QStringLiteral("\\\\server\\share\\report.txt"));
+    QCOMPARE(PathUtils::normalize(QStringLiteral("///server/share//a/../report.txt"), kWindows),
+             QStringLiteral("\\\\server\\share\\report.txt"));
+    QVERIFY(PathUtils::comparePaths(QStringLiteral("//server//share/report.txt"),
+                                    QStringLiteral("//server/share/report.txt"), kWindows, Qt::CaseInsensitive));
     QCOMPARE(PathUtils::normalize(QStringLiteral("\\\\server\\share\\a\\..\\b"), kWindows),
              QStringLiteral("\\\\server\\share\\b"));
     // UNC 的 server 与 share 是不可消解的头部：share 之上的 ".." 不能把
@@ -155,6 +161,9 @@ void TstFileSystem::normalizeHandlesUncPath()
 
 void TstFileSystem::normalizeUncRootKeepsTrailingSeparator()
 {
+    QCOMPARE(PathUtils::normalize(QStringLiteral("//server//share"), kWindows),
+             QStringLiteral("\\\\server\\share\\"));
+    QVERIFY(PathUtils::isRootPath(QStringLiteral("//server//share"), kWindows));
     QCOMPARE(PathUtils::normalize(QStringLiteral("\\\\server\\share"), kWindows),
              QStringLiteral("\\\\server\\share\\"));
 }

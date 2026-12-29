@@ -188,9 +188,15 @@ QString normalize(const QString &path, const Style &style)
 
     if (style.allowUnc && isUnc(unified, style)) {
         prefix = uncPrefix(unified, style) + separator; // "\\server\share\"
-        remainder = unified.mid(prefix.length() - 1);   // 保留分隔符，交给 split 丢弃空段
-        while (remainder.startsWith(separator))
-            remainder.remove(0, 1);
+        // uncPrefix 已折叠连续分隔符，不能用规范前缀长度切割原始路径。
+        int offset = 0;
+        for (int part = 0; part < 2; ++part) {
+            while (offset < unified.size() && unified.at(offset) == separator)
+                ++offset;
+            while (offset < unified.size() && unified.at(offset) != separator)
+                ++offset;
+        }
+        remainder = unified.mid(offset);
     } else if (style.allowDriveLetter && !drivePrefix(unified, style).isEmpty()) {
         const QString drive = drivePrefix(unified, style); // "C:"
         remainder = unified.mid(drive.length());
