@@ -110,10 +110,13 @@ public:
     ///
     /// 命中判定与真实探测**不持同一把锁**：真实探测最坏要等一个 git 进程走到超时
     /// （默认 15 秒），持锁跑它会把同线程/别的线程上任何一个 `clear()` 一起卡住。
-    /// 代价是同一路径可能被并发探测两次（多做一次功，不会给出错答案）。
+    /// 代价是同一路径可能被并发探测两次。仅最近启动、仍有效的探测可写入
+    /// 该路径的缓存；被 invalidate / clear / setBackend 作废的在途结果也不入缓存。
+    /// 每位调用者仍收到其自身的探测结果，界面负责忽略已被取代的查询回调。
     Result<Repository> detect(const QString &path, const std::atomic_bool *cancel = nullptr);
 
-    /// 丢掉某个路径的缓存。该路径的仓库刚被 `git init`、删掉或移走时调用。
+    /// 丢掉某个路径的缓存并作废该路径的在途结果。仓库刚被 `git init`、
+    /// 删掉或移走，或者用户明确重新查询时调用；不影响其他路径。
     void invalidate(const QString &path);
     void clear();
 
@@ -136,8 +139,9 @@ private:
     mutable QMutex m_mutex;
     QHash<QString, Entry> m_entries;
     QSharedPointer<Backend> m_backend;
-    /// 每当后端被换掉或缓存被清空就 +1。在锁外探测的那一段用它判断
-    /// 「我这次探测的结果是不是已经过期了」——过期就丢掉，不写进缓存。
+    // 每个规范化路径只保留最近一个在途探测的票号；返回或显式失效时移除。
+    QHash<QString, quint64> m_pendingProbes;
+    // 单调递增的探测票号。清空缓存或更换后端时也作废所有在途票号。
     quint64 m_generation = 0;
     int m_probes = 0;
 };

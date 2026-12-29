@@ -10,6 +10,11 @@
 #include <QMutexLocker>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QProcess>
+#include <QProcessEnvironment>
+#include <QSemaphore>
+#include <QStandardPaths>
+#include <QThreadPool>
 #include <QScopedPointer>
 #include <QThread>
 #include <QTemporaryDir>
@@ -162,6 +167,112 @@ private:
     mutable QVector<DiffCall> diffs;
     mutable QVector<LogQuery> logs;
     mutable QVector<ContentCall> contents;
+};
+
+// Hold a completed real Git snapshot just before it is returned to the cache.
+// This models a process that finished immediately before its query was cancelled.
+class HeldDetectionBackend final : public Backend {
+public:
+    explicit HeldDetectionBackend(const QString &git) : backend(Options{git}) {}
+    Error availability() const override { return backend.availability(); }
+    Result<Repository> detectRepo(const QString &path, const std::atomic_bool *cancel) const override
+    {
+        const int probe = ++probes;
+        const auto snapshot = backend.detectRepo(path, cancel);
+        if (probe == 1) {
+            firstReady.store(true);
+            // The completed snapshot is deliberately retained even after cancel.
+            release.acquire(); // DetectionCleanup releases this on every test exit.
+            firstReturned.store(true);
+        }
+        return snapshot;
+    }
+    Result<QVector<Change>> status(const Repository &r, const std::atomic_bool *c) const override
+    { return backend.status(r, c); }
+    Result<QVector<Commit>> log(const Repository &r, const LogQuery &q, const std::atomic_bool *c) const override
+    { return backend.log(r, q, c); }
+    Result<QVector<Change>> diff(const Repository &r, const Source &a, const Source &b,
+                                 const std::atomic_bool *c) const override
+    { return backend.diff(r, a, b, c); }
+    Result<FileContent> catFile(const Repository &r, const QString &p, const Source &s,
+                                const std::atomic_bool *c) const override
+    { return backend.catFile(r, p, s, c); }
+    Result<QVector<Reference>> references(const Repository &r, const std::atomic_bool *c) const override
+    { return backend.references(r, c); }
+    Result<QVector<BlameLine>> blame(const Repository &r, const QString &p, const QString &v,
+                                    const std::atomic_bool *c) const override
+    { return backend.blame(r, p, v, c); }
+
+    mutable std::atomic_int probes{0};
+    mutable std::atomic_bool firstReady{false}, firstReturned{false};
+    mutable QSemaphore release;
+private:
+    GitBackend backend;
+};
+
+// Only the synthetic temporary repository is mutated; no user configuration,
+// hooks, credentials, or remote is involved.
+class ViewGitFixture {
+public:
+    ViewGitFixture(QString executable, QString root) : git(std::move(executable)), path(std::move(root)) {}
+    bool command(const QStringList &arguments, QByteArray *output = nullptr)
+    {
+        QProcess process;
+        auto environment = QProcessEnvironment::systemEnvironment();
+        for (const auto &key : environment.keys())
+            if (key.startsWith(QStringLiteral("GIT_"), Qt::CaseInsensitive)) environment.remove(key);
+        environment.insert("GIT_CONFIG_NOSYSTEM", "1");
+        environment.insert("GIT_CONFIG_GLOBAL", QDir(path).filePath(".fixture-no-global-config"));
+        process.setProcessEnvironment(environment);
+        process.setWorkingDirectory(path);
+        process.start(git, arguments);
+        const bool finished = process.waitForStarted(5000) && process.waitForFinished(15000);
+        if (!finished) { process.kill(); process.waitForFinished(5000); }
+        if (output) *output = process.readAllStandardOutput();
+        const bool ok = finished && process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0;
+        error = QString::fromUtf8(process.readAllStandardError());
+        return ok;
+    }
+    bool init()
+    {
+        return command({"init", "-q", "--template="})
+            && command({"config", "user.name", "VCS View Test"})
+            && command({"config", "user.email", "vcs-view@example.invalid"})
+            && command({"config", "commit.gpgSign", "false"})
+            && command({"config", "core.autocrlf", "false"});
+    }
+    QString commit(const QByteArray &bytes, const QString &message)
+    {
+        {
+            QFile file(QDir(path).filePath("file.txt"));
+            if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size()) return {};
+        }
+        QByteArray head;
+        if (!command({"add", "--", "file.txt"}) || !command({"commit", "-q", "-m", message})
+                || !command({"rev-parse", "HEAD"}, &head)) return {};
+        return QString::fromLatin1(head).trimmed();
+    }
+    const QString git, path;
+    QString error;
+};
+
+// Even on an assertion failure the blocked probe must finish before the fixture
+// is destroyed, and the previous global thread-pool setting must be restored.
+class DetectionCleanup {
+public:
+    explicit DetectionCleanup(const QSharedPointer<HeldDetectionBackend> &backend)
+        : backend(backend), pool(QThreadPool::globalInstance()), threads(pool->maxThreadCount())
+    { pool->setMaxThreadCount(qMax(2, threads)); }
+    ~DetectionCleanup()
+    {
+        backend->release.release();
+        pool->waitForDone();
+        pool->setMaxThreadCount(threads);
+    }
+private:
+    QSharedPointer<HeldDetectionBackend> backend;
+    QThreadPool *const pool;
+    const int threads;
 };
 
 QByteArray readFile(const QString &path)
@@ -322,6 +433,80 @@ private slots:
         QCOMPARE(backend->detectCalls(), 2);
         QCOMPARE(backend->diffCalls().size(), headDiffs + 3);
         QVERIFY(!backend->calledOnGui.load());
+    }
+
+    void refreshCannotBePoisonedByACompletedOlderDetection_data()
+    {
+        QTest::addColumn<bool>("negative");
+        QTest::newRow("previous-HEAD") << false;
+        QTest::newRow("previous-not-repository") << true;
+    }
+
+    void refreshCannotBePoisonedByACompletedOlderDetection()
+    {
+        QFETCH(bool, negative);
+        const QString git = QStandardPaths::findExecutable(QStringLiteral("git"));
+        if (git.isEmpty()) QSKIP("Real Git fixture skipped: git executable unavailable");
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        ViewGitFixture fixture(git, directory.path());
+        QString oldHead;
+        if (!negative) {
+            QVERIFY2(fixture.init(), qPrintable(fixture.error));
+            oldHead = fixture.commit("old bytes\n", "old");
+            QVERIFY2(!oldHead.isEmpty(), qPrintable(fixture.error));
+        }
+        auto backend = QSharedPointer<HeldDetectionBackend>::create(git);
+        DetectionCleanup cleanup(backend);
+        VcsView view(directory.path(), backend);
+        view.resize(1100, 600);
+        view.show();
+        QSignalSpy errors(&view, &VcsView::errorOccurred);
+        QTRY_VERIFY_WITH_TIMEOUT(backend->firstReady.load(), 10000);
+        QVERIFY(view.isBusy());
+        if (negative) QVERIFY2(fixture.init(), qPrintable(fixture.error));
+        const QString newHead = fixture.commit("new bytes\n", "fresh");
+        QVERIFY2(!newHead.isEmpty() && newHead != oldHead, qPrintable(fixture.error));
+
+        auto *refresh = view.findChild<QPushButton *>(QStringLiteral("vcsRefresh"));
+        auto *direction = view.findChild<QLabel *>(QStringLiteral("vcsDirection"));
+        auto *changes = view.findChild<QTreeWidget *>(QStringLiteral("vcsChanges"));
+        QVERIFY(refresh && direction && changes);
+        QTest::mouseClick(refresh, Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        QVERIFY2(direction->text().contains(newHead.left(12)), qPrintable(direction->text()));
+        QCOMPARE(changes->topLevelItemCount(), 0);
+        QCOMPARE(backend->probes.load(), 2);
+
+        // The earlier query returns after the refreshed result has already
+        // been accepted. Its queued UI callback and its cache write are
+        // separate: neither is allowed to undo the fresh repository result.
+        QVERIFY(!backend->firstReturned.load());
+        backend->release.release();
+        QVERIFY(QThreadPool::globalInstance()->waitForDone(10000));
+        QCoreApplication::processEvents();
+        QVERIFY(backend->firstReturned.load());
+        QVERIFY(direction->text().contains(newHead.left(12)));
+        QCOMPARE(changes->topLevelItemCount(), 0);
+        QVERIFY(errors.isEmpty());
+
+        view.setMode(VcsView::Index);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        QVERIFY(errors.isEmpty());
+        QCOMPARE(changes->topLevelItemCount(), 0);
+        view.setMode(VcsView::Head);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        QVERIFY(errors.isEmpty());
+        QVERIFY2(direction->text().contains(newHead.left(12)), qPrintable(direction->text()));
+        QCOMPARE(changes->topLevelItemCount(), 0);
+        QCOMPARE(backend->probes.load(), 2); // Reuse the new cache, not another probe.
+        QCOMPARE(readFile(directory.filePath("file.txt")), QByteArray("new bytes\n"));
+        QByteArray porcelain;
+        QVERIFY2(fixture.command({"status", "--porcelain"}, &porcelain), qPrintable(fixture.error));
+        QVERIFY(porcelain.isEmpty());
+        QByteArray head;
+        QVERIFY2(fixture.command({"rev-parse", "HEAD"}, &head), qPrintable(fixture.error));
+        QCOMPARE(QString::fromLatin1(head).trimmed(), newHead);
     }
 
     void pathScopeIncludesRenamesAndDeletedFiles()

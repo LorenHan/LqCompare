@@ -294,6 +294,12 @@ private slots:
     void repositoryCacheCachesOnlyConclusiveAnswers();
     void repositoryCacheInvalidationAndBackendReplacement();
     void repositoryCacheDropsResultsFromAReplacedBackendMidProbe();
+    void repositoryCacheInvalidatesAnInFlightProbe_data();
+    void repositoryCacheInvalidatesAnInFlightProbe();
+    void repositoryCacheNewestProbeWins_data();
+    void repositoryCacheNewestProbeWins();
+    void repositoryCacheOtherPathInvalidationPreservesProbe();
+    void repositoryCacheClearDropsAllInFlightResults();
     void repositoryCacheRejectsAnEmptyPathWithoutProbing();
     void missingGitDisablesEveryVcsCommand();
     void availableBackendLeavesVcsCommandsEnabled();
@@ -1433,6 +1439,141 @@ void VcsTests::repositoryCacheDropsResultsFromAReplacedBackendMidProbe()
     QCOMPARE(stale->detectCalls, 1);
     QCOMPARE(fresh->detectCalls, 1);
     QCOMPARE(cache.probeCount(), 2);
+}
+
+void VcsTests::repositoryCacheInvalidatesAnInFlightProbe_data()
+{
+    QTest::addColumn<bool>("negative");
+    QTest::newRow("stale-repository") << false;
+    QTest::newRow("stale-not-repository") << true;
+}
+
+void VcsTests::repositoryCacheInvalidatesAnInFlightProbe()
+{
+    QFETCH(bool, negative);
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString requested = dir.filePath("repository"), other = dir.filePath("unrelated");
+    auto backend = QSharedPointer<ScriptedBackend>::create();
+    RepositoryCache cache(backend);
+    QVERIFY(cache.detect(other).ok());
+    if (negative)
+        backend->tailError = {ErrorCode::NotRepository, QStringLiteral("not a repository"), {}};
+    backend->duringDetect = [&cache, requested] { cache.invalidate(requested + QStringLiteral("/./")); };
+    const auto stale = cache.detect(requested);
+    QCOMPARE(stale.error.code, negative ? ErrorCode::NotRepository : ErrorCode::None);
+    QCOMPARE(cache.cachedPathCount(), 1); // Only the unrelated cache survives.
+    backend->duringDetect = {};
+    backend->tailError = {};
+    backend->rootOverride = dir.filePath("fresh-root");
+    const auto fresh = cache.detect(requested);
+    QVERIFY(fresh.ok());
+    QCOMPARE(fresh.value.root, backend->rootOverride);
+    QCOMPARE(cache.detect(other).value.root, other);
+    QCOMPARE(cache.probeCount(), 3);
+    QCOMPARE(cache.cachedPathCount(), 2);
+}
+
+void VcsTests::repositoryCacheNewestProbeWins_data()
+{
+    QTest::addColumn<bool>("invalidate");
+    QTest::addColumn<int>("oldCode");
+    QTest::addColumn<int>("freshCode");
+    for (bool invalidate : {false, true}) {
+        const QByteArray prefix = invalidate ? "invalidated-" : "overlapping-";
+        QTest::newRow((prefix + "new-repository").constData())
+            << invalidate << int(ErrorCode::None) << int(ErrorCode::None);
+        QTest::newRow((prefix + "repository-removed").constData())
+            << invalidate << int(ErrorCode::None) << int(ErrorCode::NotRepository);
+        QTest::newRow((prefix + "repository-created").constData())
+            << invalidate << int(ErrorCode::NotRepository) << int(ErrorCode::None);
+        QTest::newRow((prefix + "new-probe-timed-out").constData())
+            << invalidate << int(ErrorCode::None) << int(ErrorCode::Timeout);
+    }
+}
+
+void VcsTests::repositoryCacheNewestProbeWins()
+{
+    QFETCH(bool, invalidate);
+    QFETCH(int, oldCode);
+    QFETCH(int, freshCode);
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString requested = dir.filePath("repository");
+    const QString oldRoot = dir.filePath("old-root"), freshRoot = dir.filePath("fresh-root");
+    auto backend = QSharedPointer<ScriptedBackend>::create();
+    const Error oldError{ErrorCode(oldCode), {}, {}}, freshError{ErrorCode(freshCode), {}, {}};
+    backend->rootOverride = oldRoot;
+    backend->tailError = oldError;
+    RepositoryCache cache(backend);
+    bool nested = false;
+    Result<Repository> fresh;
+    backend->duringDetect = [&] {
+        if (nested) return;
+        nested = true;
+        if (invalidate) cache.invalidate(requested);
+        backend->rootOverride = freshRoot;
+        backend->tailError = freshError;
+        fresh = cache.detect(requested);
+        backend->rootOverride = oldRoot;
+        backend->tailError = oldError;
+    };
+    const auto stale = cache.detect(requested);
+    QCOMPARE(stale.error.code, oldError.code); // Its own caller still gets its own result.
+    if (stale.ok()) QCOMPARE(stale.value.root, oldRoot);
+    QCOMPARE(fresh.error.code, freshError.code);
+    if (fresh.ok()) QCOMPARE(fresh.value.root, freshRoot);
+    backend->duringDetect = {};
+    if (freshError.code == ErrorCode::Timeout) {
+        // A transient newer failure must not revive the older repository
+        // result. Neither answer should have remained in cache.
+        QCOMPARE(cache.cachedPathCount(), 0);
+        backend->tailError = {};
+        backend->rootOverride = freshRoot;
+        QCOMPARE(cache.detect(requested).value.root, freshRoot);
+        QCOMPARE(cache.probeCount(), 3);
+    } else {
+        QCOMPARE(cache.cachedPathCount(), 1);
+        const auto retained = cache.detect(requested);
+        QCOMPARE(retained.error.code, freshError.code);
+        if (retained.ok()) QCOMPARE(retained.value.root, freshRoot);
+        QCOMPARE(cache.probeCount(), 2);
+    }
+}
+
+void VcsTests::repositoryCacheOtherPathInvalidationPreservesProbe()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString requested = dir.filePath("repository"), other = dir.filePath("unrelated");
+    auto backend = QSharedPointer<ScriptedBackend>::create();
+    RepositoryCache cache(backend);
+    QVERIFY(cache.detect(other).ok());
+    backend->duringDetect = [&] { cache.invalidate(other); };
+    QVERIFY(cache.detect(requested).ok());
+    backend->duringDetect = {};
+    QCOMPARE(cache.cachedPathCount(), 1);
+    QCOMPARE(cache.detect(requested).value.root, requested);
+    QCOMPARE(cache.probeCount(), 2);
+    QCOMPARE(cache.detect(other).value.root, other);
+    QCOMPARE(cache.probeCount(), 3);
+}
+
+void VcsTests::repositoryCacheClearDropsAllInFlightResults()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString requested = dir.filePath("repository"), other = dir.filePath("unrelated");
+    auto backend = QSharedPointer<ScriptedBackend>::create();
+    RepositoryCache cache(backend);
+    QVERIFY(cache.detect(other).ok());
+    backend->duringDetect = [&] { cache.clear(); };
+    QVERIFY(cache.detect(requested).ok());
+    backend->duringDetect = {};
+    QCOMPARE(cache.cachedPathCount(), 0);
+    QVERIFY(cache.detect(requested).ok());
+    QVERIFY(cache.detect(other).ok());
+    QCOMPARE(cache.probeCount(), 4);
 }
 
 void VcsTests::repositoryCacheRejectsAnEmptyPathWithoutProbing()

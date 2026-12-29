@@ -54,7 +54,8 @@ void RepositoryCache::setBackend(QSharedPointer<Backend> backend)
     QMutexLocker lock(&m_mutex);
     m_backend = std::move(backend);
     m_entries.clear();
-    // 递增代次：一个在锁外跑到一半的探测属于旧后端，它的结论不得写进新后端的缓存。
+    // 旧后端所有在途探测的票号失效，不得向新后端的缓存写入。
+    m_pendingProbes.clear();
     ++m_generation;
 }
 
@@ -77,6 +78,10 @@ Result<Repository> RepositoryCache::detect(const QString &path, const std::atomi
         return {{}, {ErrorCode::InvalidPath, QObject::tr("未指定路径，无法探测 Git 仓库。"), {}}};
     }
 
+    // 在同一个锁内完成命中判定、捕获后端和分配路径票号。否则失效可能
+    // 插在「未命中」和「取得代次」之间，使旧查询误领新票号。
+    quint64 probe = 0;
+    QSharedPointer<Backend> backend;
     {
         QMutexLocker lock(&m_mutex);
         const auto it = m_entries.constFind(key);
@@ -86,36 +91,33 @@ Result<Repository> RepositoryCache::detect(const QString &path, const std::atomi
                 return {{}, it->error};
             return {it->repository, {}};
         }
+        backend = m_backend;
+        if (backend) {
+            probe = ++m_generation;
+            m_pendingProbes.insert(key, probe);
+        }
     }
 
     // 锁外探测：最长可以走到 git 进程超时（默认 15 秒）。持锁跑它会把任何一个
     // 同线程或别的线程上的 clear()/invalidate() 一起卡住，而那两个入口的调用方
     // 大概率是界面。
-    quint64 generation = 0;
-    QSharedPointer<Backend> backend;
+    if (!backend)
+        return {{}, {ErrorCode::Unavailable, {}, {}}};
+
+    const auto probed = backend->detectRepo(key, cancel);
+    const bool conclusive = probed.ok() || probed.error.code == ErrorCode::NotRepository;
     {
         QMutexLocker lock(&m_mutex);
-        generation = m_generation;
-        backend = m_backend;
-    }
-
-    Result<Repository> probed;
-    if (!backend) {
-        // 没有后端时**不计数**：`probeCount()` 的语义是「真的问过后端几次」，
-        // 把它算进去会让「换成空后端之后缓存不再被使用」这类断言失去意义。
-        probed.error = Error{ErrorCode::Unavailable, {}, {}};
-    } else {
-        probed = backend->detectRepo(key, cancel);
-        QMutexLocker lock(&m_mutex);
         ++m_probes;
-    }
-
-    const bool conclusive = probed.ok() || probed.error.code == ErrorCode::NotRepository;
-    if (conclusive) {
-        QMutexLocker lock(&m_mutex);
-        // 代次对不上 = 这次探测期间后端被换掉或缓存被清空过，结论属于另一个世界。
-        if (generation == m_generation)
-            m_entries.insert(key, Entry{probed.value, probed.error});
+        const auto pending = m_pendingProbes.find(key);
+        // 仅该路径最近启动、尚未失效的探测可留下缓存。刷新后晚返回的 HEAD /
+        // NotRepository 不能覆盖新结论；新探测的瞬时失败也不能让旧结论复活。
+        // 探测结束就移除票号，不为从未缓存或已经失效的路径无限积累状态。
+        if (pending != m_pendingProbes.end() && pending.value() == probe) {
+            m_pendingProbes.erase(pending);
+            if (conclusive)
+                m_entries.insert(key, Entry{probed.value, probed.error});
+        }
     }
     return probed;
 }
@@ -127,12 +129,14 @@ void RepositoryCache::invalidate(const QString &path)
         return;
     QMutexLocker lock(&m_mutex);
     m_entries.remove(key);
+    m_pendingProbes.remove(key);
 }
 
 void RepositoryCache::clear()
 {
     QMutexLocker lock(&m_mutex);
     m_entries.clear();
+    m_pendingProbes.clear();
     ++m_generation;
 }
 
