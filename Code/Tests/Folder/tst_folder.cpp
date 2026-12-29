@@ -16,6 +16,7 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDoubleSpinBox>
+#include <QElapsedTimer>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
@@ -32,6 +33,7 @@
 #include <QSet>
 #include <QScreen>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSignalSpy>
 #include <QSpinBox>
 #include <QTemporaryDir>
@@ -2133,6 +2135,237 @@ private slots:
                     && sameOptions(session.comparisonOptions(), sessionOptions)
                     && sameOptions(session.resultOptions(), resultOptions)
                     && originalFilesIntact());
+        }
+    }
+
+    void collapseAllStaysCollapsedAfterRecentChildClick_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::newRow("left-child-last-then-toolbar-collapse") << 0;
+        QTest::newRow("right-child-last-then-toolbar-collapse") << 1;
+        QTest::newRow("both-children-left-last-then-toolbar-collapse") << 2;
+        QTest::newRow("ordinary-single-directory-collapse-control") << 3;
+    }
+
+    void collapseAllStaysCollapsedAfterRecentChildClick()
+    {
+        QFETCH(int, mode);
+        Pair pair;
+        const QString leftNested = QStringLiteral("left/deeper/measurement.txt");
+        const QString rightNested = QStringLiteral("right/deeper/measurement.txt");
+        const QString leftRoot = QStringLiteral("left-root.txt");
+        const QString rightRoot = QStringLiteral("right-root.txt");
+        const QString extra = QStringLiteral("other/deeper/same.txt");
+        const QMap<QString, QByteArray> leftFiles{
+            {leftNested, "left measurement"}, {leftRoot, "left root"}, {extra, "same"}};
+        const QMap<QString, QByteArray> rightFiles{
+            {rightNested, "right measurement"}, {rightRoot, "right root"}, {extra, "same"}};
+        for (auto it = leftFiles.cbegin(); it != leftFiles.cend(); ++it)
+            QVERIFY(writeFile(pair.left + "/" + it.key(), it.value()));
+        for (auto it = rightFiles.cbegin(); it != rightFiles.cend(); ++it)
+            QVERIFY(writeFile(pair.right + "/" + it.key(), it.value()));
+        Folder::Options options;
+        options.compareTimestamps = false;
+        options.compareContent = true;
+        FolderCompareSession session(pair.left, pair.right);
+        QVERIFY(session.setComparisonOptions(options));
+        std::unique_ptr<QWidget> widget(session.createWidget());
+        widget->resize(qMax(2100, widget->minimumSizeHint().width() + 80), 850);
+        widget->show();
+        QSignalSpy finished(&session, &FolderCompareSession::scanFinished);
+        QVERIFY(session.open());
+        QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!session.isScanning(), 5000);
+        QVERIFY(session.result().complete && !session.isDirty() && !session.canSave());
+        auto *view = session.view();
+        auto *left = view->leftTree(), *right = view->rightTree();
+        auto *model = left->model();
+        QCOMPARE(right->model(), model);
+        const auto pathIndex = [&](const QString &path) {
+            QModelIndex found;
+            std::function<void(const QModelIndex &)> visit = [&](const QModelIndex &parent) {
+                for (int row = 0; row < model->rowCount(parent) && !found.isValid(); ++row) {
+                    const auto index = model->index(row, 0, parent);
+                    if (index.data(Qt::UserRole + 1).toString() == path)
+                        found = index;
+                    else
+                        visit(index);
+                }
+            };
+            visit({});
+            return found;
+        };
+        const auto selectedPaths = [](QTreeView *tree) {
+            QSet<QString> paths;
+            for (const auto &index : tree->selectionModel()->selectedRows())
+                paths.insert(index.data(Qt::UserRole + 1).toString());
+            return paths;
+        };
+        const auto expandedPaths = [&](QTreeView *tree) {
+            QSet<QString> paths;
+            std::function<void(const QModelIndex &)> visit = [&](const QModelIndex &parent) {
+                for (int row = 0; row < model->rowCount(parent); ++row) {
+                    const auto index = model->index(row, 0, parent);
+                    if (tree->isExpanded(index))
+                        paths.insert(index.data(Qt::UserRole + 1).toString());
+                    visit(index);
+                }
+            };
+            visit({});
+            return paths;
+        };
+        const auto toolbarButton = [&](const QString &text) -> QPushButton * {
+            for (auto *button : view->findChildren<QPushButton *>())
+                if (button->text() == text) return button;
+            return nullptr;
+        };
+        auto *expand = toolbarButton(QStringLiteral("展开全部"));
+        auto *collapse = toolbarButton(QStringLiteral("折叠全部"));
+        auto *compare = view->findChild<QPushButton *>(QStringLiteral("folderCompareSelectedFiles"));
+        QVERIFY(expand && collapse && compare);
+        const auto actualButton = [&](QPushButton *button) {
+            return button->isVisible() && button->isEnabled()
+                && widget->childAt(button->mapTo(widget.get(), button->rect().center())) == button;
+        };
+        QVERIFY(actualButton(expand) && actualButton(collapse));
+        QTest::mouseClick(expand, Qt::LeftButton, Qt::NoModifier, expand->rect().center());
+        QApplication::processEvents();
+        const auto leftChild = pathIndex(leftNested);
+        const auto rightChild = pathIndex(rightNested);
+        const auto extraDir = pathIndex(QStringLiteral("other/deeper"));
+        QVERIFY(leftChild.isValid() && rightChild.isValid() && extraDir.isValid());
+        QVERIFY(left->isExpanded(leftChild.parent()) && left->isExpanded(rightChild.parent())
+                && left->isExpanded(extraDir) && right->isExpanded(leftChild.parent())
+                && right->isExpanded(rightChild.parent()) && right->isExpanded(extraDir));
+        // Use a short, fully visible tree and an isolated, known double-click
+        // interval so a real recent selection's native deferred scroll is
+        // outstanding when Collapse All runs. Never alter a product setting.
+        struct RestoreClickInterval {
+            int old = QApplication::doubleClickInterval();
+            ~RestoreClickInterval() { QApplication::setDoubleClickInterval(old); }
+        } restoreInterval;
+        QApplication::setDoubleClickInterval(1500);
+        const int clickInterval = QApplication::doubleClickInterval();
+        QCOMPARE(clickInterval, 1500);
+        const auto rowHit = [&](QTreeView *tree, const QModelIndex &index) {
+            tree->scrollTo(index, QAbstractItemView::EnsureVisible);
+            QApplication::processEvents();
+            const QRect rect = tree->visualRect(index).intersected(tree->viewport()->rect());
+            return !rect.isEmpty() && tree->indexAt(rect.center()) == index ? rect.center() : QPoint(-1,-1);
+        };
+        const QString expectedLeft = mode == 1 ? leftRoot : leftNested;
+        const QString expectedRight = mode == 1 || mode == 2 ? rightNested : rightRoot;
+        const QModelIndex selectedLeft = pathIndex(expectedLeft);
+        const QModelIndex selectedRight = pathIndex(expectedRight).siblingAtColumn(4);
+        QVERIFY(selectedLeft.isValid() && selectedRight.isValid());
+        QTreeView *recent = mode == 1 ? right : left;
+        QTreeView *other = recent == left ? right : left;
+        const QModelIndex recentIndex = recent == left ? selectedLeft : selectedRight;
+        const QModelIndex otherIndex = other == left ? selectedLeft : selectedRight;
+        const QPoint first = rowHit(other, otherIndex);
+        QVERIFY(first.x() >= 0);
+        QTest::mouseClick(other->viewport(), Qt::LeftButton, Qt::NoModifier, first);
+        QApplication::processEvents();
+        QCOMPARE(other->currentIndex(), otherIndex);
+        const QPoint last = rowHit(recent, recentIndex);
+        QVERIFY(last.x() >= 0);
+        // No scroll was necessary to expose the selected child, and collapsing
+        // this small tree cannot clamp a vertical scrollbar.
+        QCOMPARE(recent->verticalScrollBar()->maximum(), 0);
+        QCOMPARE(recent->verticalScrollBar()->value(), 0);
+        QCOMPARE(recent->horizontalScrollBar()->value(), 0);
+        QSignalSpy recentVertical(recent->verticalScrollBar(), &QScrollBar::valueChanged);
+        QSignalSpy recentHorizontal(recent->horizontalScrollBar(), &QScrollBar::valueChanged);
+        QElapsedTimer elapsed;
+        elapsed.start();
+        QTest::mouseClick(recent->viewport(), Qt::LeftButton, Qt::NoModifier, last);
+        QCOMPARE(recent->currentIndex(), recentIndex);
+        QVERIFY(selectedPaths(left) == QSet<QString>({expectedLeft}));
+        QVERIFY(selectedPaths(right) == QSet<QString>({expectedRight}));
+        QVERIFY(compare->isEnabled());
+        const QPersistentModelIndex leftCurrent(left->currentIndex());
+        const QPersistentModelIndex rightCurrent(right->currentIndex());
+        const auto parent = recentIndex.parent();
+        QVERIFY(parent.isValid() && left->isExpanded(parent) && right->isExpanded(parent));
+        const auto oldOptions = session.comparisonOptions();
+        const int resultRows = session.result().entries.size();
+        QSignalSpy clicked(collapse, &QPushButton::clicked);
+        QSignalSpy opened(&session, &FolderCompareSession::compareFilesRequested);
+        QSignalSpy scans(view, &FolderCompareView::rescanRequested);
+        QSignalSpy resets(model, &QAbstractItemModel::modelReset);
+        QSignalSpy reopenLeft(left, &QTreeView::expanded);
+        QSignalSpy reopenRight(right, &QTreeView::expanded);
+        const auto selectionIntact = [&] {
+            return selectedPaths(left) == QSet<QString>({expectedLeft})
+                && selectedPaths(right) == QSet<QString>({expectedRight})
+                && left->currentIndex() == QModelIndex(leftCurrent)
+                && right->currentIndex() == QModelIndex(rightCurrent);
+        };
+        if (mode == 3) {
+            // Native single-directory collapse is the positive control: it
+            // cancels a pending selection scroll, and leaves other branches open.
+            recent->collapse(parent);
+        } else {
+            QVERIFY(actualButton(collapse));
+            QTest::mouseClick(collapse, Qt::LeftButton, Qt::NoModifier, collapse->rect().center());
+            QCOMPARE(clicked.count(), 1);
+        }
+        const qint64 clickToCollapse = elapsed.elapsed();
+        qInfo() << "recent child click to collapse ms" << clickToCollapse
+                << "double-click interval" << clickInterval
+                << "immediate parent flags" << left->isExpanded(parent) << right->isExpanded(parent);
+        QVERIFY2(clickToCollapse < clickInterval, "Collapse must complete before deferred selection scroll");
+        QVERIFY(!left->isExpanded(parent) && !right->isExpanded(parent));
+        QVERIFY(selectionIntact() && !compare->isEnabled());
+        QCOMPARE(recentVertical.count(), 0);
+        QCOMPARE(recentHorizontal.count(), 0);
+        if (mode != 3)
+            QVERIFY(expandedPaths(left).isEmpty() && expandedPaths(right).isEmpty());
+        else
+            QVERIFY(left->isExpanded(extraDir) && right->isExpanded(extraDir));
+        // Deliberately observe beyond Qt's delayed selection-scroll window
+        // (doubleClickInterval + 100ms). This is NOT a retry or a QTRY that
+        // could pass while the tree later reopens.
+        QTest::qWait(clickInterval + 250);
+        QApplication::processEvents();
+        qInfo() << "deferred-window parent flags" << left->isExpanded(parent)
+                << right->isExpanded(parent) << "expanded signals"
+                << reopenLeft.count() << reopenRight.count()
+                << "selected retained" << selectionIntact();
+        QVERIFY(!left->isExpanded(parent) && !right->isExpanded(parent));
+        QVERIFY(recent->visualRect(recentIndex).isEmpty());
+        QCOMPARE(reopenLeft.count(), 0);
+        QCOMPARE(reopenRight.count(), 0);
+        QVERIFY(!compare->isEnabled() && selectionIntact());
+        if (mode != 3)
+            QVERIFY(expandedPaths(left).isEmpty() && expandedPaths(right).isEmpty());
+        else
+            QVERIFY(left->isExpanded(extraDir) && right->isExpanded(extraDir));
+        QCOMPARE(opened.count(), 0);
+        QCOMPARE(scans.count(), 0);
+        QCOMPARE(resets.count(), 0);
+        QCOMPARE(finished.count(), 1);
+        QVERIFY(!session.isScanning() && !session.isDirty() && !session.canSave());
+        QCOMPARE(session.result().entries.size(), resultRows);
+        QVERIFY(sameOptions(session.comparisonOptions(), oldOptions));
+
+        QVERIFY(actualButton(expand));
+        QTest::mouseClick(expand, Qt::LeftButton, Qt::NoModifier, expand->rect().center());
+        QApplication::processEvents();
+        QVERIFY(left->isExpanded(parent) && right->isExpanded(parent));
+        QVERIFY(selectionIntact() && compare->isEnabled() && actualButton(compare));
+        QTest::mouseClick(compare, Qt::LeftButton, Qt::NoModifier, compare->rect().center());
+        QCOMPARE(opened.count(), 1);
+        const auto args = opened.first();
+        QCOMPARE(QDir::fromNativeSeparators(args.at(0).toString()), pair.left + "/" + expectedLeft);
+        QCOMPARE(QDir::fromNativeSeparators(args.at(1).toString()), pair.right + "/" + expectedRight);
+        QVERIFY(selectionIntact());
+        for (const auto &side : {qMakePair(pair.left, leftFiles), qMakePair(pair.right, rightFiles)}) {
+            for (auto it = side.second.cbegin(); it != side.second.cend(); ++it) {
+                QFile file(side.first + "/" + it.key());
+                QVERIFY(file.open(QIODevice::ReadOnly));
+                QCOMPARE(file.readAll(), it.value());
+            }
         }
     }
 

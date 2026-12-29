@@ -771,8 +771,24 @@ FolderCompareView::FolderCompareView(QWidget *parent) : QWidget(parent)
     });
     connect(expand, &QPushButton::clicked, m_leftTree, &QTreeView::expandAll);
     connect(expand, &QPushButton::clicked, m_rightTree, &QTreeView::expandAll);
-    connect(collapse, &QPushButton::clicked, m_leftTree, &QTreeView::collapseAll);
-    connect(collapse, &QPushButton::clicked, m_rightTree, &QTreeView::collapseAll);
+    connect(collapse, &QPushButton::clicked, this, [this] {
+        // Qt 5's collapseAll() does not cancel the delayed scroll from a
+        // recent mouse selection. That scroll can re-expand the retained
+        // current child's parents. A native single-index collapse cancels
+        // it; do this before bulk collapse clears the expansion flags.
+        for (auto *tree : {m_leftTree, m_rightTree}) {
+            for (QModelIndex parent = tree->currentIndex().parent();
+                 parent.isValid(); parent = parent.parent()) {
+                if (tree->isExpanded(parent)) {
+                    tree->collapse(parent);
+                    break;
+                }
+            }
+        }
+        m_leftTree->collapseAll();
+        m_rightTree->collapseAll();
+        updateCompareSelectedAvailability();
+    });
 
     // 递归子目录策略（DIR-003 第 3 条）：两个控件都改**扫描范围**，所以改动即重扫。
     // 「重扫」而不是「对已扫描结果重新过滤」：档位与深度上限决定哪些条目进结果，
