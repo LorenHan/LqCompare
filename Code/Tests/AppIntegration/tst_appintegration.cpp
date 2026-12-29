@@ -1490,6 +1490,202 @@ private slots:
         }
     }
 
+    void saveAsUsesOriginalApprovedSource_data()
+    {
+        QTest::addColumn<int>("entry");
+        QTest::addColumn<int>("scenario");
+        QTest::addColumn<bool>("leftSide");
+        const QStringList names{QStringLiteral("main-text"), QStringLiteral("main-merge"),
+            QStringLiteral("local-text"), QStringLiteral("local-merge"),
+            QStringLiteral("main-empty-merge"), QStringLiteral("local-empty-merge")};
+        for (int entry = 0; entry < names.size(); ++entry) {
+            QTest::newRow((names.at(entry) + "-normal").toUtf8().constData()) << entry << 0 << false;
+            QTest::newRow((names.at(entry) + "-edit-while-selecting").toUtf8().constData()) << entry << 1 << false;
+            QTest::newRow((names.at(entry) + "-cancel").toUtf8().constData()) << entry << 2 << false;
+        }
+        QTest::newRow("main-text-left") << 0 << 0 << true;
+        QTest::newRow("local-text-left") << 2 << 0 << true;
+        QTest::newRow("main-text-only-left-writable") << 0 << 9 << true;
+        QTest::newRow("main-text-retarget-clean") << 0 << 5 << false;
+        QTest::newRow("local-text-retarget-clean") << 2 << 5 << false;
+        QTest::newRow("main-text-other-side-edit") << 0 << 6 << false;
+        QTest::newRow("local-text-other-side-edit") << 2 << 6 << true;
+        QTest::newRow("main-text-rule-only") << 0 << 8 << false;
+        QTest::newRow("main-text-background-original") << 0 << 3 << false;
+        QTest::newRow("main-merge-background-original") << 1 << 3 << false;
+        QTest::newRow("main-text-original-closed") << 0 << 4 << false;
+        QTest::newRow("main-merge-original-closed") << 1 << 4 << false;
+        QTest::newRow("main-text-original-removed") << 0 << 10 << false;
+        QTest::newRow("local-merge-original-removed") << 3 << 10 << false;
+        for (int entry : {1, 3, 4, 5})
+            QTest::newRow((names.at(entry) + "-edit-on-output-path-change").toUtf8().constData()) << entry << 7 << false;
+    }
+
+    void saveAsUsesOriginalApprovedSource()
+    {
+        QFETCH(int, entry);
+        QFETCH(int, scenario);
+        QFETCH(bool, leftSide);
+        struct RestoreDialogs {
+            bool old = QCoreApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+            ~RestoreDialogs() { QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs, old); }
+        } restore;
+        QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto left = directory.filePath("left.txt"), right = directory.filePath("right.txt");
+        const auto base = directory.filePath("base.txt"), oldOutput = directory.filePath("initial-output.txt");
+        const auto target = directory.filePath("chosen-new-file.txt"), alternate = directory.filePath("alternate.txt");
+        const auto secondDir = directory.filePath("other");
+        QVERIFY(QDir().mkpath(secondDir));
+        const auto secondLeft = secondDir + "/left.txt", secondRight = secondDir + "/right.txt";
+        const QByteArray oldLeft("left source\n"), oldRight("right source\n"), oldBase("base source\n");
+        const QByteArray alternateBytes("alternate source\n"), approvedLeft("reviewed left edit\n"), approvedRight("reviewed right edit\n");
+        const QByteArray approvedMerge("reviewed merge edit\n"), newer("newer edit while selecting file\n");
+        const QByteArray otherEdit("other side pending edit\n"), secondEdit("other tab pending edit\n");
+        writeFile(left, oldLeft); writeFile(right, oldRight); writeFile(base, oldBase);
+        writeFile(alternate, alternateBytes);
+        writeFile(secondLeft, "other left source\n"); writeFile(secondRight, "other right source\n");
+
+        const bool merge = entry == 1 || entry == 3 || entry == 4 || entry == 5;
+        const bool emptyOutput = entry == 4 || entry == 5;
+        const bool local = entry == 2 || entry == 3 || entry == 5;
+        const QByteArray approved = merge ? approvedMerge : leftSide ? approvedLeft : approvedRight;
+        const bool success = scenario == 0 || scenario == 3 || scenario == 6 || scenario == 8 || scenario == 9;
+        MainWindow window;
+        window.show();
+        auto *area = sessions(window);
+        Cli::Request request;
+        request.sessionType = merge ? QStringLiteral("text-merge") : QStringLiteral("text");
+        request.left = left; request.right = right;
+        if (merge) { request.base = base; if (!emptyOutput) request.output = oldOutput; }
+        QVERIFY(window.openRequest(request));
+        QPointer<CompareSession> original = area->currentSession();
+        QPointer<TextCompareSession> text = qobject_cast<TextCompareSession *>(original.data());
+        QPointer<TextMergeSession> merged = qobject_cast<TextMergeSession *>(original.data());
+        if (merge) {
+            QVERIFY(merged && merged->resolveCurrent(Merge::Resolution::Left));
+            QVERIFY(merged->setOutputText(QString::fromUtf8(approved)));
+        } else {
+            QVERIFY(text);
+            if (scenario != 5) QVERIFY(text->setText(leftSide, QString::fromUtf8(approved)));
+            if (scenario == 9) text->setReadOnly(!leftSide, leftSide);
+        }
+
+        bool updated = false, picked = false, switched = false, timedOut = false, unexpected = false;
+        QPointer<TextCompareSession> second;
+        if (scenario == 7) {
+            QObject::connect(merged.data(), &TextMergeSession::outputPathChanged, &window, [&] {
+                if (!updated && merged && merged->outputPath() == target)
+                    updated = merged->setOutputText(QString::fromUtf8(newer));
+            });
+        }
+        QPointer<QDialog> previous;
+        QElapsedTimer elapsed; elapsed.start();
+        QTimer poll; poll.setInterval(10);
+        QObject::connect(&poll, &QTimer::timeout, &window, [&] {
+            auto *modal = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!modal || !modal->isVisible()) return;
+            if (elapsed.elapsed() > 10000) { timedOut = true; modal->reject(); return; }
+            if (previous.data() == modal) return;
+            previous = modal;
+            if (auto *dialog = qobject_cast<QInputDialog *>(modal)) {
+                dialog->setTextValue(leftSide ? QStringLiteral("Left") : QStringLiteral("Right"));
+                dialog->accept(); return;
+            }
+            if (auto *picker = qobject_cast<QFileDialog *>(modal)) {
+                picked = true;
+                if (scenario == 1)
+                    updated = merge ? merged->setOutputText(QString::fromUtf8(newer))
+                                    : text->setText(leftSide, QString::fromUtf8(newer));
+                if (scenario == 5) updated = text->setPaths(left, alternate);
+                if (scenario == 6) updated = text->setText(!leftSide, QString::fromUtf8(otherEdit));
+                if (scenario == 8) {
+                    auto options = text->comparisonOptions();
+                    options.ignoreCase = !options.ignoreCase;
+                    text->setComparisonOptions(options);
+                    updated = true;
+                }
+                if (scenario == 3 || scenario == 4 || scenario == 10) {
+                    const int index = area->indexOf(original->widget());
+                    if (scenario == 4) {
+                        // A distinct, explicitly approved close while the
+                        // Save As picker processes its own event loop.
+                        area->setClosePrompt([](CompareSession *) { return SessionArea::CloseChoice::Discard; });
+                        updated = area->closeSession(index);
+                        area->setClosePrompt({});
+                    }
+                    if (scenario == 10) { area->removeTab(index); updated = true; }
+                    second = qobject_cast<TextCompareSession *>(
+                        window.openComparison(QStringLiteral("text"), secondLeft, secondRight));
+                    switched = second && second->setText(false, QString::fromUtf8(secondEdit));
+                }
+                if (scenario == 2) { picker->reject(); return; }
+                picker->selectFile(target);
+                const QPointer<QFileDialog> safe(picker);
+                QTimer::singleShot(0, &window, [safe] {
+                    if (safe) QMetaObject::invokeMethod(safe.data(), "accept");
+                });
+                return;
+            }
+            if (auto *warning = qobject_cast<QMessageBox *>(modal)) {
+                if (auto *ok = warning->button(QMessageBox::Ok)) ok->click();
+                else { unexpected = true; warning->reject(); }
+                return;
+            }
+            unexpected = true;
+            modal->reject();
+        });
+        bool invoked = false;
+        poll.start();
+        if (!local) invoked = CommandRegistry::instance().trigger(emptyOutput ? QStringLiteral("file.save") : QStringLiteral("file.saveas"));
+        else if (merge) {
+            if (auto *action = original->widget()->findChild<QAction *>(emptyOutput ? QStringLiteral("mergeSave") : QStringLiteral("mergeSaveAs"))) {
+                invoked = action->isEnabled(); action->trigger();
+            }
+        } else if (auto *button = original->widget()->findChild<QPushButton *>(leftSide ? QStringLiteral("saveAsLeft") : QStringLiteral("saveAsRight"))) {
+            invoked = button->isEnabled(); button->click();
+        }
+        poll.stop();
+        QVERIFY(invoked && picked && !timedOut && !unexpected);
+        if (scenario == 1 || scenario == 4 || scenario == 5 || scenario == 6 || scenario == 7 || scenario == 8 || scenario == 10)
+            QVERIFY(updated);
+        if (scenario == 3 || scenario == 4 || scenario == 10) {
+            QVERIFY(switched && second && second->isDirty());
+            QCOMPARE(second->rightDocument().normalizedText(), QString::fromUtf8(secondEdit));
+            QCOMPARE(area->currentSession(), second.data());
+        }
+        QCOMPARE(readFile(left), oldLeft); QCOMPARE(readFile(right), oldRight); QCOMPARE(readFile(base), oldBase);
+        QCOMPARE(readFile(alternate), alternateBytes);
+        QCOMPARE(readFile(secondLeft), QByteArray("other left source\n"));
+        QCOMPARE(readFile(secondRight), QByteArray("other right source\n"));
+        QVERIFY(!QFileInfo::exists(oldOutput));
+        if (success) QCOMPARE(readFile(target), approved);
+        else QVERIFY(!QFileInfo::exists(target));
+
+        if (scenario == 4) { QVERIFY(!original || original->state() == CompareSession::State::Closed); return; }
+        QVERIFY(original && original->state() == CompareSession::State::Open);
+        if (scenario == 10) QCOMPARE(area->indexOf(original->widget()), -1);
+        const bool expectDirty = scenario != 5 && (!success || scenario == 6);
+        QCOMPARE(original->isDirty(), expectDirty);
+        if (merge) {
+            const auto expectedPath = success || scenario == 7 ? target : emptyOutput ? QString() : oldOutput;
+            if (scenario == 7) {
+                // The destination choice may already have updated the path,
+                // but no newer content may be written without another Save.
+                QVERIFY(merged->outputPath() == expectedPath || merged->outputPath() == oldOutput
+                    || (emptyOutput && merged->outputPath().isEmpty()));
+            } else QCOMPARE(merged->outputPath(), expectedPath);
+            QCOMPARE(merged->outputText(), QString::fromUtf8(scenario == 1 || scenario == 7 ? newer : approved));
+        } else {
+            const auto &chosen = leftSide ? text->leftDocument() : text->rightDocument();
+            QCOMPARE(chosen.path(), success ? target : scenario == 5 ? alternate : leftSide ? left : right);
+            QCOMPARE(chosen.normalizedText(), QString::fromUtf8(scenario == 1 ? newer : scenario == 5 ? alternateBytes : approved));
+            if (scenario == 6)
+                QCOMPARE((leftSide ? text->rightDocument() : text->leftDocument()).normalizedText(), QString::fromUtf8(otherEdit));
+        }
+    }
+
     void homeAvailabilityAndQuickAccessAreReal()
     {
         MainWindow window;

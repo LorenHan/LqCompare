@@ -4,6 +4,8 @@
 #include <QClipboard>
 #include <QListWidget>
 #include <QFile>
+#include <QFileDialog>
+#include <QTimer>
 #include <QPlainTextEdit>
 #include <QTemporaryDir>
 #include "textmergesession.h"
@@ -63,6 +65,7 @@ private slots:
     void zeroWidthConflictAndMissingFinalNewline();
     void eolAndEncodingArePreserved();
     void externalChangeAndInputProtection();
+    void standaloneSaveWithEmptyOutputPath();
     void outputSelectionKeepsConfirmedDestinationSnapshot_data();
     void outputSelectionKeepsConfirmedDestinationSnapshot();
     void reselectingMergeOutputThroughParentAliasKeepsProtection();
@@ -261,6 +264,54 @@ void MergeViewTests::eolAndEncodingArePreserved()
     TextMergeSession s(f.base,f.left,f.right,f.output); QVERIFY(s.open()); QCOMPARE(s.unresolvedCount(),0);
     QVERIFY(s.save()); QCOMPARE(readFile(f.output),QByteArray::fromHex("efbbbf")+"A\r\nB\n");
 }
+void MergeViewTests::standaloneSaveWithEmptyOutputPath()
+{
+    struct RestoreDialogs {
+        bool old = QCoreApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+        ~RestoreDialogs() { QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs, old); }
+    } restore;
+    QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+    Fixture f;
+    QVERIFY(f.write("base\n", "left\n", "right\n"));
+    TextMergeSession session(f.base, f.left, f.right, {});
+    QVERIFY(session.open());
+    QVERIFY(session.resolveCurrent(Resolution::Left));
+    QVERIFY(session.setOutputText(QStringLiteral("standalone merge\n")));
+    QVERIFY(session.outputPath().isEmpty());
+    QWidget owner;
+    auto *view = session.createWidget(&owner);
+    QVERIFY(view);
+    owner.show();
+    bool picked = false;
+    QTimer picker;
+    picker.setInterval(10);
+    connect(&picker, &QTimer::timeout, &owner, [&] {
+        if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
+            picker.stop();
+            dialog->selectFile(f.output);
+            picked = true;
+            QMetaObject::invokeMethod(dialog, "accept");
+        }
+    });
+    QTimer watchdog;
+    watchdog.setSingleShot(true);
+    connect(&watchdog, &QTimer::timeout, &owner, [] {
+        if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) dialog->reject();
+    });
+    picker.start(); watchdog.start(10000);
+    auto *save = view->findChild<QAction *>(QStringLiteral("mergeSave"));
+    QVERIFY(save && save->isEnabled());
+    save->trigger();
+    picker.stop(); watchdog.stop();
+    QVERIFY(picked);
+    QCOMPARE(readFile(f.output), QByteArray("standalone merge\n"));
+    QCOMPARE(session.outputPath(), f.output);
+    QVERIFY(!session.isDirty());
+    QCOMPARE(readFile(f.base), QByteArray("base\n"));
+    QCOMPARE(readFile(f.left), QByteArray("left\n"));
+    QCOMPARE(readFile(f.right), QByteArray("right\n"));
+}
+
 void MergeViewTests::outputSelectionKeepsConfirmedDestinationSnapshot_data()
 {
     QTest::addColumn<int>("scenario");

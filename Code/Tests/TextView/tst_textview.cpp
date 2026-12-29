@@ -1,5 +1,6 @@
 #include <QtTest>
 #include <QFile>
+#include <QFileDialog>
 #include <QClipboard>
 #include <QTemporaryDir>
 #include <QScopedPointer>
@@ -379,6 +380,53 @@ private slots:
         QCOMPARE(session.leftDocument().normalizedText(), QStringLiteral("Hello\n"));
         QCOMPARE(session.sessionSettings()->value("text.ignoreCase").toBool(), true);
     }
+    void standaloneSaveAsWithNoTabContainer()
+    {
+        struct RestoreDialogs {
+            bool old = QCoreApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+            ~RestoreDialogs() { QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs, old); }
+        } restore;
+        QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto left = directory.filePath("left.txt"), right = directory.filePath("right.txt");
+        const auto target = directory.filePath("copy.txt");
+        writeFile(left, "left source\n");
+        writeFile(right, "right source\n");
+        TextCompareSession session(left, right);
+        QVERIFY(session.open());
+        QVERIFY(session.setText(false, QStringLiteral("standalone edit\n")));
+        QScopedPointer<QWidget> view(session.createWidget());
+        view->show();
+        bool picked = false;
+        QTimer picker;
+        picker.setInterval(10);
+        connect(&picker, &QTimer::timeout, view.data(), [&] {
+            if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
+                picker.stop();
+                dialog->selectFile(target);
+                picked = true;
+                QMetaObject::invokeMethod(dialog, "accept");
+            }
+        });
+        QTimer watchdog;
+        watchdog.setSingleShot(true);
+        connect(&watchdog, &QTimer::timeout, view.data(), [] {
+            if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) dialog->reject();
+        });
+        picker.start(); watchdog.start(10000);
+        auto *button = view->findChild<QPushButton *>(QStringLiteral("saveAsRight"));
+        QVERIFY(button && button->isEnabled());
+        button->click();
+        picker.stop(); watchdog.stop();
+        QVERIFY(picked);
+        QCOMPARE(readFile(target), QByteArray("standalone edit\n"));
+        QCOMPARE(session.rightPath(), target);
+        QVERIFY(!session.isDirty());
+        QCOMPARE(readFile(left), QByteArray("left source\n"));
+        QCOMPARE(readFile(right), QByteArray("right source\n"));
+    }
+
     void saveAsCarriesDestinationSnapshotIntoWriter_data()
     {
         QTest::addColumn<int>("scenario");

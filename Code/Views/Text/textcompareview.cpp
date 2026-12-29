@@ -2,6 +2,7 @@
 #include "linesimilarity.h"
 #include "textcomparesession.h"
 #include "confirmedsavepath.h"
+#include "saveapproval.h"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -691,12 +692,19 @@ void TextCompareView::save(bool left, bool saveAs)
     if (saveAs || document.path().isEmpty()) {
         const QPointer<TextCompareView> owner(this);
         const QPointer<TextCompareSession> session(m_session);
+        const SaveTabApproval original(session.data());
+        const SaveDocumentApproval source(document);
         Merge::OutputFile approval;
         if (!chooseConfirmedSavePath(this, tr("Save text file"), document.path(), &approval, &error)) {
             if (owner && !error.isEmpty()) showError(error);
             return;
         }
-        if (!owner || !session) return;
+        if (!owner || !original.isCurrent()) return;
+        if (session->isSideReadOnly(left)
+            || !source.matches(left ? session->leftDocument() : session->rightDocument())) {
+            showError(saveSourceChangedMessage());
+            return;
+        }
         const bool saved = session->saveSideAs(left, approval.path(), true, &error, &approval);
         if (owner && !saved) showError(error);
     } else if (!m_session->saveSide(left, &error)) showError(error);

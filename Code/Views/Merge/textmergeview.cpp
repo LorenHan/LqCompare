@@ -1,6 +1,7 @@
 #include "textmergeview.h"
 #include "textmergesession.h"
 #include "confirmedsavepath.h"
+#include "mergesaveapproval.h"
 
 #include <QAction>
 #include <QFileDialog>
@@ -319,14 +320,17 @@ void TextMergeView::saveOutput(bool choosePath)
     QString error;
     if (choosePath || m_session->outputPath().isEmpty()) {
         const QPointer<TextMergeView> owner(this);
+        const MergeSaveApproval source(m_session.data());
         Merge::OutputFile approval;
         if (!chooseConfirmedSavePath(this, tr("Save merged output"), m_session->outputPath(), &approval, &error)) {
             if (owner && !error.isEmpty()) showError(error);
             return;
         }
-        if (!owner || !m_session) return;
+        if (!owner || !source.isOriginalTarget()) return;
+        if (!source.beforePathChange()) { showError(saveSourceChangedMessage()); return; }
         if (!m_session->setOutputPath(approval.path(), true, &error, &approval)) { showError(error); return; }
-        if (!owner || !m_session) return;
+        if (!owner || !source.isOriginalTarget()) return;
+        if (!source.afterPathChange(approval)) { showError(saveSourceChangedMessage()); return; }
     }
     if (!m_session->save(&error)) showError(error);
     refresh();

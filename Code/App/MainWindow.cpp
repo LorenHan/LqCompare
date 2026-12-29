@@ -6,6 +6,8 @@
 #include "ribbonlayout.h"
 #include "sessionarea.h"
 #include "confirmedsavepath.h"
+#include "saveapproval.h"
+#include "mergesaveapproval.h"
 #include "comparesession.h"
 #include "textcomparesession.h"
 #include "foldercomparesession.h"
@@ -251,32 +253,51 @@ void MainWindow::registerCommands()
          icon("ribbon_saveas.svg"), QKeySequence::SaveAs,
          [this]() {
              const QPointer<CompareSession> session(m_sessions->currentSession());
+             const SaveTabApproval original(session.data());
+             const auto stillAttached = [&] {
+                 return original.isCurrent()
+                     && m_sessions->sessionAt(m_sessions->indexOf(original.page())) == session.data();
+             };
+             if (!stillAttached()) return;
              if (const QPointer<TextCompareSession> text(qobject_cast<TextCompareSession *>(session.data())); text) {
+                 const SaveDocumentApproval leftBefore(text->leftDocument()), rightBefore(text->rightDocument());
                  QStringList sides;
                  if (!text->isSideReadOnly(true)) sides.append(tr("Left"));
                  if (!text->isSideReadOnly(false)) sides.append(tr("Right"));
                  if (sides.isEmpty()) return;
                  bool accepted=false;
                  const auto side=QInputDialog::getItem(this,tr("Save As"),tr("Which side?"),sides,sides.size()-1,false,&accepted);
-                 if (!accepted || !text) return;
+                 if (!accepted || !stillAttached()) return;
                  const bool left=side==tr("Left");
+                 const auto &source = left ? leftBefore : rightBefore;
+                 const auto sameSide = [&] {
+                     return !text->isSideReadOnly(left)
+                         && source.matches(left ? text->leftDocument() : text->rightDocument());
+                 };
+                 if (!sameSide()) { showError(saveSourceChangedMessage()); return; }
                  Merge::OutputFile approval;
                  QString error;
                  if (!chooseConfirmedSavePath(this, tr("Save As"), left?text->leftPath():text->rightPath(), &approval, &error)) {
                      if (!error.isEmpty()) showError(error);
                      return;
                  }
-                 if (text && !text->saveSideAs(left,approval.path(),true,&error,&approval)) showError(error);
+                 if (!stillAttached()) return;
+                 if (!sameSide()) { showError(saveSourceChangedMessage()); return; }
+                 if (!text->saveSideAs(left,approval.path(),true,&error,&approval)) showError(error);
              } else if (const QPointer<TextMergeSession> merge(qobject_cast<TextMergeSession *>(session.data())); merge) {
+                 const MergeSaveApproval source(merge.data());
                  Merge::OutputFile approval;
                  QString error;
                  if (!chooseConfirmedSavePath(this, tr("Save Merged As"), merge->outputPath(), &approval, &error)) {
                      if (!error.isEmpty()) showError(error);
                      return;
                  }
-                 if (!merge) return;
+                 if (!stillAttached()) return;
+                 if (!source.beforePathChange()) { showError(saveSourceChangedMessage()); return; }
                  if (!merge->setOutputPath(approval.path(),true,&error,&approval)) { showError(error); return; }
-                 if (merge && !merge->save(&error)) showError(error);
+                 if (!stillAttached()) return;
+                 if (!source.afterPathChange(approval)) { showError(saveSourceChangedMessage()); return; }
+                 if (!merge->save(&error)) showError(error);
              }
          }});
 
@@ -855,14 +876,23 @@ void MainWindow::saveCurrent()
     if (!session->canSave() && !qobject_cast<TextMergeSession *>(session.data())) return;
     if (const QPointer<TextMergeSession> merge(qobject_cast<TextMergeSession *>(session.data())); merge) {
         if (merge->outputPath().isEmpty()) {
+            const SaveTabApproval original(session.data());
+            const auto stillAttached = [&] {
+                return original.isCurrent()
+                    && m_sessions->sessionAt(m_sessions->indexOf(original.page())) == session.data();
+            };
+            const MergeSaveApproval source(merge.data());
             Merge::OutputFile approval;
             QString error;
             if (!chooseConfirmedSavePath(this, tr("Save Merged Output"), {}, &approval, &error)) {
                 if (!error.isEmpty()) showError(error);
                 return;
             }
-            if (!merge) return;
+            if (!stillAttached()) return;
+            if (!source.beforePathChange()) { showError(saveSourceChangedMessage()); return; }
             if (!merge->setOutputPath(approval.path(),true,&error,&approval)) { showError(error); return; }
+            if (!stillAttached()) return;
+            if (!source.afterPathChange(approval)) { showError(saveSourceChangedMessage()); return; }
         }
     }
     QString error;
