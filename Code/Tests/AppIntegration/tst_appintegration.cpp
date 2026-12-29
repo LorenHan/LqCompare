@@ -34,6 +34,8 @@
 #include <QPainter>
 #include <QPointer>
 #include <QProxyStyle>
+#include <QProcess>
+#include <QProcessEnvironment>
 #include <QPushButton>
 #include <QSettings>
 #include <QScreen>
@@ -588,6 +590,167 @@ private slots:
     {
         QCoreApplication::setOrganizationName(m_oldOrganization);
         QCoreApplication::setApplicationName(m_oldApplication);
+    }
+
+    void waitExitDoesNotDiscardReopenedSession_data()
+    {
+        QTest::addColumn<int>("mode"); // 0 compare, 1 unsaved merge, 2 saved merge, 3 non-wait
+        QTest::addColumn<bool>("reopen");
+        QTest::newRow("compare-empty") << 0 << false;
+        QTest::newRow("compare-reopened") << 0 << true;
+        QTest::newRow("unsaved-merge-empty") << 1 << false;
+        QTest::newRow("unsaved-merge-reopened") << 1 << true;
+        QTest::newRow("saved-merge-empty") << 2 << false;
+        QTest::newRow("saved-merge-reopened") << 2 << true;
+        QTest::newRow("ordinary-reopened") << 3 << true;
+    }
+
+    void waitExitDoesNotDiscardReopenedSession()
+    {
+        QFETCH(int, mode);
+        QFETCH(bool, reopen);
+        // Wait mode intentionally exits QApplication, not merely a dialog's
+        // nested loop. Use a fresh test process per case so that an actual
+        // application event-loop exit cannot interfere with the other tests.
+        const auto childFlag = QByteArrayLiteral("LQCOMPARE_TEST_WAIT_EXIT_CHILD");
+        if (!qEnvironmentVariableIsSet(childFlag.constData())) {
+            QProcess child;
+            QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+            environment.insert(QString::fromLatin1(childFlag), QStringLiteral("1"));
+            child.setProcessEnvironment(environment);
+            child.setProcessChannelMode(QProcess::MergedChannels);
+            child.start(QCoreApplication::applicationFilePath(),
+                {QStringLiteral("waitExitDoesNotDiscardReopenedSession:") + QString::fromLatin1(QTest::currentDataTag())});
+            QVERIFY2(child.waitForStarted(10000), qPrintable(child.errorString()));
+            if (!child.waitForFinished(25000)) {
+                child.kill();
+                child.waitForFinished(5000);
+                QFAIL("Wait-mode child failed to finish its real application event loop");
+            }
+            QCOMPARE(child.exitStatus(), QProcess::NormalExit);
+            QVERIFY2(child.exitCode() == 0, child.readAll().constData());
+            return;
+        }
+
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto left = directory.filePath(QStringLiteral("left.txt"));
+        const auto right = directory.filePath(QStringLiteral("right.txt"));
+        const auto base = directory.filePath(QStringLiteral("ancestor.txt"));
+        const auto output = directory.filePath(QStringLiteral("merged.txt"));
+        const auto newLeft = directory.filePath(QStringLiteral("new-left.txt"));
+        const auto newRight = directory.filePath(QStringLiteral("new-right.txt"));
+        const QByteArray sourceLeft("shared change\n"), sourceRight("shared change\n");
+        const QByteArray sourceBase("ancestor\n"), replacementLeft("new left\n"), replacementRight("new right\n");
+        writeFile(left, sourceLeft);
+        writeFile(right, sourceRight);
+        writeFile(base, sourceBase);
+        writeFile(newLeft, replacementLeft);
+        writeFile(newRight, replacementRight);
+
+        const bool merge = mode == 1 || mode == 2;
+        QStringList arguments{QStringLiteral("--left=") + left, QStringLiteral("--right=") + right,
+                              merge ? QStringLiteral("--type=text-merge") : QStringLiteral("--type=text")};
+        if (mode != 3) arguments.append(QStringLiteral("--wait"));
+        if (merge) arguments.append({QStringLiteral("--base=") + base, QStringLiteral("--output=") + output});
+        const auto request = Cli::parse(arguments);
+        QVERIFY2(request.ok(), qPrintable(request.error));
+        QCOMPARE(request.request.wait, mode != 3);
+        QVERIFY(!Cli::requiresHeadless(request.request));
+        const auto replacementRequest = Cli::parse({QStringLiteral("--type=text"),
+            QStringLiteral("--left=") + newLeft, QStringLiteral("--right=") + newRight});
+        QVERIFY(replacementRequest.ok());
+
+        // These are the same MainWindow calls made by the production CLI
+        // startup, with real sessions and files rather than mocked signals.
+        MainWindow window;
+        auto *area = sessions(window);
+        QVERIFY(area);
+        if (request.request.wait)
+            window.configureWaitMode(request.request.sessionType == QLatin1String("text-merge")
+                || !request.request.base.isEmpty() || !request.request.output.isEmpty());
+        window.show();
+        QVERIFY(window.openRequest(request.request));
+        QCOMPARE(area->sessionCount(), 1);
+        if (merge) {
+            auto *mergeSession = qobject_cast<TextMergeSession *>(area->currentSession());
+            QVERIFY(mergeSession && mergeSession->unresolvedCount() == 0);
+            if (mode == 2) {
+                QString error;
+                QVERIFY2(mergeSession->save(&error), qPrintable(error));
+                QVERIFY(mergeSession->hasSavedOutput());
+            } else {
+                QVERIFY(!mergeSession->hasSavedOutput());
+            }
+        }
+
+        const QString edited = QStringLiteral("unsaved replacement\n");
+        QPointer<TextCompareSession> replacement;
+        bool firstClosed = false, newOpened = false, newEdited = false;
+        bool checkpointRan = false, replacementPreserved = false, vetoed = false, finalClosed = false;
+        int confirmations = 0;
+        QTimer watchdog;
+        watchdog.setSingleShot(true);
+        QObject::connect(&watchdog, &QTimer::timeout, &window, [] { QCoreApplication::exit(99); });
+        watchdog.start(10000);
+        QTimer::singleShot(0, &window, [&] {
+            firstClosed = area->closeSession(area->currentIndex());
+            if (!firstClosed || area->sessionCount() != 0) {
+                QCoreApplication::exit(98);
+                return;
+            }
+            if (!reopen) return; // legitimate wait completion
+            // The wait callback is already queued. Open and edit a different
+            // session BEFORE control returns to the application's event loop.
+            newOpened = window.openRequest(replacementRequest.request);
+            replacement = qobject_cast<TextCompareSession *>(area->currentSession());
+            newEdited = replacement && replacement->setText(false, edited) && replacement->isDirty();
+            if (!newOpened || !newEdited) {
+                QCoreApplication::exit(98);
+                return;
+            }
+            // Give queued zero-time callbacks a full turn to execute. On the
+            // old code the application exits before this checkpoint.
+            QTimer::singleShot(150, &window, [&] {
+                checkpointRan = true;
+                replacementPreserved = replacement && area->currentSession() == replacement.data()
+                    && area->sessionCount() == 1 && replacement->isDirty()
+                    && replacement->rightDocument().normalizedText() == edited;
+                area->setClosePrompt([&](CompareSession *session) {
+                    if (session == replacement.data()) ++confirmations;
+                    return SessionArea::CloseChoice::Cancel;
+                });
+                vetoed = !window.close() && area->sessionCount() == 1
+                    && replacement && replacement->isDirty();
+                area->setClosePrompt([&](CompareSession *session) {
+                    if (session == replacement.data()) ++confirmations;
+                    return SessionArea::CloseChoice::Discard;
+                });
+                finalClosed = area->closeSession(area->currentIndex());
+                // A normal non-wait window stays alive even when all tabs
+                // close; end that control explicitly, not through wait mode.
+                if (mode == 3) QTimer::singleShot(100, &window, [] { QCoreApplication::exit(23); });
+            });
+        });
+        const int code = QApplication::exec();
+        watchdog.stop();
+        QVERIFY(firstClosed);
+        if (reopen) {
+            QVERIFY(newOpened && newEdited);
+            QVERIFY2(checkpointRan, "Wait mode exited while a newly opened dirty session was still present");
+            QVERIFY(replacementPreserved);
+            QVERIFY(vetoed && finalClosed);
+            QCOMPARE(confirmations, 2);
+        }
+        QCOMPARE(area->sessionCount(), 0);
+        QCOMPARE(code, mode == 1 ? 1 : mode == 3 ? 23 : 0);
+        QCOMPARE(readFile(left), sourceLeft);
+        QCOMPARE(readFile(right), sourceRight);
+        QCOMPARE(readFile(base), sourceBase);
+        QCOMPARE(readFile(newLeft), replacementLeft);
+        QCOMPARE(readFile(newRight), replacementRight);
+        if (mode == 2) QCOMPARE(readFile(output), sourceLeft);
+        else QVERIFY(!QFile::exists(output));
     }
 
     void homeAvailabilityAndQuickAccessAreReal()

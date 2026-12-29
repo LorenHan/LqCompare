@@ -1015,6 +1015,9 @@ void MainWindow::configureWaitMode(bool merge)
     });
     connect(m_sessions,&SessionArea::sessionCountChanged,this,[this](int count) {
         if (m_waitMode && count==0) QTimer::singleShot(0,this,[this] {
+            // A new session may have opened before this queued completion.
+            // Do not exit (and bypass unsaved-change confirmation) with it open.
+            if (!m_waitMode || m_sessions->sessionCount()!=0) return;
             QCoreApplication::exit(m_waitForMerge && !m_waitMergeSaved ? 1 : 0);
         });
     });
