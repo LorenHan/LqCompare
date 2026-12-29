@@ -54,6 +54,7 @@ public:
     bool resolveCurrent(Merge::Resolution choice, QString *error = nullptr);
     bool markCurrentResolved(bool resolved, QString *error = nullptr);
     bool selectBlock(int block);
+    void clearBlockSelection();
     void selectOutputPosition(int position);
 
 public slots:

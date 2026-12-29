@@ -420,6 +420,12 @@ bool TextMergeSession::selectBlock(int block)
     emit currentBlockChanged(block);
     return true;
 }
+void TextMergeSession::clearBlockSelection()
+{
+    if (m_currentBlock < 0) return;
+    m_currentBlock = -1;
+    emit currentBlockChanged(m_currentBlock);
+}
 void TextMergeSession::selectOutputPosition(int position)
 {
     const int block = blockAt(position);

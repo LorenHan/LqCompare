@@ -10,6 +10,7 @@
 #include <QLabel>
 #include <QListWidget>
 #include <QMessageBox>
+#include <QMouseEvent>
 #include <QPlainTextEdit>
 #include <QScrollBar>
 #include <QScopedValueRollback>
@@ -21,6 +22,7 @@
 #include <QTimer>
 #include <QToolBar>
 #include <QVBoxLayout>
+#include <functional>
 
 namespace LqCompare {
 namespace {
@@ -30,6 +32,19 @@ QString mergeEditorText(const QPlainTextEdit *editor)
     QString text = editor->document()->toRawText();
     return text.replace(QChar::ParagraphSeparator, QLatin1Char('\n'));
 }
+
+// A click on the caret itself does not emit cursorPositionChanged, but must
+// still select this source's block if the output or another pane moved.
+class MergeSourcePane : public QPlainTextEdit {
+public:
+    explicit MergeSourcePane(QWidget *parent) : QPlainTextEdit(parent) {}
+    std::function<void()> clicked;
+protected:
+    void mouseReleaseEvent(QMouseEvent *event) override {
+        QPlainTextEdit::mouseReleaseEvent(event);
+        if (event->button() == Qt::LeftButton && clicked) clicked();
+    }
+};
 
 class MergeEditor : public QPlainTextEdit {
 public:
@@ -141,9 +156,19 @@ TextMergeView::TextMergeView(TextMergeSession *session, QWidget *parent)
         label->setWordWrap(true); label->setTextInteractionFlags(Qt::TextSelectableByMouse);
         label->setTextFormat(Qt::PlainText);
         column->addWidget(label);
-        *editor = output ? new MergeEditor(session, container) : new QPlainTextEdit(container);
+        if (output) *editor = new MergeEditor(session, container);
+        else {
+            auto *source = new MergeSourcePane(container);
+            *editor = source;
+            const auto navigate = [this, source] { selectSourcePosition(source); };
+            source->clicked = navigate;
+            connect(source, &QPlainTextEdit::cursorPositionChanged, this, navigate);
+        }
         (*editor)->setObjectName(name);
         (*editor)->setReadOnly(!output);
+        // Read-only Qt editors normally allow only mouse selection. Keep the
+        // inputs non-editable, but support ordinary keyboard caret navigation.
+        if (!output) (*editor)->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
         (*editor)->setLineWrapMode(QPlainTextEdit::NoWrap);
         (*editor)->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
         column->addWidget(*editor, 1);
@@ -269,7 +294,52 @@ void TextMergeView::refresh()
     highlight(false);
     m_refreshing = false;
 }
-void TextMergeView::highlight(bool navigate)
+void TextMergeView::selectSourcePosition(QPlainTextEdit *source)
+{
+    if (m_refreshing || !m_session || !m_output || m_session->state() != CompareSession::State::Open)
+        return;
+
+    const bool left = source == m_left;
+    const bool right = source == m_right;
+    const auto &document = left ? m_session->leftDocument()
+        : right ? m_session->rightDocument() : m_session->baseDocument();
+    const auto &lines = document.lines();
+    const auto cursor = source->textCursor();
+    const int line = cursor.blockNumber();
+    int target = -1;
+    // Merge inputs reject literal paragraph separators. Our normalized display
+    // has one Qt block per original line, plus a phantom block after a final
+    // terminator. Verify that mapping rather than assigning empty or ambiguous
+    // source positions to the previously selected difference.
+    const int expectedBlocks = lines.isEmpty() ? 1
+        : lines.size() + (lines.last().eol == Text::Eol::None ? 0 : 1);
+    if (line >= 0 && line < lines.size()
+        && source->document()->blockCount() == expectedBlocks
+        && cursor.block().text() == lines[line].text) {
+        const auto &blocks = m_session->mergeResult().blocks;
+        for (int i = 0; i < blocks.size(); ++i) {
+            const auto &block = blocks[i];
+            const int start = left ? block.leftStart : right ? block.rightStart : block.baseStart;
+            const int count = left ? block.leftCount : right ? block.rightCount : block.baseCount;
+            if (count <= 0 || line < start || line - start >= count) continue;
+            if (target >= 0) { target = -1; break; }
+            target = i;
+        }
+    }
+    if (target == m_session->currentBlock()) return;
+    {
+        // The originating read-only pane must keep its caret and selection.
+        // Selecting the block synchronously refreshes the decision target; the
+        // regular navigation callback would otherwise move the source caret.
+        const QScopedValueRollback<bool> refreshing(m_refreshing, true);
+        if (target >= 0) m_session->selectBlock(target);
+        else m_session->clearBlockSelection();
+    }
+    refresh();
+    highlight(true, source);
+}
+
+void TextMergeView::highlight(bool navigate, QPlainTextEdit *origin)
 {
     if (!m_session) return;
     QList<QTextEdit::ExtraSelection> left, base, right, output;
@@ -297,7 +367,8 @@ void TextMergeView::highlight(bool navigate)
     m_right->setExtraSelections(right); m_output->setExtraSelections(output);
     if (!navigate || current < 0 || current >= blocks.size()) return;
     const bool previous = m_refreshing; m_refreshing = true;
-    auto locate = [](QPlainTextEdit *edit, int position) {
+    auto locate = [origin](QPlainTextEdit *edit, int position) {
+        if (edit == origin) return;
         const QSignalBlocker blocker(edit);
         auto cursor = edit->textCursor();
         cursor.setPosition(qBound(0, position, edit->document()->characterCount() - 1));

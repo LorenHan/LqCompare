@@ -15,7 +15,8 @@ public:
 private:
     void setUseLocalShortcuts(bool enabled);
     void refresh();
-    void highlight(bool navigate);
+    void highlight(bool navigate, QPlainTextEdit *origin = nullptr);
+    void selectSourcePosition(QPlainTextEdit *source);
     void saveOutput(bool choosePath);
     void showError(const QString &error);
     QPointer<TextMergeSession> m_session;
