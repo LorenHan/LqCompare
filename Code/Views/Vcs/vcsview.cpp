@@ -132,6 +132,9 @@ public:
     QVector<Commit> commits;
     QLineEdit *path = nullptr, *leftRevision = nullptr, *rightRevision = nullptr;
     QComboBox *mode = nullptr;
+    QLineEdit *changePathFilter = nullptr;
+    QComboBox *changeTypeFilter = nullptr;
+    QLabel *changeVisibleCount = nullptr;
     QPushButton *refreshButton = nullptr, *cancelButton = nullptr, *compareButton = nullptr, *loadMoreButton = nullptr;
     QTreeWidget *files = nullptr, *history = nullptr;
     QPlainTextEdit *details = nullptr;
@@ -145,6 +148,15 @@ public:
         emit q->statusChanged(message);
     }
 
+    int selectedChangeIndex() const
+    {
+        auto *item = files->currentItem();
+        if (!item || item->isHidden() || !item->isSelected()) return -1;
+        bool valid = false;
+        const int index = item->data(0, Qt::UserRole).toInt(&valid);
+        return valid && index >= 0 && index < changes.size() ? index : -1;
+    }
+
     void updateControls()
     {
         const QString unavailable = QStringLiteral("未检测到 git 可执行文件");
@@ -155,7 +167,9 @@ public:
         progress->setVisible(busy);
         files->setEnabled(available && repositoryReady);
         history->setEnabled(available && repositoryReady);
-        compareButton->setEnabled(available && repositoryReady && !busy && files->currentItem());
+        changePathFilter->setEnabled(available && repositoryReady);
+        changeTypeFilter->setEnabled(available && repositoryReady);
+        compareButton->setEnabled(available && repositoryReady && !busy && selectedChangeIndex() >= 0);
         loadMoreButton->setEnabled(available && repositoryReady && !busy && hasMore);
         for (QWidget *widget : QList<QWidget *>{mode, refreshButton, compareButton, loadMoreButton})
             widget->setToolTip(available ? QString() : unavailable);
@@ -222,6 +236,54 @@ public:
         }));
     }
 
+    // Display-only filtering of the already applied, path-scoped Git result.
+    // Never rebuild/reindex the items or query the repository on a filter edit.
+    void applyChangeFilters(bool selectFirstVisible = false)
+    {
+        const QSignalBlocker blocker(files);
+        const QString query = changePathFilter->text();
+        const QString type = changeTypeFilter->currentData().toString();
+        auto *current = files->currentItem();
+        const int currentColumn = files->currentColumn();
+        const bool hadSelection = current && current->isSelected();
+        QTreeWidgetItem *firstVisible = nullptr;
+        int visible = 0;
+        for (int row = 0; row < files->topLevelItemCount(); ++row) {
+            auto *item = files->topLevelItem(row);
+            bool valid = false;
+            const int index = item->data(0, Qt::UserRole).toInt(&valid);
+            bool matches = false;
+            if (valid && index >= 0 && index < changes.size()) {
+                const auto &change = changes.at(index);
+                const bool pathMatches = query.isEmpty()
+                    || change.path.contains(query, Qt::CaseInsensitive)
+                    || change.oldPath.contains(query, Qt::CaseInsensitive);
+                matches = pathMatches && (type.isEmpty() || changeLabel(change) == type);
+            }
+            if (item->isHidden() == matches) item->setHidden(!matches);
+            if (matches) {
+                if (!firstVisible) firstVisible = item;
+                ++visible;
+            }
+        }
+        if (selectFirstVisible) {
+            // A newly loaded result keeps the existing initial-selection
+            // behavior, but its initial target must actually be visible.
+            files->clearSelection();
+            files->setCurrentItem(firstVisible);
+        } else if (!hadSelection || current->isHidden()) {
+            // Never silently substitute another file for a filtered-out
+            // selection, even when a later filter edit reveals more rows.
+            files->clearSelection();
+            files->setCurrentItem(nullptr);
+        } else if (files->currentItem() != current || !current->isSelected()) {
+            files->clearSelection();
+            files->setCurrentItem(current, currentColumn);
+        }
+        changeVisibleCount->setText(QStringLiteral("可见 %1 / 共 %2").arg(visible).arg(changes.size()));
+        updateControls();
+    }
+
     void populateFiles(const QVector<Change> &value)
     {
         changes = value;
@@ -236,8 +298,7 @@ public:
             item->setToolTip(2, change.path);
             if (change.conflict) item->setForeground(0, QColor(Qt::darkRed));
         }
-        if (files->topLevelItemCount()) files->setCurrentItem(files->topLevelItem(0));
-        updateControls();
+        applyChangeFilters(true);
     }
 
     void setDirection(const QString &a, const QString &b)
@@ -275,8 +336,7 @@ public:
         available = true; // An explicit refresh also retries unavailable backends.
         repositoryReady = false;
         hasMore = false;
-        changes.clear();
-        files->clear();
+        populateFiles({});
         { const QSignalBlocker blocker(history); history->clear(); commits.clear(); }
         details->clear();
         const QString requestedPath = path->text();
@@ -416,9 +476,9 @@ public:
 
     void compare()
     {
-        if (busy || !repositoryReady || !files->currentItem()) return;
-        const int index = files->currentItem()->data(0, Qt::UserRole).toInt();
-        if (index < 0 || index >= changes.size()) return;
+        if (busy || !available || !repositoryReady) return;
+        const int index = selectedChangeIndex();
+        if (index < 0) return;
         const Change change = changes.at(index);
         if (change.conflict && left.kind == SourceKind::Index) {
             showError({ErrorCode::Conflict, QStringLiteral("此文件存在未解决的暂存区冲突，无法读取 stage 0。可与 HEAD 比对，或使用三方合并处理冲突。"), {}});
@@ -534,6 +594,37 @@ public:
         details->setReadOnly(true);
         details->setMaximumHeight(220);
         rightLayout->addWidget(details);
+
+        auto *changeFilterRow = new QHBoxLayout;
+        changePathFilter = new QLineEdit(rightPanel);
+        changePathFilter->setObjectName(QStringLiteral("vcsChangePathFilter"));
+        changePathFilter->setPlaceholderText(QStringLiteral("筛选旧路径或新路径"));
+        changePathFilter->setAccessibleName(QStringLiteral("变更文件路径筛选"));
+        changePathFilter->setToolTip(QStringLiteral("按实际旧路径或新路径的字面文本筛选（不区分大小写），不重新查询 Git。"));
+        changePathFilter->setClearButtonEnabled(true);
+        changeFilterRow->addWidget(changePathFilter, 1);
+        changeTypeFilter = new QComboBox(rightPanel);
+        changeTypeFilter->setObjectName(QStringLiteral("vcsChangeTypeFilter"));
+        changeTypeFilter->setAccessibleName(QStringLiteral("变更类型筛选"));
+        changeTypeFilter->setToolTip(QStringLiteral("与路径筛选同时生效。"));
+        changeTypeFilter->addItem(QStringLiteral("全部类型"), QString());
+        // Use exactly the same status categorization as the change rows.
+        for (const QString &state : {QStringLiteral("M"), QStringLiteral("A"), QStringLiteral("D"),
+                                    QStringLiteral("R"), QStringLiteral("C"), QStringLiteral("T"),
+                                    QStringLiteral("U"), QStringLiteral("??"), QStringLiteral("!!")}) {
+            Change example;
+            example.status = state;
+            example.conflict = state == QStringLiteral("U");
+            const QString label = changeLabel(example);
+            changeTypeFilter->addItem(label, label);
+        }
+        changeFilterRow->addWidget(changeTypeFilter);
+        changeVisibleCount = new QLabel(QStringLiteral("可见 0 / 共 0"), rightPanel);
+        changeVisibleCount->setObjectName(QStringLiteral("vcsChangeVisibleCount"));
+        changeVisibleCount->setTextFormat(Qt::PlainText);
+        changeVisibleCount->setToolTip(QStringLiteral("当前比较结果中可见的变更文件数 / 全部变更文件数。"));
+        changeFilterRow->addWidget(changeVisibleCount);
+        rightLayout->addLayout(changeFilterRow);
         files = new QTreeWidget(rightPanel);
         files->setObjectName(QStringLiteral("vcsChanges"));
         files->setHeaderLabels({QStringLiteral("状态"), QStringLiteral("旧路径"), QStringLiteral("路径")});
@@ -575,6 +666,9 @@ public:
         QObject::connect(mode, QOverload<int>::of(&QComboBox::currentIndexChanged), q, [this](int index) {
             q->setMode(static_cast<Mode>(index));
         });
+        QObject::connect(changePathFilter, &QLineEdit::textChanged, q, [this] { applyChangeFilters(); });
+        QObject::connect(changeTypeFilter, QOverload<int>::of(&QComboBox::currentIndexChanged), q,
+                         [this](int) { applyChangeFilters(); });
         QObject::connect(files, &QTreeWidget::itemSelectionChanged, q, [this] { updateControls(); });
         QObject::connect(files, &QTreeWidget::itemDoubleClicked, q, [this] { compare(); });
         QObject::connect(compareButton, &QPushButton::clicked, q, [this] { compare(); });

@@ -4,6 +4,8 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QInputMethodEvent>
+#include <QKeySequence>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMutex>
@@ -274,6 +276,47 @@ private:
     QThreadPool *const pool;
     const int threads;
 };
+
+// Open the actual popup and accept one row by keyboard. A just-opened
+// QComboBox deliberately suppresses quick mouse releases until real pointer
+// movement or its double-click interval; using its native keyboard path
+// avoids relying on that timing. Do not change intermediate closed-combo
+// values (that would issue separate filters or Git queries).
+bool chooseVcsFilterComboItem(QComboBox *combo, int row)
+{
+    if (!combo || !combo->isVisible() || !combo->isEnabled()
+        || row < 0 || row >= combo->count()) return false;
+    const int original = combo->currentIndex();
+    if (original == row) return true;
+    QSignalSpy activated(combo, QOverload<int>::of(&QComboBox::activated));
+    QSignalSpy changed(combo, QOverload<int>::of(&QComboBox::currentIndexChanged));
+    QTest::mouseClick(combo, Qt::LeftButton);
+    auto *popup = combo->view();
+    QCoreApplication::processEvents();
+    if (!popup || !popup->isVisible() || !popup->hasFocus()) return false;
+    const auto pendingSelection = [&]() {
+        return popup->isVisible() && popup->hasFocus() && combo->currentIndex() == original
+            && activated.isEmpty() && changed.isEmpty();
+    };
+    QTest::keyClick(popup, Qt::Key_Home);
+    if (!pendingSelection() || popup->currentIndex().row() != 0) return false;
+    for (int step = 1; step <= row; ++step) {
+        QTest::keyClick(popup, Qt::Key_Down);
+        if (!pendingSelection() || popup->currentIndex().row() != step) return false;
+    }
+    QCoreApplication::processEvents();
+    const QModelIndex index = combo->model()->index(row, combo->modelColumn(),
+                                                    combo->rootModelIndex());
+    const QRect visibleRect = popup->visualRect(index).intersected(popup->viewport()->rect());
+    const QPoint position = visibleRect.center();
+    if (!pendingSelection() || popup->currentIndex() != index
+        || visibleRect.isEmpty() || !popup->viewport()->rect().contains(position)
+        || popup->indexAt(position) != index) return false;
+    QTest::keyClick(popup, Qt::Key_Return);
+    return combo->currentIndex() == row && !popup->isVisible()
+        && activated.size() == 1 && activated.first().first().toInt() == row
+        && changed.size() == 1 && changed.first().first().toInt() == row;
+}
 
 QByteArray readFile(const QString &path)
 {
@@ -711,6 +754,429 @@ private slots:
             QTest::qWait(50);
             QVERIFY(view.grab().save(screenshot));
         }
+    }
+
+    void changeListFiltersAppliedResults_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::newRow("literal-path-rename-old-and-new") << 0;
+        QTest::newRow("existing-change-type-categories") << 1;
+        QTest::newRow("combined-filter-retains-or-clears-selection") << 2;
+        QTest::newRow("refresh-and-mode-reapply-filter") << 3;
+        QTest::newRow("history-commit-reapplies-filter") << 4;
+        QTest::newRow("scope-and-independent-view") << 5;
+        QTest::newRow("existing-unfiltered-readonly-compare-control") << 6;
+    }
+
+    void changeListFiltersAppliedResults()
+    {
+        QFETCH(int, mode);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString alpha = QStringLiteral("docs/Alpha [1].TXT");
+        const QString renamedFrom = QStringLiteral("docs/测量 old.txt");
+        const QString renamedTo = QStringLiteral("archive/新名字.txt");
+        const QString added = QStringLiteral("docs/Alpha 2.csv");
+        const QString deleted = QStringLiteral("docs/omit.txt");
+        const QString copied = QStringLiteral("docs/copied.txt");
+        const QString untracked = QStringLiteral("docs/notes.txt");
+        const QString typed = QStringLiteral("docs/type.txt");
+        const QString conflict = QStringLiteral("docs/conflict.txt");
+        const QString ignored = QStringLiteral("docs/ignored.txt");
+        Change conflictChange = change("U", conflict);
+        conflictChange.conflict = true;
+        const QVector<Change> initial{
+            change("M", alpha), change("R100", renamedTo, renamedFrom),
+            change("A", added), change("D", deleted), change("C100", copied, "source.txt"),
+            change("??", untracked), change("T", typed), conflictChange, change("!!", ignored)
+        };
+        auto backend = QSharedPointer<FakeBackend>::create();
+        backend->setChanges(initial);
+        backend->setCommits({commit("selected-commit", {"first-parent"}),
+                             commit("other-commit", {"other-parent"})});
+        QString root = directory.path();
+        if (mode == 5) {
+            QVERIFY(QDir(root).mkdir("docs"));
+            backend->setRoot(root);
+            // Rename whose OLD path is in scope must remain in the applied
+            // result. An unrelated out-of-scope file must never reappear.
+            auto scoped = initial;
+            scoped.append(change("M", "unrelated/outside.txt"));
+            backend->setChanges(scoped);
+            root = directory.filePath("docs");
+        }
+        VcsView view(root, backend);
+        if (mode == 4) view.setMode(VcsView::History);
+        view.resize(1050, 600);
+        view.show();
+        view.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&view));
+        auto *changes = view.findChild<QTreeWidget *>("vcsChanges");
+        auto *compare = view.findChild<QPushButton *>("vcsCompare");
+        auto *direction = view.findChild<QLabel *>("vcsDirection");
+        QVERIFY(changes && compare && direction);
+        QTRY_COMPARE(changes->topLevelItemCount(), initial.size());
+        QTRY_VERIFY(!view.isBusy());
+        QVERIFY(compare->isEnabled());
+        QVERIFY(!backend->diffCalls().isEmpty());
+        const QString originalDirection = direction->text();
+        QStringList allPaths;
+        for (int i = 0; i < initial.size(); ++i) {
+            QCOMPARE(changes->topLevelItem(i)->data(0, Qt::UserRole).toInt(), i);
+            QCOMPARE(changes->topLevelItem(i)->text(2), initial.at(i).path);
+            QCOMPARE(changes->topLevelItem(i)->text(1), initial.at(i).oldPath);
+            QCOMPARE(changes->topLevelItem(i)->text(0), changeLabel(initial.at(i)));
+            allPaths.append(initial.at(i).path);
+        }
+
+        QSignalSpy comparisons(&view, &VcsView::compareRequested);
+        auto clickItem = [](QTreeWidget *tree, QTreeWidgetItem *item) {
+            if (!tree || !item || item->isHidden()) return false;
+            tree->scrollToItem(item, QAbstractItemView::EnsureVisible);
+            const QRect rect = tree->visualItemRect(item);
+            if (!tree->viewport()->rect().contains(rect.center())
+                || tree->itemAt(rect.center()) != item) return false;
+            QTest::mouseClick(tree->viewport(), Qt::LeftButton, Qt::NoModifier, rect.center());
+            return tree->currentItem() == item && item->isSelected();
+        };
+        if (mode == 6) {
+            // Old feature control: the actual visible renamed row opens
+            // the original read-only old/new byte snapshots.
+            QVERIFY(clickItem(changes, changes->topLevelItem(1)));
+            QTest::mouseClick(compare, Qt::LeftButton);
+            QTRY_COMPARE(comparisons.size(), 1);
+            const auto result = qvariant_cast<Comparison>(comparisons.first().at(0));
+            QCOMPARE(readFile(result.leftPath), FakeBackend::payload(renamedFrom, Source::at(QString(40, 'a'))));
+            QCOMPARE(readFile(result.rightPath), FakeBackend::payload(renamedTo, Source::workingTree()));
+            QVERIFY(result.lifetime);
+            auto calls = backend->contentCalls();
+            QCOMPARE(calls.size(), 2);
+            QCOMPARE(calls.at(0).path, renamedFrom);
+            QCOMPARE(calls.at(1).path, renamedTo);
+            return;
+        }
+
+        auto *pathFilter = view.findChild<QLineEdit *>("vcsChangePathFilter");
+        auto *typeFilter = view.findChild<QComboBox *>("vcsChangeTypeFilter");
+        auto *count = view.findChild<QLabel *>("vcsChangeVisibleCount");
+        QVERIFY2(pathFilter && typeFilter && count, "Missing change-list path/type/visible-count controls");
+        QVERIFY(pathFilter->isVisible() && typeFilter->isVisible() && count->isVisible());
+        QVERIFY(pathFilter->isEnabled() && typeFilter->isEnabled());
+        QCOMPARE(pathFilter->text(), QString());
+        QCOMPARE(typeFilter->currentIndex(), 0);
+        const QString allTypes = typeFilter->itemText(0);
+        QVERIFY(!allTypes.isEmpty());
+        auto visiblePaths = [](QTreeWidget *tree) {
+            QStringList result;
+            for (int i = 0; i < tree->topLevelItemCount(); ++i) {
+                auto *item = tree->topLevelItem(i);
+                if (!item->isHidden()) result.append(item->text(2));
+            }
+            return result;
+        };
+        auto verifyCount = [&](int visible, int total) {
+            // This is a dedicated scope count, not a misleading new Git
+            // query count or a replacement for the operation/error status.
+            QCOMPARE(count->text(), QStringLiteral("可见 %1 / 共 %2").arg(visible).arg(total));
+            QCOMPARE(visiblePaths(changes).size(), visible);
+        };
+        QCOMPARE(visiblePaths(changes), allPaths);
+        verifyCount(allPaths.size(), allPaths.size());
+        const auto setPath = [&](const QString &query) {
+            QTest::mouseClick(pathFilter, Qt::LeftButton);
+            if (!pathFilter->hasFocus()) return false;
+            QTest::keySequence(pathFilter, QKeySequence::SelectAll);
+            QTest::keyClick(pathFilter, Qt::Key_Backspace);
+            if (!query.isEmpty()) {
+                bool ascii = true;
+                for (QChar ch : query) if (ch.unicode() > 127) ascii = false;
+                if (ascii) {
+                    QTest::keyClicks(pathFilter, query);
+                } else {
+                    // Native text entry for an IME-committed Unicode path,
+                    // not direct production setter or display transliteration.
+                    QInputMethodEvent input;
+                    input.setCommitString(query);
+                    QCoreApplication::sendEvent(pathFilter, &input);
+                }
+            }
+            return pathFilter->text() == query;
+        };
+        const auto chooseCombo = [](QComboBox *combo, int index) {
+            return chooseVcsFilterComboItem(combo, index);
+        };
+        const auto setType = [&](const QString &label) {
+            return chooseCombo(typeFilter, typeFilter->findText(label, Qt::MatchExactly));
+        };
+        const int detectsBefore = backend->detectCalls();
+        const auto diffsBefore = backend->diffCalls().size();
+        const auto logsBefore = backend->logCalls().size();
+        const auto contentsBefore = backend->contentCalls().size();
+
+        if (mode == 0) {
+            QVERIFY(setPath("ALPHA [1].txt"));
+            QCOMPARE(visiblePaths(changes), QStringList({alpha}));
+            verifyCount(1, initial.size());
+            QVERIFY(setPath(QStringLiteral("测量 old")));
+            QCOMPARE(visiblePaths(changes), QStringList({renamedTo}));
+            verifyCount(1, initial.size());
+            QVERIFY(setPath(QStringLiteral("新名字")));
+            QCOMPARE(visiblePaths(changes), QStringList({renamedTo}));
+            QVERIFY(setPath(QStringLiteral(" old.txt")));
+            QCOMPARE(visiblePaths(changes), QStringList({renamedTo}));
+            QVERIFY(setPath(QStringLiteral(" old.txt ")));
+            QVERIFY(visiblePaths(changes).isEmpty()); // no trim, no wildcard
+            verifyCount(0, initial.size());
+            QVERIFY(!compare->isEnabled());
+            QVERIFY(setPath(QString()));
+            QCOMPARE(visiblePaths(changes), allPaths);
+            verifyCount(initial.size(), initial.size());
+        } else if (mode == 1) {
+            for (const auto &entry : initial) {
+                QVERIFY2(setType(changeLabel(entry)), qPrintable(changeLabel(entry)));
+                QCOMPARE(visiblePaths(changes), QStringList({entry.path}));
+                verifyCount(1, initial.size());
+            }
+            QVERIFY(setType(allTypes));
+            QCOMPARE(visiblePaths(changes), allPaths);
+            verifyCount(initial.size(), initial.size());
+        } else if (mode == 2) {
+            auto *renamed = changes->topLevelItem(1);
+            QVERIFY(clickItem(changes, renamed));
+            QVERIFY(setPath("old.txt"));
+            QCOMPARE(changes->currentItem(), renamed);
+            QVERIFY(renamed->isSelected() && !renamed->isHidden());
+            QVERIFY(compare->isEnabled());
+            QVERIFY(setType(changeLabel(initial.at(1))));
+            QCOMPARE(visiblePaths(changes), QStringList({renamedTo}));
+            QCOMPARE(changes->currentItem(), renamed);
+            QVERIFY(compare->isEnabled());
+            verifyCount(1, initial.size());
+            QVERIFY(setType(changeLabel(initial.at(0))));
+            verifyCount(0, initial.size());
+            QVERIFY(changes->currentItem() == nullptr && changes->selectedItems().isEmpty());
+            QVERIFY(!compare->isEnabled());
+            QTest::mouseClick(compare, Qt::LeftButton);
+            QCOMPARE(comparisons.size(), 0);
+            QCOMPARE(backend->contentCalls().size(), contentsBefore);
+            QVERIFY(setType(allTypes));
+            QVERIFY(setPath(QString()));
+            QCOMPARE(visiblePaths(changes), allPaths);
+            QVERIFY(!compare->isEnabled());
+            QVERIFY(changes->currentItem() == nullptr && changes->selectedItems().isEmpty());
+            QVERIFY(clickItem(changes, renamed));
+            QVERIFY(compare->isEnabled());
+            QTest::mouseClick(compare, Qt::LeftButton);
+            QTRY_COMPARE(comparisons.size(), 1);
+            const auto snapshot = qvariant_cast<Comparison>(comparisons.first().at(0));
+            QCOMPARE(readFile(snapshot.leftPath), FakeBackend::payload(renamedFrom, Source::at(QString(40, 'a'))));
+            QCOMPARE(readFile(snapshot.rightPath), FakeBackend::payload(renamedTo, Source::workingTree()));
+            QVERIFY(snapshot.lifetime);
+            QCOMPARE(backend->contentCalls().size(), contentsBefore + 2);
+        } else if (mode == 3) {
+            QVERIFY(setPath("fresh"));
+            QVERIFY(setType(changeLabel(initial.at(0))));
+            verifyCount(0, initial.size());
+            QVERIFY(!compare->isEnabled());
+            const QVector<Change> refreshed{change("M", "fresh-A.txt"), change("A", "fresh-B.txt"),
+                                             change("M", "irrelevant.txt")};
+            backend->setChanges(refreshed);
+            QTest::mouseClick(view.findChild<QPushButton *>("vcsRefresh"), Qt::LeftButton);
+            QTRY_VERIFY(backend->diffCalls().size() > diffsBefore);
+            QTRY_VERIFY(!view.isBusy());
+            QCOMPARE(visiblePaths(changes), QStringList({"fresh-A.txt"}));
+            verifyCount(1, refreshed.size());
+            QCOMPARE(pathFilter->text(), QString("fresh"));
+            QCOMPARE(typeFilter->currentText(), changeLabel(initial.at(0)));
+            backend->setChanges({change("M", "other.txt"), change("A", "fresh-only-add.txt")});
+            const auto beforeMode = backend->diffCalls().size();
+            QVERIFY(chooseCombo(view.findChild<QComboBox *>("vcsMode"), int(VcsView::Index)));
+            QTRY_VERIFY(backend->diffCalls().size() > beforeMode);
+            QTRY_VERIFY(!view.isBusy());
+            QCOMPARE(view.mode(), VcsView::Index);
+            QCOMPARE(backend->diffCalls().last().left.kind, SourceKind::Index);
+            verifyCount(0, 2);
+            QVERIFY(!compare->isEnabled());
+            QVERIFY(setType(allTypes));
+            QCOMPARE(visiblePaths(changes), QStringList({"fresh-only-add.txt"}));
+            verifyCount(1, 2);
+        } else if (mode == 4) {
+            auto *history = view.findChild<QTreeWidget *>("vcsCommits");
+            QVERIFY(history && history->topLevelItemCount() == 2);
+            auto *selectedCommit = history->currentItem();
+            QVERIFY(selectedCommit);
+            QVERIFY(setPath(QStringLiteral("old.txt")));
+            QCOMPARE(history->currentItem(), selectedCommit);
+            QCOMPARE(visiblePaths(changes), QStringList({renamedTo}));
+            QCOMPARE(backend->logCalls().size(), logsBefore);
+            QCOMPARE(backend->diffCalls().size(), diffsBefore);
+            backend->setChanges({change("M", "next.txt"), change("R100", "moved.txt", "new-old.txt")});
+            QVERIFY(clickItem(history, history->topLevelItem(1)));
+            QTRY_VERIFY(backend->diffCalls().size() > diffsBefore);
+            QTRY_VERIFY(!view.isBusy());
+            QCOMPARE(backend->diffCalls().last().left.revision, QString("other-parent"));
+            QCOMPARE(backend->diffCalls().last().right.revision, QString("other-commit"));
+            QCOMPARE(visiblePaths(changes), QStringList({"moved.txt"}));
+            verifyCount(1, 2);
+            QCOMPARE(pathFilter->text(), QString("old.txt"));
+            QCOMPARE(history->currentItem(), history->topLevelItem(1));
+        } else if (mode == 5) {
+            QVERIFY(setPath(QStringLiteral("outside")));
+            verifyCount(0, initial.size());
+            QVERIFY(!compare->isEnabled());
+            QVERIFY(setPath(QStringLiteral("old.txt")));
+            QCOMPARE(visiblePaths(changes), QStringList({renamedTo}));
+            verifyCount(1, initial.size());
+            auto otherBackend = QSharedPointer<FakeBackend>::create();
+            otherBackend->setChanges(initial);
+            VcsView other(directory.path(), otherBackend);
+            other.resize(950, 550);
+            other.show();
+            QTRY_VERIFY(!other.isBusy());
+            auto *otherFiles = other.findChild<QTreeWidget *>("vcsChanges");
+            QVERIFY(otherFiles);
+            QTRY_COMPARE(otherFiles->topLevelItemCount(), initial.size());
+            auto *otherPath = other.findChild<QLineEdit *>("vcsChangePathFilter");
+            auto *otherType = other.findChild<QComboBox *>("vcsChangeTypeFilter");
+            auto *otherCount = other.findChild<QLabel *>("vcsChangeVisibleCount");
+            QVERIFY(otherPath && otherType && otherCount);
+            QCOMPARE(otherPath->text(), QString());
+            QCOMPARE(otherType->currentIndex(), 0);
+            QCOMPARE(visiblePaths(otherFiles), allPaths);
+            QCOMPARE(otherCount->text(), QStringLiteral("可见 %1 / 共 %2").arg(initial.size()).arg(initial.size()));
+            QCOMPARE(pathFilter->text(), QString("old.txt"));
+            QCOMPARE(visiblePaths(changes), QStringList({renamedTo}));
+        }
+        if (mode != 3 && mode != 4) {
+            QCOMPARE(backend->detectCalls(), detectsBefore);
+            QCOMPARE(backend->diffCalls().size(), diffsBefore);
+            QCOMPARE(backend->logCalls().size(), logsBefore);
+            QCOMPARE(direction->text(), originalDirection);
+            QCOMPARE(changes->topLevelItemCount(), initial.size());
+            for (int i = 0; i < initial.size(); ++i) {
+                QCOMPARE(changes->topLevelItem(i)->data(0, Qt::UserRole).toInt(), i);
+                QCOMPARE(changes->topLevelItem(i)->text(2), initial.at(i).path);
+            }
+        }
+        if (mode != 2) {
+            QCOMPARE(backend->contentCalls().size(), contentsBefore);
+            QCOMPARE(comparisons.size(), 0);
+        }
+        QVERIFY(!backend->calledOnGui.load());
+    }
+
+    void changeListFilterPreservesRealGitSources_data()
+    {
+        QTest::addColumn<bool>("history");
+        QTest::newRow("head-working-tree") << false;
+        QTest::newRow("commit-history") << true;
+    }
+
+    void changeListFilterPreservesRealGitSources()
+    {
+        QFETCH(bool, history);
+        const QString git = QStandardPaths::findExecutable(QStringLiteral("git"));
+        QVERIFY2(!git.isEmpty(), "Real Git executable is required for this integration fixture");
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        ViewGitFixture fixture(git, directory.path());
+        QVERIFY2(fixture.init(), qPrintable(fixture.error));
+        const QString oldName = QStringLiteral("老 名称.txt");
+        const QString newName = QStringLiteral("新 名称.txt");
+        const QString modified = QStringLiteral("modified.txt");
+        const QString deleted = QStringLiteral("deleted.txt");
+        const QString added = QStringLiteral("added.txt");
+        const QByteArray renameBytes("Unchanged original rename content\nLine number two.\n");
+        const auto write = [&](const QString &name, const QByteArray &bytes) {
+            QFile file(directory.filePath(name));
+            return file.open(QIODevice::WriteOnly | QIODevice::Truncate)
+                && file.write(bytes) == bytes.size();
+        };
+        QVERIFY(write(oldName, renameBytes));
+        QVERIFY(write(modified, "old modification\n"));
+        QVERIFY(write(deleted, "deleted body\n"));
+        QVERIFY2(fixture.command({"add", "-A"}), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"commit", "-q", "-m", "first fixture"}), qPrintable(fixture.error));
+        QByteArray firstHead;
+        QVERIFY2(fixture.command({"rev-parse", "HEAD"}, &firstHead), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"mv", "--", oldName, newName}), qPrintable(fixture.error));
+        QVERIFY(write(modified, "new modification\n"));
+        QVERIFY(QFile::remove(directory.filePath(deleted)));
+        QVERIFY(write(added, "new body\n"));
+        if (history) {
+            QVERIFY2(fixture.command({"add", "-A"}), qPrintable(fixture.error));
+            QVERIFY2(fixture.command({"commit", "-q", "-m", "second fixture"}), qPrintable(fixture.error));
+        }
+        QByteArray head, index, status;
+        QVERIFY2(fixture.command({"rev-parse", "HEAD"}, &head), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"ls-files", "--stage", "-z"}, &index), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"status", "--porcelain=v1", "-z"}, &status), qPrintable(fixture.error));
+        VcsView view(directory.path());
+        if (history) view.setMode(VcsView::History);
+        view.resize(1050, 600);
+        view.show();
+        view.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&view));
+        auto *changes = view.findChild<QTreeWidget *>("vcsChanges");
+        auto *compare = view.findChild<QPushButton *>("vcsCompare");
+        QVERIFY(changes && compare);
+        QTRY_COMPARE_WITH_TIMEOUT(changes->topLevelItemCount(), 4, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        auto *renamed = static_cast<QTreeWidgetItem *>(nullptr);
+        for (int i = 0; i < changes->topLevelItemCount(); ++i) {
+            auto *item = changes->topLevelItem(i);
+            if (item->text(2) == newName) renamed = item;
+        }
+        QVERIFY(renamed);
+        QCOMPARE(renamed->text(1), oldName);
+        QCOMPARE(renamed->text(0), changeLabel(change("R100")));
+        auto *pathFilter = view.findChild<QLineEdit *>("vcsChangePathFilter");
+        auto *typeFilter = view.findChild<QComboBox *>("vcsChangeTypeFilter");
+        auto *count = view.findChild<QLabel *>("vcsChangeVisibleCount");
+        QVERIFY2(pathFilter && typeFilter && count, "Missing real Git change-list filters");
+        QTest::mouseClick(pathFilter, Qt::LeftButton);
+        QVERIFY(pathFilter->hasFocus());
+        QInputMethodEvent input;
+        input.setCommitString(oldName);
+        QCoreApplication::sendEvent(pathFilter, &input);
+        QCOMPARE(pathFilter->text(), oldName);
+        const int renameType = typeFilter->findText(changeLabel(change("R100")), Qt::MatchExactly);
+        QVERIFY(renameType > 0);
+        QVERIFY(chooseVcsFilterComboItem(typeFilter, renameType));
+        QCOMPARE(count->text(), QStringLiteral("可见 1 / 共 4"));
+        for (int i = 0; i < changes->topLevelItemCount(); ++i)
+            QCOMPARE(changes->topLevelItem(i)->isHidden(), changes->topLevelItem(i) != renamed);
+        changes->scrollToItem(renamed, QAbstractItemView::EnsureVisible);
+        const auto position = changes->visualItemRect(renamed).center();
+        QVERIFY(changes->viewport()->rect().contains(position));
+        QVERIFY(changes->itemAt(position) == renamed);
+        QTest::mouseClick(changes->viewport(), Qt::LeftButton, Qt::NoModifier, position);
+        QVERIFY(changes->currentItem() == renamed && renamed->isSelected());
+        QVERIFY(compare->isEnabled());
+        QSignalSpy comparisons(&view, &VcsView::compareRequested);
+        QTest::mouseClick(compare, Qt::LeftButton);
+        QTRY_COMPARE_WITH_TIMEOUT(comparisons.size(), 1, 10000);
+        const auto snapshot = qvariant_cast<Comparison>(comparisons.first().at(0));
+        QVERIFY(snapshot.lifetime);
+        QCOMPARE(readFile(snapshot.leftPath), renameBytes);
+        QCOMPARE(readFile(snapshot.rightPath), renameBytes);
+        QVERIFY(snapshot.leftLabel.contains(QString::fromLatin1(firstHead.trimmed().left(12))));
+        QVERIFY(snapshot.leftLabel.endsWith(oldName));
+        QVERIFY(snapshot.rightLabel.endsWith(newName));
+        if (history) QVERIFY(snapshot.rightLabel.contains(QString::fromLatin1(head.trimmed().left(12))));
+        else QVERIFY(snapshot.rightLabel.contains(QStringLiteral("工作副本")));
+        QVERIFY(!QFileInfo::exists(directory.filePath(oldName)));
+        QVERIFY(!QFileInfo::exists(directory.filePath(deleted)));
+        QCOMPARE(readFile(directory.filePath(newName)), renameBytes);
+        QCOMPARE(readFile(directory.filePath(modified)), QByteArray("new modification\n"));
+        QCOMPARE(readFile(directory.filePath(added)), QByteArray("new body\n"));
+        QByteArray after;
+        QVERIFY2(fixture.command({"rev-parse", "HEAD"}, &after), qPrintable(fixture.error));
+        QCOMPARE(after, head);
+        QVERIFY2(fixture.command({"ls-files", "--stage", "-z"}, &after), qPrintable(fixture.error));
+        QCOMPARE(after, index);
+        QVERIFY2(fixture.command({"status", "--porcelain=v1", "-z"}, &after), qPrintable(fixture.error));
+        QCOMPARE(after, status);
     }
 
     void cancelAndRefreshIgnoreLateResults()
