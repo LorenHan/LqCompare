@@ -203,6 +203,11 @@ bool TableCompareSession::canFindCells() const
         && (!m_leftPath.isEmpty() || !m_rightPath.isEmpty());
 }
 
+bool TableCompareSession::canGoToRecord() const
+{
+    return canFindCells() && (!m_left.rows.isEmpty() || !m_right.rows.isEmpty());
+}
+
 bool TableCompareSession::hasSearchText() const
 {
     const auto *view = qobject_cast<TableCompareView *>(widget());
@@ -219,6 +224,11 @@ void TableCompareSession::setUseLocalShortcuts(bool enabled)
 void TableCompareSession::findText()
 {
     if (auto *view = qobject_cast<TableCompareView *>(widget())) view->promptFind();
+}
+
+void TableCompareSession::goToSourceRecord()
+{
+    if (auto *view = qobject_cast<TableCompareView *>(widget())) view->promptGoToRecord();
 }
 
 void TableCompareSession::findNext()

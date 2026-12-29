@@ -14,12 +14,14 @@
 #include <QFileDialog>
 #include <QGridLayout>
 #include <QHeaderView>
+#include <QInputDialog>
 #include <QItemSelectionModel>
 #include <QLabel>
 #include <QLineEdit>
 #include <QLocale>
 #include <QMimeData>
 #include <QPainter>
+#include <QPointer>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QShortcut>
@@ -363,6 +365,11 @@ TableCompareView::TableCompareView(TableCompareSession *session, QWidget *parent
     auto *next = new QPushButton(tr("Next difference"), this);
     filters->addWidget(previous);
     filters->addWidget(next);
+    m_goToRecord = new QPushButton(tr("Go to record…"), this);
+    m_goToRecord->setObjectName(QStringLiteral("tableGoToRecord"));
+    m_goToRecord->setToolTip(tr("Go to an original data record number in the active table (excluding the header)."));
+    filters->addWidget(m_goToRecord);
+    connect(m_goToRecord, &QPushButton::clicked, this, &TableCompareView::promptGoToRecord);
     filters->addStretch();
     layout->addLayout(filters);
     const auto updateNavigation = [session, previous, next] {
@@ -472,11 +479,13 @@ TableCompareView::TableCompareView(TableCompareSession *session, QWidget *parent
     m_findShortcut = new QShortcut(QKeySequence::Find, this);
     m_findNextShortcut = new QShortcut(QKeySequence(Qt::Key_F3), this);
     m_findPreviousShortcut = new QShortcut(QKeySequence(Qt::SHIFT | Qt::Key_F3), this);
-    for (QShortcut *shortcut : {m_findShortcut, m_findNextShortcut, m_findPreviousShortcut}) {
+    m_goToRecordShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_G), this);
+    for (QShortcut *shortcut : {m_findShortcut, m_findNextShortcut, m_findPreviousShortcut, m_goToRecordShortcut}) {
         shortcut->setContext(Qt::WidgetWithChildrenShortcut);
         shortcut->setAutoRepeat(false);
     }
     connect(m_findShortcut, &QShortcut::activated, this, &TableCompareView::promptFind);
+    connect(m_goToRecordShortcut, &QShortcut::activated, this, &TableCompareView::promptGoToRecord);
     connect(m_findNextShortcut, &QShortcut::activated, this, [this] { repeatFind(false); });
     connect(m_findPreviousShortcut, &QShortcut::activated, this, [this] { repeatFind(true); });
     connect(session, &TableCompareSession::localShortcutsChanged,
@@ -780,6 +789,9 @@ void TableCompareView::refreshFindShortcuts()
     m_findShortcut->setEnabled(enabled);
     m_findNextShortcut->setEnabled(enabled && hasSearchText());
     m_findPreviousShortcut->setEnabled(enabled && hasSearchText());
+    const bool canGo = m_session->canGoToRecord();
+    m_goToRecord->setEnabled(canGo);
+    m_goToRecordShortcut->setEnabled(canGo && m_session->usesLocalShortcuts());
 }
 
 void TableCompareView::promptFind()
@@ -822,6 +834,106 @@ void TableCompareView::promptFind()
         emit searchAvailabilityChanged();
     }
     findVisibleCell(side, false, false);
+}
+
+void TableCompareView::promptGoToRecord()
+{
+    if (!m_session->canGoToRecord()) return;
+    // The report's one-based data record number belongs to the active source,
+    // not an aligned display row, physical line, or header in the input file.
+    const int side = m_activeSide;
+    const auto sideName = side == 0 ? tr("left") : tr("right");
+    const int count = (side == 0 ? m_session->leftDocument() : m_session->rightDocument()).rows.size();
+    if (!count) {
+        setFindStatus(tr("No source records in the %1 table.").arg(sideName));
+        return;
+    }
+    auto *table = m_tables[side];
+    auto *model = m_models[side];
+    const int aligned = model->resultRow(table->currentIndex().row());
+    int initial = 1;
+    if (aligned >= 0) {
+        const auto &row = m_session->comparison().rows.at(aligned);
+        const int source = side == 0 ? row.left : row.right;
+        if (source >= 0 && source < count) initial = source + 1;
+    }
+
+    const QPointer<TableCompareView> owner(this);
+    const QPointer<TableCompareSession> original(m_session);
+    bool comparisonChanged = false;
+    QObject observation;
+    const auto invalidate = [&comparisonChanged] { comparisonChanged = true; };
+    connect(m_session, &TableCompareSession::comparisonChanged, &observation, invalidate);
+    connect(m_session, &TableCompareSession::pathsChanged, &observation, invalidate);
+    connect(m_session, &CompareSession::stateChanged, &observation, invalidate);
+    const QPointer<QInputDialog> dialog = new QInputDialog(this);
+    dialog->setObjectName(QStringLiteral("tableGoToRecordDialog"));
+    dialog->setWindowTitle(tr("Go to table source record"));
+    dialog->setLabelText(tr("Source record number in the %1 table (excluding the header):").arg(sideName));
+    dialog->setInputMode(QInputDialog::IntInput);
+    dialog->setIntRange(1, count);
+    dialog->setIntValue(initial);
+    const int answer = dialog->exec();
+    if (!owner || !dialog) return;
+    const int record = dialog->intValue();
+    delete dialog.data();
+    if (!owner || !original || answer != QDialog::Accepted || !isVisible()) return;
+    if (comparisonChanged || !m_session->canGoToRecord()) {
+        setFindStatus(tr("The applied table comparison changed. Choose the source record again."));
+        return;
+    }
+    if (record < 1 || record > count) {
+        setFindStatus(tr("Source record %1 is outside the %2 table.").arg(record).arg(sideName));
+        return;
+    }
+
+    int resultRow = -1;
+    const auto &rows = m_session->comparison().rows;
+    for (int row = 0; row < rows.size(); ++row) {
+        if ((side == 0 ? rows.at(row).left : rows.at(row).right) == record - 1) {
+            resultRow = row;
+            break;
+        }
+    }
+    if (resultRow < 0) {
+        setFindStatus(tr("Source record %1 is not present in the applied %2 table.")
+                      .arg(record).arg(sideName));
+        return;
+    }
+    const int visibleRow = model->visibleRow(resultRow);
+    if (visibleRow < 0 || table->isRowHidden(visibleRow)) {
+        setFindStatus(tr("Source record %1 is hidden by the current display filters in the %2 table.")
+                      .arg(record).arg(sideName));
+        return;
+    }
+    // Preserve the current visible column, otherwise select the first
+    // visible column in the user's visual order, without changing filters.
+    int column = table->currentIndex().column();
+    if (column < 0 || column >= model->columnCount() || table->isColumnHidden(column)) {
+        column = -1;
+        const auto *header = table->horizontalHeader();
+        for (int visual = 0; visual < header->count(); ++visual) {
+            const int logical = header->logicalIndex(visual);
+            if (logical >= 0 && !table->isColumnHidden(logical)) {
+                column = logical;
+                break;
+            }
+        }
+    }
+    const auto cell = model->index(visibleRow, column);
+    if (!cell.isValid()) {
+        setFindStatus(tr("No visible columns in the %1 table. Show columns to go to source record %2.")
+                      .arg(sideName).arg(record));
+        return;
+    }
+
+    const bool sameRow = table->currentIndex().row() == visibleRow;
+    table->selectionModel()->setCurrentIndex(cell,
+        QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    table->scrollTo(cell, QAbstractItemView::EnsureVisible);
+    if (sameRow) selectFromGrid(side, cell);
+    table->setFocus();
+    setFindStatus(tr("Moved to source record %1 in the %2 table.").arg(record).arg(sideName));
 }
 
 void TableCompareView::repeatFind(bool backward)

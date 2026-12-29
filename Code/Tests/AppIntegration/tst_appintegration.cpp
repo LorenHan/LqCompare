@@ -1,6 +1,7 @@
 #include "MainWindow.h"
 #include "../Support/finddialogdriver.h"
 #include "../Support/tablefinddialogdriver.h"
+#include "../Support/tablegotorecorddialogdriver.h"
 #include "archivecomparesession.h"
 #include "clioptions.h"
 #include "commandregistry.h"
@@ -3207,6 +3208,165 @@ private slots:
         QCOMPARE(readFile(rightPath), rightBytes);
         QCOMPARE(readFile(otherLeft), otherLeftBytes);
         QCOMPARE(readFile(otherRight), otherRightBytes);
+    }
+
+    void tableGoToRecordUsesReportSourceNumbers_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::newRow("right-record-from-report-native-ctrl-g") << 0;
+        QTest::newRow("left-record-from-report-command-action") << 1;
+        QTest::newRow("existing-text-go-to-line-native-control") << 2;
+    }
+
+    void tableGoToRecordUsesReportSourceNumbers()
+    {
+        QFETCH(int, mode);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        MainWindow window;
+        window.resize(1320, 820);
+        window.show();
+        window.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&window));
+        auto *area = sessions(window);
+        QVERIFY(area);
+        auto &registry = CommandRegistry::instance();
+        const QString id = QStringLiteral("nav.gotoline");
+        auto *action = window.findChild<QAction *>(QStringLiteral("cmd_") + id);
+        QVERIFY(action && registry.find(id));
+        auto *clipboard = QApplication::clipboard();
+        struct RestoreClipboard {
+            QClipboard *clipboard;
+            QString original;
+            ~RestoreClipboard() { clipboard->setText(original); }
+        } restore{clipboard, clipboard->text()};
+        const QString sentinel = QStringLiteral("Go To must not replace clipboard");
+        clipboard->setText(sentinel);
+        if (mode == 2) {
+            const auto leftPath = directory.filePath("left.txt"), rightPath = directory.filePath("right.txt");
+            const QByteArray leftBytes("first\nsecond\nthird\n"), rightBytes("first\nchanged\nthird\n");
+            writeFile(leftPath, leftBytes);
+            writeFile(rightPath, rightBytes);
+            auto *text = qobject_cast<TextCompareSession *>(window.openComparison("text", leftPath, rightPath));
+            QVERIFY(text && text->widget() && registry.find(id)->enabled && action->isEnabled());
+            auto *pane = text->widget()->findChild<TextPane *>(QStringLiteral("leftTextPane"));
+            QVERIFY(pane && text->goToLine(1, true));
+            pane->setFocus();
+            QTRY_VERIFY(pane->hasFocus());
+            const auto answer = TestSupport::answerGoToRecordDialog(3, true, false, [&] {
+                QTest::keySequence(pane, QKeySequence(Qt::CTRL | Qt::Key_G));
+            });
+            QVERIFY2(answer.ok(true), qPrintable(answer.diagnostic));
+            QCOMPARE(answer.minimum, 1);
+            QCOMPARE(answer.chosen, 3);
+            QVERIFY(answer.label.contains(QStringLiteral("line"), Qt::CaseInsensitive));
+            // An unmatched line in the opposite file inserts an alignment
+            // row. Ctrl+G addresses the original line, not the displayed
+            // QTextDocument block ordinal.
+            QTRY_COMPARE(pane->lineNumbers().value(pane->textCursor().blockNumber(), -1), 2);
+            const int block = pane->textCursor().blockNumber();
+            QVERIFY(block >= 0 && block < text->comparison().rows.size());
+            QCOMPARE(text->comparison().rows.at(block).leftLine, 2);
+            QCOMPARE(pane->textCursor().block().text(), QStringLiteral("third"));
+            QCOMPARE(pane->textCursor().positionInBlock(), 0);
+            QVERIFY(text->statusText().contains(QStringLiteral("line 3"), Qt::CaseInsensitive));
+            qInfo() << "actual Text Go To displayed block" << block
+                    << "source line" << pane->lineNumbers().value(block) + 1;
+            QCOMPARE(clipboard->text(), sentinel);
+            QCOMPARE(readFile(leftPath), leftBytes);
+            QCOMPARE(readFile(rightPath), rightBytes);
+            QVERIFY(!text->isDirty());
+            return;
+        }
+        const auto leftPath = directory.filePath("left.csv"), rightPath = directory.filePath("right.csv");
+        const QString leftNote = QStringLiteral("左记录\r\nraw");
+        const QString rightNote = QStringLiteral("右记录\r\nraw");
+        const QByteArray leftBytes = QByteArray("id,Label,Note\r\nA,same,anchor\r\n"
+                                                "B,b-left,b\r\nC,c-left,\"") + leftNote.toUtf8() + "\"\r\n";
+        const QByteArray rightBytes = QByteArray("Note,id,Label\r\n\"") + rightNote.toUtf8()
+            + "\",C,c-right\r\nx,X,only-right\r\nanchor,A,same\r\nb,B,b-right\r\n";
+        writeFile(leftPath, leftBytes);
+        writeFile(rightPath, rightBytes);
+        auto *table = qobject_cast<TableCompareSession *>(window.openComparison("table", leftPath, rightPath));
+        QVERIFY(table && table->widget());
+        Table::CompareOptions options;
+        options.columnMode = Table::ColumnMappingMode::Explicit;
+        options.alignment = Table::RowAlignment::Key;
+        using Role = Table::ColumnRole;
+        options.columns = {{0,1,Role::Key},{1,2,Role::Compare},{2,0,Role::Compare}};
+        QVERIFY(table->setComparisonOptions(options));
+        QVERIFY(table->comparison().ok());
+        const auto *clipboardCommand = registry.find(QStringLiteral("report.clipboard"));
+        QVERIFY(clipboardCommand && clipboardCommand->enabled);
+        QVERIFY(registry.trigger(QStringLiteral("report.clipboard")));
+        Table::Document csv;
+        Table::ParseOptions parse;
+        parse.delimiter = QStringLiteral(",");
+        QString error;
+        QVERIFY2(Table::Document::parse(clipboard->text().toUtf8(), &csv, &error, parse), qPrintable(error));
+        const int leftField = csv.headers.indexOf(QStringLiteral("left_record_1based"));
+        const int rightField = csv.headers.indexOf(QStringLiteral("right_record_1based"));
+        QVERIFY(leftField >= 0 && rightField >= 0);
+        QString recordText;
+        for (const auto &row : csv.rows)
+            if (row.value(leftField) == QStringLiteral("3") && row.value(rightField) == QStringLiteral("1"))
+                recordText = mode == 0 ? row.value(rightField) : row.value(leftField);
+        QVERIFY(!recordText.isEmpty()); // exact report source record pair for C
+        const int expectedRecord = mode == 0 ? 1 : 3;
+        QCOMPARE(recordText.toInt(), expectedRecord);
+        clipboard->setText(sentinel);
+
+        auto *pane = table->widget()->findChild<QTableView *>(mode == 0 ? "rightTable" : "leftTable");
+        auto *peer = table->widget()->findChild<QTableView *>(mode == 0 ? "leftTable" : "rightTable");
+        QVERIFY(pane && peer);
+        QCOMPARE(area->currentSession(), static_cast<CompareSession *>(table));
+        int target = -1, initial = -1;
+        const int initialRecord = mode == 0 ? 4 : 2; // B in the active source
+        for (int row = 0; row < pane->model()->rowCount(); ++row) {
+            const QString label = pane->model()->headerData(row, Qt::Vertical).toString();
+            if (label.startsWith(recordText + QStringLiteral(" · "))) target = row;
+            if (label.startsWith(QString::number(initialRecord) + QStringLiteral(" · "))) initial = row;
+        }
+        QVERIFY(target >= 0 && initial >= 0 && target != initial && target != expectedRecord - 1);
+        const auto cell = pane->model()->index(initial, 2);
+        pane->scrollTo(cell, QAbstractItemView::EnsureVisible);
+        QApplication::processEvents();
+        const QRect hit = pane->visualRect(cell).intersected(pane->viewport()->rect());
+        QVERIFY(!hit.isEmpty() && pane->indexAt(hit.center()) == cell);
+        QTest::mouseClick(pane->viewport(), Qt::LeftButton, Qt::NoModifier, hit.center());
+        QCOMPARE(pane->currentIndex(), cell);
+        QTRY_VERIFY(pane->hasFocus());
+        QSignalSpy reset(pane->model(), &QAbstractItemModel::modelReset);
+        QSignalSpy change(table, &TableCompareSession::comparisonChanged);
+        const auto answer = TestSupport::answerGoToRecordDialog(recordText.toInt(), true, true, [&] {
+            if (mode == 0)
+                QTest::keySequence(pane, QKeySequence(Qt::CTRL | Qt::Key_G));
+            else
+                action->trigger();
+        });
+        QVERIFY2(answer.ok(true), qPrintable(answer.diagnostic));
+        QVERIFY(registry.find(id)->enabled && action->isEnabled());
+        QCOMPARE(answer.minimum, 1);
+        QCOMPARE(answer.maximum, mode == 0 ? 4 : 3);
+        QCOMPARE(answer.initial, initialRecord);
+        QCOMPARE(answer.chosen, expectedRecord);
+        QVERIFY(answer.label.contains(mode == 0 ? QStringLiteral("right") : QStringLiteral("left"),
+                                      Qt::CaseInsensitive));
+        TestSupport::settleFindDialogOwner(&window);
+        QVERIFY(QTest::qWaitForWindowActive(&window));
+        QTRY_COMPARE(pane->currentIndex().row(), target);
+        QCOMPARE(pane->currentIndex().column(), 2);
+        QCOMPARE(pane->currentIndex().data(Qt::EditRole).toString(), mode == 0 ? rightNote : leftNote);
+        QCOMPARE(peer->currentIndex().row(), target);
+        QVERIFY(pane->selectionModel()->isRowSelected(target, QModelIndex()));
+        QTRY_VERIFY(pane->hasFocus());
+        QCOMPARE(area->currentSession(), static_cast<CompareSession *>(table));
+        QCOMPARE(reset.count(), 0);
+        QCOMPARE(change.count(), 0);
+        QCOMPARE(clipboard->text(), sentinel);
+        QVERIFY(!table->isDirty() && !table->canSave());
+        QCOMPARE(readFile(leftPath), leftBytes);
+        QCOMPARE(readFile(rightPath), rightBytes);
     }
 
     void tableDifferenceClipboardReport_data()

@@ -1,4 +1,5 @@
 #include "../Support/tablefinddialogdriver.h"
+#include "../Support/tablegotorecorddialogdriver.h"
 #include <QtTest>
 #include <QAction>
 #include <QCheckBox>
@@ -1856,6 +1857,256 @@ private slots:
         }
         QCOMPARE(clipboard->text(), sentinel);
         QVERIFY(assertUnchanged());
+    }
+
+    void goToSourceRecordUsesActualDataRecord_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::newRow("right-key-reordered-record-shortcut") << 0;
+        QTest::newRow("left-multiline-record-toolbar") << 1;
+        QTest::newRow("right-only-record-shortcut") << 2;
+        QTest::newRow("duplicate-key-record-by-original-number") << 3;
+        QTest::newRow("filtered-equal-record-preserves-selection") << 4;
+        QTest::newRow("cancel-preserves-multi-selection-toolbar") << 5;
+        QTest::newRow("no-visible-columns-preserves-grid") << 6;
+        QTest::newRow("same-record-resynchronizes-peer") << 7;
+        QTest::newRow("existing-find-control") << 8;
+        QTest::newRow("filtered-visible-record-not-display-row") << 9;
+        QTest::newRow("remembered-find-query-survives-go-to-record") << 10;
+    }
+
+    void goToSourceRecordUsesActualDataRecord()
+    {
+        QFETCH(int, mode);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath("left.csv");
+        const auto rightPath = directory.filePath("right.csv");
+        const QString multilineLeft = QStringLiteral("左设备\r\ntrace");
+        const QString multilineRight = QStringLiteral("右设备\r\ntrace");
+        const QByteArray leftBytes = QByteArray("id,Reading,Note\r\n"
+            "A,stable,anchor\r\nB,10,left B\r\nC,20,\"")
+            + multilineLeft.toUtf8() + "\"\r\nD,30,only-left\r\n"
+            "K,40,duplicate first left\r\nK,41,duplicate second left\r\n";
+        const QByteArray rightBytes = mode == 6 ? leftBytes
+            : QByteArray("Note,id,Reading\r\n\"") + multilineRight.toUtf8()
+            + "\",C,21\r\nonly-right,X,99\r\nanchor,A,stable\r\nright B,B,11\r\n"
+            "duplicate first right,K,42\r\nduplicate second right,K,43\r\n";
+        writeFile(leftPath, leftBytes);
+        writeFile(rightPath, rightBytes);
+        TableCompareSession session(leftPath, rightPath);
+        QVERIFY(session.open());
+        Table::CompareOptions options;
+        options.alignment = Table::RowAlignment::Key;
+        options.columnMode = Table::ColumnMappingMode::Explicit;
+        using Role = Table::ColumnRole;
+        options.columns = mode == 6
+            ? QVector<Table::ColumnRule>{{0,0,Role::Key},{1,1,Role::Compare},{2,2,Role::Compare}}
+            : QVector<Table::ColumnRule>{{0,1,Role::Key},{1,2,Role::Compare},{2,0,Role::Compare}};
+        QVERIFY(session.setComparisonOptions(options));
+        QVERIFY(session.comparison().ok());
+        QCOMPARE(session.leftDocument().rows.size(), 6);
+        QCOMPARE(session.rightDocument().rows.size(), 6);
+        QVERIFY(session.leftDocument().rows.at(2).at(2) == multilineLeft);
+        if (mode != 6) {
+            QVERIFY(session.rightDocument().rows.at(0).at(0) == multilineRight);
+            QCOMPARE(session.comparison().rows.size(), 7);
+        }
+        QScopedPointer<QWidget> widget(session.createWidget());
+        auto *left = widget->findChild<QTableView *>("leftTable");
+        auto *right = widget->findChild<QTableView *>("rightTable");
+        auto *rowsOnly = widget->findChild<QCheckBox *>("differenceOnly");
+        auto *colsOnly = widget->findChild<QCheckBox *>("differenceColumnsOnly");
+        auto *status = widget->findChild<QLabel *>("tableFindStatus");
+        QVERIFY(left && right && rowsOnly && colsOnly && status);
+        const bool leftSide = mode == 1 || mode == 4 || mode == 5 || mode == 6;
+        auto *table = leftSide ? left : right;
+        auto *peer = leftSide ? right : left;
+        widget->resize(1280, 730);
+        widget->show();
+        widget->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        const auto recordRow = [](QTableView *grid, int record) {
+            const QString prefix = QString::number(record) + QStringLiteral(" · ");
+            for (int row = 0; row < grid->model()->rowCount(); ++row)
+                if (grid->model()->headerData(row, Qt::Vertical).toString().startsWith(prefix))
+                    return row;
+            return -1;
+        };
+        const auto clickCell = [](QTableView *grid, int row, int column,
+                                  Qt::KeyboardModifiers modifiers = Qt::NoModifier) {
+            const auto cell = grid->model()->index(row, column);
+            if (!cell.isValid()) return false;
+            grid->scrollTo(cell, QAbstractItemView::EnsureVisible);
+            QApplication::processEvents();
+            const QRect hit = grid->visualRect(cell).intersected(grid->viewport()->rect());
+            if (hit.isEmpty() || grid->indexAt(hit.center()) != cell) return false;
+            QTest::mouseClick(grid->viewport(), Qt::LeftButton, modifiers, hit.center());
+            return grid->currentIndex() == cell;
+        };
+        if (mode == 4 || mode == 9) rowsOnly->click();
+        if (mode == 6) {
+            colsOnly->click();
+            QCOMPARE(table->horizontalHeader()->hiddenSectionCount(),
+                     table->horizontalHeader()->count());
+        }
+        const int initialRecord = leftSide ? 2 : 4; // B on either source
+        const int initialRow = recordRow(table, initialRecord);
+        int record = 1;
+        int column = mode == 2 ? 1 : 2;
+        QString expected;
+        if (mode == 0 || mode == 7 || mode == 9 || mode == 10) expected = multilineRight;
+        if (mode == 1) { record = 3; expected = multilineLeft; }
+        if (mode == 2) { record = 2; expected = QStringLiteral("99"); }
+        if (mode == 3 || mode == 8) { record = 6; expected = QStringLiteral("duplicate second right"); }
+        if (mode == 5) record = 3;
+        const bool shouldNavigate = mode != 4 && mode != 5 && mode != 6;
+        const int targetRow = recordRow(table, record);
+        if (mode == 4) QCOMPARE(targetRow, -1); // A is semantically equal, filtered out
+        else QVERIFY(targetRow >= 0);
+        if (mode == 0 || mode == 1 || mode == 2 || mode == 9)
+            QVERIFY(targetRow != record - 1); // true mapped alignment, not visual row number
+        if (mode == 3) {
+            QVERIFY(table->model()->headerData(targetRow, Qt::Vertical).toString().contains(QChar(0x26a0)));
+            QCOMPARE(table->model()->index(targetRow, column).data(Qt::EditRole).toString(), expected);
+        }
+        if (mode != 6) {
+            QVERIFY(initialRow >= 0 && clickCell(table, initialRow, column));
+            if (mode == 4 || mode == 5) {
+                const int cRow = recordRow(table, 3);
+                QVERIFY(cRow >= 0 && clickCell(table, cRow, column, Qt::ControlModifier));
+                QCOMPARE(table->selectionModel()->selectedRows().size(), 2);
+            }
+        }
+        if (mode == 7) {
+            // Ordinary source click aligns a differing row; a peer click on
+            // the equal A row leaves that source current record untouched.
+            QVERIFY(clickCell(table, targetRow, column));
+            QCOMPARE(peer->currentIndex().row(), targetRow);
+            QVERIFY(clickCell(peer, recordRow(peer, 1), 1));
+            QVERIFY(peer->currentIndex().row() != targetRow);
+            QCOMPARE(table->currentIndex(), table->model()->index(targetRow, column));
+        }
+        table->setFocus();
+        QTRY_VERIFY(table->hasFocus());
+        auto *clipboard = QApplication::clipboard();
+        struct RestoreClipboard {
+            QClipboard *clipboard;
+            QString text;
+            ~RestoreClipboard() { clipboard->setText(text); }
+        } restore{clipboard, clipboard->text()};
+        const QString sentinel = QStringLiteral("Go To does not change my clipboard");
+        clipboard->setText(sentinel);
+        if (mode == 10) {
+            const auto search = TestSupport::answerTableFindDialog(QStringLiteral("duplicate"), true, true, [&] {
+                QTest::keySequence(table, QKeySequence::Find);
+            });
+            QVERIFY2(search.ok(true), qPrintable(search.diagnostic));
+            QCOMPARE(table->currentIndex().row(), recordRow(table, 5));
+            QCOMPARE(table->currentIndex().data(Qt::EditRole).toString(), QStringLiteral("duplicate first right"));
+            TestSupport::settleFindDialogOwner(widget.data());
+            QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+            QTRY_VERIFY(table->hasFocus());
+            QVERIFY(session.hasSearchText());
+        }
+        const bool hadSearch = session.hasSearchText();
+        const auto leftCurrent = left->currentIndex(), rightCurrent = right->currentIndex();
+        const auto leftSelection = left->selectionModel()->selection();
+        const auto rightSelection = right->selectionModel()->selection();
+        const int leftH = left->horizontalScrollBar()->value(), leftV = left->verticalScrollBar()->value();
+        const int rightH = right->horizontalScrollBar()->value(), rightV = right->verticalScrollBar()->value();
+        const int oldDifference = session.currentDifference();
+        const bool rowsBefore = rowsOnly->isChecked(), columnsBefore = colsOnly->isChecked();
+        const auto unchanged = [&] {
+            return left->currentIndex() == leftCurrent && right->currentIndex() == rightCurrent
+                && left->selectionModel()->selection() == leftSelection
+                && right->selectionModel()->selection() == rightSelection
+                && left->horizontalScrollBar()->value() == leftH && left->verticalScrollBar()->value() == leftV
+                && right->horizontalScrollBar()->value() == rightH && right->verticalScrollBar()->value() == rightV
+                && session.currentDifference() == oldDifference;
+        };
+        QSignalSpy navigation(&session, &TableCompareSession::currentDifferenceChanged);
+        QSignalSpy resets(table->model(), &QAbstractItemModel::modelReset);
+        QSignalSpy comparison(&session, &TableCompareSession::comparisonChanged);
+        if (mode == 8) {
+            // Existing actual Find workflow is an unchanged old-version control.
+            auto result = TestSupport::answerTableFindDialog(expected, true, true, [&] {
+                QTest::keySequence(table, QKeySequence::Find);
+            });
+            QVERIFY2(result.ok(true), qPrintable(result.diagnostic));
+        } else {
+            auto *go = widget->findChild<QPushButton *>(QStringLiteral("tableGoToRecord"));
+            if (mode == 1 || mode == 5) {
+                QVERIFY2(go && go->isVisible() && go->isEnabled(), "Missing usable Go to record toolbar action");
+                QCOMPARE(widget->childAt(go->mapTo(widget.data(), go->rect().center())),
+                         static_cast<QWidget *>(go));
+            }
+            const auto result = TestSupport::answerGoToRecordDialog(record, mode != 5, true, [&] {
+                if (mode == 1 || mode == 5)
+                    QTest::mouseClick(go, Qt::LeftButton, Qt::NoModifier, go->rect().center());
+                else
+                    QTest::keySequence(table, QKeySequence(Qt::CTRL | Qt::Key_G));
+            });
+            QVERIFY2(result.ok(mode != 5), qPrintable(result.diagnostic));
+            QCOMPARE(result.minimum, 1);
+            QCOMPARE(result.maximum, 6); // six DATA records; header and embedded CRLF excluded
+            QVERIFY(result.label.contains(leftSide ? QStringLiteral("left") : QStringLiteral("right"),
+                                          Qt::CaseInsensitive));
+            QVERIFY(result.label.contains(QStringLiteral("record"), Qt::CaseInsensitive));
+            const auto oldCurrent = leftSide ? leftCurrent : rightCurrent;
+            if (oldCurrent.isValid()) {
+                const QString previousHeader = table->model()->headerData(oldCurrent.row(), Qt::Vertical).toString();
+                bool numeric = false;
+                const int initial = previousHeader.section(QStringLiteral(" · "), 0, 0).toInt(&numeric);
+                if (numeric) QCOMPARE(result.initial, initial);
+            }
+            if (mode != 5) QCOMPARE(result.chosen, record);
+        }
+        TestSupport::settleFindDialogOwner(widget.data());
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        if (shouldNavigate) {
+            QTRY_COMPARE(table->currentIndex().row(), targetRow);
+            QCOMPARE(table->currentIndex().column(), column);
+            QCOMPARE(table->currentIndex().data(Qt::EditRole).toString(), expected);
+            QVERIFY(table->selectionModel()->isRowSelected(targetRow, QModelIndex()));
+            QCOMPARE(table->selectionModel()->selectedRows().size(), 1);
+            QCOMPARE(peer->currentIndex().row(), targetRow);
+            QTRY_VERIFY(table->hasFocus());
+            const auto *gridModel = qobject_cast<TableGridModel *>(table->model());
+            QVERIFY(gridModel);
+            const int alignedRow = gridModel->resultRow(targetRow);
+            QCOMPARE(session.currentDifference(), session.comparison().differences.indexOf(alignedRow));
+            if (mode == 2) // right-only record, not a fabricated left source record
+                QVERIFY(!peer->currentIndex().data(Qt::EditRole).isValid());
+            if (mode == 7) QCOMPARE(navigation.count(), 1);
+            if (mode != 8)
+                QVERIFY(session.statusText().contains(QStringLiteral("record"), Qt::CaseInsensitive));
+        } else {
+            QVERIFY(unchanged());
+            if (mode != 5) QTRY_VERIFY(table->hasFocus());
+            QCOMPARE(navigation.count(), 0);
+            if (mode == 4) {
+                QVERIFY(session.statusText().contains(QStringLiteral("hidden"), Qt::CaseInsensitive));
+                QVERIFY(session.statusText().contains(QStringLiteral("record"), Qt::CaseInsensitive));
+            } else if (mode == 6) {
+                QVERIFY(session.statusText().contains(QStringLiteral("visible"), Qt::CaseInsensitive));
+                QVERIFY(session.statusText().contains(QStringLiteral("column"), Qt::CaseInsensitive));
+            }
+        }
+        if (mode != 8) QCOMPARE(session.hasSearchText(), hadSearch);
+        if (mode == 10) {
+            QTest::keyClick(table, Qt::Key_F3);
+            QTRY_COMPARE(table->currentIndex().row(), recordRow(table, 5));
+            QCOMPARE(table->currentIndex().data(Qt::EditRole).toString(), QStringLiteral("duplicate first right"));
+        }
+        QCOMPARE(rowsOnly->isChecked(), rowsBefore);
+        QCOMPARE(colsOnly->isChecked(), columnsBefore);
+        QCOMPARE(resets.count(), 0);
+        QCOMPARE(comparison.count(), 0);
+        QCOMPARE(clipboard->text(), sentinel);
+        QVERIFY(!session.isDirty() && !session.canSave());
+        QCOMPARE(readFile(leftPath), leftBytes);
+        QCOMPARE(readFile(rightPath), rightBytes);
     }
 
     void gridCopyCellActionUsesRawTextRatherThanMissingMarker()

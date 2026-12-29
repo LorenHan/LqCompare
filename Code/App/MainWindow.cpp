@@ -170,7 +170,7 @@ void MainWindow::updateCommandState()
     registry.setEnabled(QStringLiteral("file.saveas"), (text && (!text->isSideReadOnly(true) || !text->isSideReadOnly(false))) || merge);
     for (const auto &id : {"nav.prevdiff", "nav.nextdiff"})
         registry.setEnabled(QString::fromLatin1(id), navigable, tr("Open a supported comparison first."));
-    registry.setEnabled(QStringLiteral("nav.gotoline"), text != nullptr);
+    registry.setEnabled(QStringLiteral("nav.gotoline"), text || (table && table->canGoToRecord()));
     const bool tableFind = table && table->canFindCells();
     registry.setEnabled(QStringLiteral("edit.find"), text || tableFind);
     for (const auto &id : {"edit.findnext", "edit.findprevious"})
@@ -385,9 +385,10 @@ void MainWindow::registerCommands()
          QKeySequence(), [this]() { if (auto *merge = qobject_cast<TextMergeSession *>(m_sessions->currentSession())) merge->nextConflict(); }});
 
     add({"nav.gotoline", "TXT-036", "文本比对", tr("Go To Line"),
-         tr("Move the caret to a specific line."), icon("ribbon_gotoline.svg"),
+         tr("Go to an original text line or a source record in a table."), icon("ribbon_gotoline.svg"),
          QKeySequence(Qt::CTRL | Qt::Key_G),
-         [this]() { if (auto *text = qobject_cast<TextCompareSession *>(m_sessions->currentSession())) text->goToLine(); }});
+         [this]() { if (auto *text = qobject_cast<TextCompareSession *>(m_sessions->currentSession())) text->goToLine();
+             else if (auto *table = qobject_cast<TableCompareSession *>(m_sessions->currentSession())) table->goToSourceRecord(); }});
 
     // --- Edit --------------------------------------------------------------
     add({"edit.undo", "TXT-029", "文本比对", tr("Undo"), tr("Undo the last edit."),

@@ -10,6 +10,7 @@ class QCheckBox;
 class QComboBox;
 class QLabel;
 class QLineEdit;
+class QPushButton;
 class QShortcut;
 class QTableView;
 
@@ -41,6 +42,7 @@ public:
     explicit TableCompareView(TableCompareSession *session, QWidget *parent = nullptr);
     bool hasSearchText() const { return !m_searchText.isEmpty(); }
     void promptFind();
+    void promptGoToRecord();
     void repeatFind(bool backward);
 
 signals:
@@ -81,6 +83,8 @@ private:
     QShortcut *m_findShortcut;
     QShortcut *m_findNextShortcut;
     QShortcut *m_findPreviousShortcut;
+    QShortcut *m_goToRecordShortcut;
+    QPushButton *m_goToRecord;
     QString m_searchText;
     bool m_searchCaseSensitive = false;
     int m_activeSide = 0;

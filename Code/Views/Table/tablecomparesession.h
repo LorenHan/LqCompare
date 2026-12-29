@@ -20,6 +20,7 @@ public:
     Table::ParseOptions parseOptions(bool left) const { return left ? m_leftParse : m_rightParse; }
     int currentDifference() const { return m_currentDifference; }
     bool canFindCells() const;
+    bool canGoToRecord() const;
     bool hasSearchText() const;
     void setUseLocalShortcuts(bool enabled);
     bool usesLocalShortcuts() const { return m_useLocalShortcuts; }
@@ -35,6 +36,7 @@ public slots:
     void firstDifference();
     void lastDifference();
     void findText();
+    void goToSourceRecord();
     void findNext();
     void findPrevious();
 
