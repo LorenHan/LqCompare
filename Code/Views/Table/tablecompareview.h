@@ -10,6 +10,7 @@ class QCheckBox;
 class QComboBox;
 class QLabel;
 class QLineEdit;
+class QShortcut;
 class QTableView;
 
 namespace LqCompare {
@@ -38,6 +39,12 @@ class TableCompareView : public QWidget {
     Q_OBJECT
 public:
     explicit TableCompareView(TableCompareSession *session, QWidget *parent = nullptr);
+    bool hasSearchText() const { return !m_searchText.isEmpty(); }
+    void promptFind();
+    void repeatFind(bool backward);
+
+signals:
+    void searchAvailabilityChanged();
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
@@ -52,10 +59,14 @@ private:
     void applyFormats();
     void editColumns();
     void showCell(bool left, const QModelIndex &index);
+    void selectFromGrid(int side, const QModelIndex &index);
     void selectDifference(int index);
     void updateCopyActions(int side);
     void copyCell(int side);
     void copyRows(int side);
+    void refreshFindShortcuts();
+    void findVisibleCell(int side, bool backward, bool repeat);
+    void setFindStatus(const QString &message);
     void showError(const QString &error);
     TableCompareSession *m_session;
     QLineEdit *m_paths[2];
@@ -67,6 +78,12 @@ private:
     TableGridModel *m_models[2];
     QAction *m_copyCell[2];
     QAction *m_copyRows[2];
+    QShortcut *m_findShortcut;
+    QShortcut *m_findNextShortcut;
+    QShortcut *m_findPreviousShortcut;
+    QString m_searchText;
+    bool m_searchCaseSensitive = false;
+    int m_activeSide = 0;
     int m_selectionOrigin = -1;
     bool m_linkingHorizontalScroll = false;
     QCheckBox *m_differencesOnly;
@@ -74,6 +91,7 @@ private:
     QComboBox *m_alignment;
     QComboBox *m_mapping;
     QLabel *m_summary;
+    QLabel *m_findStatus;
     QLabel *m_warnings;
     QLabel *m_error;
 };

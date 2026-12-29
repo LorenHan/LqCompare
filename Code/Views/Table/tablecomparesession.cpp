@@ -197,7 +197,47 @@ bool TableCompareSession::setParseOptions(const Table::ParseOptions &left,
     return true;
 }
 
-QWidget *TableCompareSession::createView(QWidget *parent) { return new TableCompareView(this, parent); }
+bool TableCompareSession::canFindCells() const
+{
+    return state() == State::Open && m_result.ok()
+        && (!m_leftPath.isEmpty() || !m_rightPath.isEmpty());
+}
+
+bool TableCompareSession::hasSearchText() const
+{
+    const auto *view = qobject_cast<TableCompareView *>(widget());
+    return view && view->hasSearchText();
+}
+
+void TableCompareSession::setUseLocalShortcuts(bool enabled)
+{
+    if (m_useLocalShortcuts == enabled) return;
+    m_useLocalShortcuts = enabled;
+    emit localShortcutsChanged();
+}
+
+void TableCompareSession::findText()
+{
+    if (auto *view = qobject_cast<TableCompareView *>(widget())) view->promptFind();
+}
+
+void TableCompareSession::findNext()
+{
+    if (auto *view = qobject_cast<TableCompareView *>(widget())) view->repeatFind(false);
+}
+
+void TableCompareSession::findPrevious()
+{
+    if (auto *view = qobject_cast<TableCompareView *>(widget())) view->repeatFind(true);
+}
+
+QWidget *TableCompareSession::createView(QWidget *parent)
+{
+    auto *view = new TableCompareView(this, parent);
+    connect(view, &TableCompareView::searchAvailabilityChanged,
+            this, &TableCompareSession::searchAvailabilityChanged);
+    return view;
+}
 bool TableCompareSession::doOpen(QString *error)
 {
     readSettings();

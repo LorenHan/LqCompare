@@ -22,6 +22,7 @@
 #include <QPainter>
 #include <QPushButton>
 #include <QScrollBar>
+#include <QShortcut>
 #include <QSignalBlocker>
 #include <QKeyEvent>
 #include <QKeySequence>
@@ -428,28 +429,12 @@ TableCompareView::TableCompareView(TableCompareSession *session, QWidget *parent
         connect(m_models[side], &QAbstractItemModel::modelReset,
                 this, [this, side] { updateCopyActions(side); });
         updateCopyActions(side);
-        const auto selectFromGrid = [this, side](const QModelIndex &index) {
-            if (m_selectionOrigin >= 0 || !index.isValid()) return;
-            const int resultRow = m_models[side]->resultRow(index.row());
-            const int difference = m_session->comparison().differences.indexOf(resultRow);
-            if (difference < 0) return;
-            auto *other = m_tables[1 - side];
-            const auto otherIndex = other->currentIndex();
-            const auto otherRows = other->selectionModel()->selectedRows();
-            // A click may follow currentRowChanged for the very same navigation.
-            // Keep repeated clicks useful if the other grid moved away, but do not
-            // publish a second navigation when it is already aligned.
-            if (difference == m_session->currentDifference()
-                && m_models[1 - side]->resultRow(otherIndex.row()) == resultRow
-                && otherRows.size() == 1 && otherRows.first().row() == otherIndex.row())
-                return;
-            // Preserve the originating grid's mouse/keyboard selection (Shift/Ctrl).
-            const QScopedValueRollback<int> origin(m_selectionOrigin, side);
-            m_session->selectDifference(difference);
+        const auto selectFromGridEvent = [this, side](const QModelIndex &index) {
+            selectFromGrid(side, index);
         };
         connect(m_tables[side]->selectionModel(), &QItemSelectionModel::currentRowChanged,
-                this, selectFromGrid);
-        connect(m_tables[side], &QTableView::clicked, this, selectFromGrid);
+                this, selectFromGridEvent);
+        connect(m_tables[side], &QTableView::clicked, this, selectFromGridEvent);
     }
     for (int side = 0; side < 2; ++side) {
         connect(m_tables[side]->verticalScrollBar(), &QScrollBar::valueChanged,
@@ -470,14 +455,48 @@ TableCompareView::TableCompareView(TableCompareSession *session, QWidget *parent
     m_summary->setTextFormat(Qt::PlainText);
     m_summary->setWordWrap(true);
     layout->addWidget(m_summary);
+    // Keep one line reserved for search feedback, including in a standalone
+    // view. Showing a label only on a miss would resize the grid and could
+    // move its scroll position even though the search did not select anything.
+    m_findStatus = new QLabel(this);
+    m_findStatus->setObjectName(QStringLiteral("tableFindStatus"));
+    m_findStatus->setTextFormat(Qt::PlainText);
+    m_findStatus->setWordWrap(false);
+    m_findStatus->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    layout->addWidget(m_findStatus);
     auto *support = new QLabel(tr("Read only: CSV / TSV / literal separators. XLSX, XLS and HTML tables are not supported. Double-click or press Enter for cell details. Copy selected rows as TSV (%1), or right-click to copy a cell. ∅ means missing.").arg(QKeySequence(QKeySequence::Copy).toString(QKeySequence::NativeText)), this);
     support->setWordWrap(true);
     layout->addWidget(support);
-    connect(session, &TableCompareSession::comparisonChanged, this, &TableCompareView::refresh);
+    // As in Text Compare, MainWindow owns these command shortcuts when it
+    // hosts the session. Standalone grids still offer the same native keys.
+    m_findShortcut = new QShortcut(QKeySequence::Find, this);
+    m_findNextShortcut = new QShortcut(QKeySequence(Qt::Key_F3), this);
+    m_findPreviousShortcut = new QShortcut(QKeySequence(Qt::SHIFT | Qt::Key_F3), this);
+    for (QShortcut *shortcut : {m_findShortcut, m_findNextShortcut, m_findPreviousShortcut}) {
+        shortcut->setContext(Qt::WidgetWithChildrenShortcut);
+        shortcut->setAutoRepeat(false);
+    }
+    connect(m_findShortcut, &QShortcut::activated, this, &TableCompareView::promptFind);
+    connect(m_findNextShortcut, &QShortcut::activated, this, [this] { repeatFind(false); });
+    connect(m_findPreviousShortcut, &QShortcut::activated, this, [this] { repeatFind(true); });
+    connect(session, &TableCompareSession::localShortcutsChanged,
+            this, &TableCompareView::refreshFindShortcuts);
+    connect(session, &CompareSession::stateChanged, this, &TableCompareView::refreshFindShortcuts);
+    const auto updateComparison = [this] {
+        // Preserve comparison statistics independently of search status.
+        m_summary->setText(m_session->statusText());
+        const auto hint = tr("Find visible cells (%1).")
+            .arg(QKeySequence(QKeySequence::Find).toString(QKeySequence::NativeText));
+        m_findStatus->setText(hint);
+        m_findStatus->setToolTip(hint);
+        refresh();
+        refreshFindShortcuts();
+    };
+    connect(session, &TableCompareSession::comparisonChanged, this, updateComparison);
     connect(session, &TableCompareSession::pathsChanged, this, [this] { syncAppliedPaths(); });
     connect(session, &TableCompareSession::currentDifferenceChanged, this, &TableCompareView::selectDifference);
     syncAppliedPaths();
-    refresh();
+    updateComparison();
 }
 
 void TableCompareView::showError(const QString &error)
@@ -540,7 +559,6 @@ void TableCompareView::refreshGrid()
     refreshColumns();
     m_alignment->setCurrentIndex(static_cast<int>(m_session->comparisonOptions().alignment));
     m_mapping->setCurrentIndex(static_cast<int>(m_session->comparisonOptions().columnMode));
-    m_summary->setText(m_session->statusText());
     QStringList warnings = result.warnings;
     if (m_session->comparisonOptions().columnMode == Table::ColumnMappingMode::AutoName
         && (!m_session->leftDocument().hasHeader || !m_session->rightDocument().hasHeader))
@@ -607,6 +625,27 @@ void TableCompareView::applyFormats()
     QString error;
     if (!m_session->setParseOptions(options[0], options[1], &error)) showError(error);
     else showError({});
+}
+
+void TableCompareView::selectFromGrid(int side, const QModelIndex &index)
+{
+    if (m_selectionOrigin >= 0 || !index.isValid()) return;
+    const int resultRow = m_models[side]->resultRow(index.row());
+    const int difference = m_session->comparison().differences.indexOf(resultRow);
+    if (difference < 0) return;
+    auto *other = m_tables[1 - side];
+    const auto otherIndex = other->currentIndex();
+    const auto otherRows = other->selectionModel()->selectedRows();
+    // A click may follow currentRowChanged for the very same navigation.
+    // Keep repeated clicks useful if the other grid moved away, but do not
+    // publish a second navigation when it is already aligned.
+    if (difference == m_session->currentDifference()
+        && m_models[1 - side]->resultRow(otherIndex.row()) == resultRow
+        && otherRows.size() == 1 && otherRows.first().row() == otherIndex.row())
+        return;
+    // Preserve the originating grid's mouse/keyboard selection (Shift/Ctrl).
+    const QScopedValueRollback<int> origin(m_selectionOrigin, side);
+    m_session->selectDifference(difference);
 }
 
 void TableCompareView::selectDifference(int index)
@@ -698,6 +737,11 @@ void TableCompareView::copyRows(int side)
 
 bool TableCompareView::eventFilter(QObject *watched, QEvent *event)
 {
+    if (event->type() == QEvent::FocusIn) {
+        for (int side = 0; side < 2; ++side) {
+            if (watched == m_tables[side]) m_activeSide = side;
+        }
+    }
     // Own the standard Copy keystroke only while a grid has focus. In
     // particular, Qt's default QAbstractItemView Copy copies just the current
     // display cell, even when multiple whole rows are selected.
@@ -728,6 +772,132 @@ bool TableCompareView::eventFilter(QObject *watched, QEvent *event)
         }
     }
     return QWidget::eventFilter(watched, event);
+}
+
+void TableCompareView::refreshFindShortcuts()
+{
+    const bool enabled = m_session->usesLocalShortcuts() && m_session->canFindCells();
+    m_findShortcut->setEnabled(enabled);
+    m_findNextShortcut->setEnabled(enabled && hasSearchText());
+    m_findPreviousShortcut->setEnabled(enabled && hasSearchText());
+}
+
+void TableCompareView::promptFind()
+{
+    if (!m_session->canFindCells()) return;
+    // Capture the grid before the modal takes focus; toolbar and Ribbon
+    // invocations use the last grid that the user actually focused.
+    const int side = m_activeSide;
+    QDialog dialog(this);
+    dialog.setObjectName(QStringLiteral("tableFindDialog"));
+    dialog.setWindowTitle(tr("Find table cell"));
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *label = new QLabel(tr("Find in visible cells of the %1 table:")
+        .arg(side == 0 ? tr("left") : tr("right")), &dialog);
+    auto *input = new QLineEdit(&dialog);
+    input->setObjectName(QStringLiteral("tableFindInput"));
+    input->setText(m_searchText);
+    label->setBuddy(input);
+    layout->addWidget(label);
+    layout->addWidget(input);
+    auto *match = new QCheckBox(tr("Match case"), &dialog);
+    match->setObjectName(QStringLiteral("tableFindMatchCase"));
+    match->setChecked(m_searchCaseSensitive);
+    match->setToolTip(tr("Distinguish uppercase and lowercase letters in cell text."));
+    layout->addWidget(match);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    buttons->button(QDialogButtonBox::Ok)->setDefault(true);
+    layout->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    input->setFocus(Qt::OtherFocusReason);
+    input->selectAll();
+    if (dialog.exec() != QDialog::Accepted || input->text().isEmpty()
+        || !m_session->canFindCells()) return;
+    const bool firstQuery = !hasSearchText();
+    m_searchText = input->text();
+    m_searchCaseSensitive = match->isChecked();
+    if (firstQuery) {
+        refreshFindShortcuts();
+        emit searchAvailabilityChanged();
+    }
+    findVisibleCell(side, false, false);
+}
+
+void TableCompareView::repeatFind(bool backward)
+{
+    if (!hasSearchText() || !m_session->canFindCells()) return;
+    findVisibleCell(m_activeSide, backward, true);
+}
+
+void TableCompareView::setFindStatus(const QString &message)
+{
+    m_findStatus->setText(message);
+    m_findStatus->setToolTip(message);
+    m_session->setStatusText(message);
+}
+
+void TableCompareView::findVisibleCell(int side, bool backward, bool repeat)
+{
+    auto *table = m_tables[side];
+    auto *model = m_models[side];
+    const auto *horizontal = table->horizontalHeader();
+    const auto *vertical = table->verticalHeader();
+    QVector<int> columns;
+    for (int visual = 0; visual < horizontal->count(); ++visual) {
+        const int logical = horizontal->logicalIndex(visual);
+        if (logical >= 0 && !table->isColumnHidden(logical)) columns.append(logical);
+    }
+    const auto sideName = side == 0 ? tr("left") : tr("right");
+    const qint64 total = qint64(vertical->count()) * columns.size();
+    if (!total) {
+        setFindStatus(tr("No visible cells to search in the %1 table.").arg(sideName));
+        return;
+    }
+    // Search the visual grid in row-major order, without allocating a list
+    // of hits. Use only present source text, never the display-only marker ∅.
+    const auto origin = table->currentIndex();
+    const int originRow = origin.isValid() ? vertical->visualIndex(origin.row()) : -1;
+    const int originColumn = origin.isValid() ? columns.indexOf(origin.column()) : -1;
+    const bool visibleOrigin = originRow >= 0 && originColumn >= 0
+        && !table->isRowHidden(origin.row());
+    const int step = backward ? -1 : 1;
+    qint64 position = visibleOrigin
+        ? qint64(originRow) * columns.size() + originColumn
+        : (backward ? total - 1 : 0);
+    if (repeat && visibleOrigin) position += step;
+    bool wrapped = false;
+    const auto sensitivity = m_searchCaseSensitive ? Qt::CaseSensitive : Qt::CaseInsensitive;
+    for (qint64 visited = 0; visited < total; ++visited, position += step) {
+        if (position < 0 || position >= total) {
+            position = backward ? total - 1 : 0;
+            wrapped = true;
+        }
+        const int row = vertical->logicalIndex(int(position / columns.size()));
+        if (row < 0 || table->isRowHidden(row)) continue;
+        const auto cell = model->index(row, columns.at(int(position % columns.size())));
+        const auto raw = cell.data(Qt::EditRole);
+        if (!raw.isValid() || !raw.toString().contains(m_searchText, sensitivity))
+            continue;
+        // Use the same row-selection convention as ordinary grid navigation.
+        // Only a found cell changes the current index. A same-row hit cannot
+        // emit currentRowChanged, so use the existing explicit-click logic
+        // to realign a peer that may have moved since this row was selected.
+        const bool sameRow = table->currentIndex().row() == cell.row();
+        table->selectionModel()->setCurrentIndex(cell,
+            QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+        table->scrollTo(cell, QAbstractItemView::EnsureVisible);
+        if (sameRow) selectFromGrid(side, cell);
+        table->setFocus();
+        if (wrapped) {
+            setFindStatus(tr("Search wrapped to the %1 of the visible cells in the %2 table.")
+                .arg(backward ? tr("end") : tr("start"), sideName));
+        } else {
+            setFindStatus(tr("Found text in the visible cells of the %1 table.").arg(sideName));
+        }
+        return;
+    }
+    setFindStatus(tr("Text not found in the visible cells of the %1 table.").arg(sideName));
 }
 
 void TableCompareView::showCell(bool left, const QModelIndex &index)

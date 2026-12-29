@@ -19,6 +19,10 @@ public:
     Table::CompareOptions comparisonOptions() const { return m_options; }
     Table::ParseOptions parseOptions(bool left) const { return left ? m_leftParse : m_rightParse; }
     int currentDifference() const { return m_currentDifference; }
+    bool canFindCells() const;
+    bool hasSearchText() const;
+    void setUseLocalShortcuts(bool enabled);
+    bool usesLocalShortcuts() const { return m_useLocalShortcuts; }
     bool setPaths(const QString &left, const QString &right, QString *error = nullptr);
     bool setComparisonOptions(const Table::CompareOptions &options, QString *error = nullptr);
     bool setParseOptions(const Table::ParseOptions &left, const Table::ParseOptions &right,
@@ -30,11 +34,16 @@ public slots:
     void nextDifference();
     void firstDifference();
     void lastDifference();
+    void findText();
+    void findNext();
+    void findPrevious();
 
 signals:
     void comparisonChanged();
     void pathsChanged();
     void currentDifferenceChanged(int index);
+    void searchAvailabilityChanged();
+    void localShortcutsChanged();
 
 protected:
     QWidget *createView(QWidget *parent) override;
@@ -56,6 +65,7 @@ private:
     Table::CompareOptions m_options;
     Table::Result m_result;
     int m_currentDifference = -1;
+    bool m_useLocalShortcuts = true;
 };
 
 }

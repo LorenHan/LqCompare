@@ -170,9 +170,12 @@ void MainWindow::updateCommandState()
     registry.setEnabled(QStringLiteral("file.saveas"), (text && (!text->isSideReadOnly(true) || !text->isSideReadOnly(false))) || merge);
     for (const auto &id : {"nav.prevdiff", "nav.nextdiff"})
         registry.setEnabled(QString::fromLatin1(id), navigable, tr("Open a supported comparison first."));
-    for (const auto &id : {"nav.gotoline", "edit.find"}) registry.setEnabled(QString::fromLatin1(id), text != nullptr);
+    registry.setEnabled(QStringLiteral("nav.gotoline"), text != nullptr);
+    const bool tableFind = table && table->canFindCells();
+    registry.setEnabled(QStringLiteral("edit.find"), text || tableFind);
     for (const auto &id : {"edit.findnext", "edit.findprevious"})
-        registry.setEnabled(QString::fromLatin1(id), ready && text && text->hasSearchText(),
+        registry.setEnabled(QString::fromLatin1(id), ready && ((text && text->hasSearchText())
+                            || (tableFind && table->hasSearchText())),
                             tr("Find text in the current comparison first."));
     registry.setEnabled(QStringLiteral("file.editable"), text && !text->isSideReadOnly(false));
     registry.setEnabled(QStringLiteral("edit.undo"), (text && text->canUndo()) || (merge && merge->canUndo()));
@@ -398,19 +401,31 @@ void MainWindow::registerCommands()
              else if (auto *merge = qobject_cast<TextMergeSession *>(m_sessions->currentSession())) merge->redo(); }});
 
     add({"edit.find", "TXT-028", "文本比对", tr("Find"),
-         tr("Find and select text in the active pane."), icon("ribbon_search.svg"),
+         tr("Find text in the active text pane or visible cells of the active table pane."), icon("ribbon_search.svg"),
          QKeySequence::Find,
-         [this]() { if (auto *text = qobject_cast<TextCompareSession *>(m_sessions->currentSession())) text->findText(); }});
+         [this]() {
+             auto *session = m_sessions->currentSession();
+             if (auto *text = qobject_cast<TextCompareSession *>(session)) text->findText();
+             else if (auto *table = qobject_cast<TableCompareSession *>(session)) table->findText();
+         }});
 
     add({"edit.findnext", "TXT-028", "文本比对", tr("Find Next"),
-         tr("Find the next occurrence of the last search in the active text pane."), icon("ribbon_next.svg"),
+         tr("Find the next occurrence of the last search in the active pane."), icon("ribbon_next.svg"),
          QKeySequence(Qt::Key_F3),
-         [this]() { if (auto *text = qobject_cast<TextCompareSession *>(m_sessions->currentSession())) text->findNext(); }});
+         [this]() {
+             auto *session = m_sessions->currentSession();
+             if (auto *text = qobject_cast<TextCompareSession *>(session)) text->findNext();
+             else if (auto *table = qobject_cast<TableCompareSession *>(session)) table->findNext();
+         }});
 
     add({"edit.findprevious", "TXT-028", "文本比对", tr("Find Previous"),
-         tr("Find the previous occurrence of the last search in the active text pane."), icon("ribbon_prev.svg"),
+         tr("Find the previous occurrence of the last search in the active pane."), icon("ribbon_prev.svg"),
          QKeySequence(Qt::SHIFT | Qt::Key_F3),
-         [this]() { if (auto *text = qobject_cast<TextCompareSession *>(m_sessions->currentSession())) text->findPrevious(); }});
+         [this]() {
+             auto *session = m_sessions->currentSession();
+             if (auto *text = qobject_cast<TextCompareSession *>(session)) text->findPrevious();
+             else if (auto *table = qobject_cast<TableCompareSession *>(session)) table->findPrevious();
+         }});
 
     // --- View --------------------------------------------------------------
     add({"view.outputpane", "SESS-020", "会话", tr("Output Pane"),
@@ -751,8 +766,10 @@ CompareSession *MainWindow::openDocument(const SessionDocument &document, const 
         hex->setPaths(left, right);
     } else if (auto *picture = qobject_cast<PictureCompareSession *>(session)) picture->setPaths(left, right);
     else if (auto *table = qobject_cast<TableCompareSession *>(session)) {
+        table->setUseLocalShortcuts(false);
         table->setPaths(left, right);
         connect(table, &TableCompareSession::comparisonChanged, this, &MainWindow::updateCommandState);
+        connect(table, &TableCompareSession::searchAvailabilityChanged, this, &MainWindow::updateCommandState);
     } else if (auto *archive = qobject_cast<ArchiveCompareSession *>(session)) archive->setPaths(left, right);
     else if (auto *version = qobject_cast<VersionCompareSession *>(session)) version->setPaths(left, right);
     else if (auto *media = qobject_cast<MediaCompareSession *>(session)) media->setPaths(left, right);

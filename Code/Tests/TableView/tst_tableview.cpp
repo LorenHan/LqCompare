@@ -1,3 +1,4 @@
+#include "../Support/tablefinddialogdriver.h"
 #include <QtTest>
 #include <QAction>
 #include <QCheckBox>
@@ -7,6 +8,7 @@
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QFile>
+#include <QHeaderView>
 #include <QItemSelectionModel>
 #include <QKeyEvent>
 #include <QKeySequence>
@@ -1545,6 +1547,315 @@ private slots:
         QCOMPARE(left->currentIndex().row(), right->currentIndex().row());
         QCOMPARE(readFile(leftPath), leftBytes);
         QCOMPARE(readFile(rightPath), rightBytes);
+    }
+
+    void findVisibleSourceCells_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::addColumn<bool>("leftSide");
+        QTest::newRow("left-mapped-next-previous-wrap") << 0 << true;
+        QTest::newRow("right-mapped-next-previous-wrap") << 0 << false;
+        QTest::newRow("left-only-displayed-rows-columns") << 1 << true;
+        QTest::newRow("right-only-displayed-rows-columns") << 1 << false;
+        QTest::newRow("visual-column-order") << 2 << true;
+        QTest::newRow("match-case-query-mode") << 3 << true;
+        QTest::newRow("literal-missing-marker-and-raw-cell") << 4 << true;
+        QTest::newRow("cancel-empty-and-miss-preserve-selection") << 5 << true;
+        QTest::newRow("no-visible-columns") << 6 << true;
+        QTest::newRow("same-row-peer-left") << 7 << true;
+        QTest::newRow("same-row-peer-right") << 7 << false;
+    }
+
+    void findVisibleSourceCells()
+    {
+        QFETCH(int, mode);
+        QFETCH(bool, leftSide);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath("left.csv");
+        const auto rightPath = directory.filePath("right.csv");
+        QByteArray leftBytes = "id,Name,Note,Quiet\r\n"
+            "A,common needle,steady,quiet needle\r\n"
+            "B,Needle-L,needle left B,quiet needle\r\n"
+            "C,needle left C,unchanged,quiet needle\r\n"
+            "D,plain,left last,quiet needle\r\n";
+        QByteArray rightBytes = "id,Note,Quiet,Name\r\n"
+            "A,steady,quiet needle,common needle\r\n"
+            "B,needle right B,quiet needle,Needle-R\r\n"
+            "C,unchanged,quiet needle,needle right C\r\n"
+            "D,right last,quiet needle,plain\r\n";
+        const auto raw = QStringLiteral("prefix\tA\u00a0B\r\n\U0001F680");
+        if (mode == 4) {
+            leftBytes = "id,value\r\nA\r\nB," + QString(QChar(0x2205)).toUtf8()
+                + "\r\nC,\"" + raw.toUtf8() + "\"\r\n";
+            rightBytes = "id,value\r\nA,real\r\nB,other\r\nC,other\r\n";
+        } else if (mode == 6) {
+            rightBytes = leftBytes;
+        }
+        writeFile(leftPath, leftBytes);
+        writeFile(rightPath, rightBytes);
+        TableCompareSession session(leftPath, rightPath);
+        QVERIFY(session.open());
+        auto options = session.comparisonOptions();
+        options.alignment = Table::RowAlignment::Position;
+        options.columnMode = Table::ColumnMappingMode::AutoName;
+        options.columns.clear();
+        QVERIFY(session.setComparisonOptions(options));
+        QVERIFY(session.comparison().ok());
+        QScopedPointer<QWidget> widget(session.createWidget());
+        auto *table = widget->findChild<QTableView *>(leftSide ? "leftTable" : "rightTable");
+        auto *peer = widget->findChild<QTableView *>(leftSide ? "rightTable" : "leftTable");
+        QVERIFY(table && peer);
+        auto *model = table->model();
+        widget->resize(1100, 660);
+        widget->show();
+        widget->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        table->setFocus();
+        QTRY_VERIFY(table->hasFocus());
+
+        if (mode != 4 && mode != 6) {
+            QCOMPARE(session.comparison().columns.at(1).right, 3);
+            QCOMPARE(session.comparison().columns.at(2).right, 1);
+            QCOMPARE(session.comparison().columns.at(3).right, 2);
+            QCOMPARE(model->rowCount(), 4);
+        }
+        if (mode == 1) {
+            auto *rows = widget->findChild<QCheckBox *>("differenceOnly");
+            auto *columns = widget->findChild<QCheckBox *>("differenceColumnsOnly");
+            QVERIFY(rows && columns);
+            rows->click();
+            columns->click();
+            QCOMPARE(model->rowCount(), 3);
+            QVERIFY(table->isColumnHidden(0) && table->isColumnHidden(3));
+            QVERIFY(!table->isColumnHidden(1) && !table->isColumnHidden(2));
+            table->setCurrentIndex(model->index(0, 1));
+        } else if (mode == 4) {
+            table->setCurrentIndex(model->index(0, 1));
+            QCOMPARE(table->currentIndex().data(Qt::DisplayRole).toString(), QString(QChar(0x2205)));
+            QVERIFY(!table->currentIndex().data(Qt::EditRole).isValid());
+            QCOMPARE(model->index(1, 1).data(Qt::EditRole).toString(), QString(QChar(0x2205)));
+        } else if (mode == 6) {
+            auto *columns = widget->findChild<QCheckBox *>("differenceColumnsOnly");
+            QVERIFY(columns);
+            columns->click();
+            QCOMPARE(table->horizontalHeader()->hiddenSectionCount(),
+                     table->horizontalHeader()->count());
+        } else {
+            table->setColumnHidden(3, true);
+            if (mode == 2) {
+                table->horizontalHeader()->moveSection(2, 1);
+                QCOMPARE(table->horizontalHeader()->logicalIndex(1), 2);
+            }
+            table->setCurrentIndex(model->index(1, 0));
+        }
+        table->setFocus();
+        QTRY_VERIFY(table->hasFocus());
+        auto *clipboard = QApplication::clipboard();
+        const QString sentinel = QStringLiteral("keep the caller's clipboard");
+        clipboard->setText(sentinel);
+        const auto find = [&](const QString &query, bool matchCase = false, bool accept = true) {
+            auto result = TestSupport::answerTableFindDialog(query, matchCase, accept, [&] {
+                QTest::keySequence(table, QKeySequence::Find);
+            });
+            TestSupport::settleFindDialogOwner(widget.data());
+            return result;
+        };
+        const auto at = [&](int row, int column) {
+            return table->currentIndex() == model->index(row, column)
+                && table->selectionModel()->isRowSelected(row, QModelIndex());
+        };
+        const auto assertUnchanged = [&] {
+            return !session.isDirty() && !session.canSave()
+                && readFile(leftPath) == leftBytes && readFile(rightPath) == rightBytes;
+        };
+        if (mode == 7) {
+            const auto clickCell = [](QTableView *grid, int row, int column) {
+                const auto cell = grid->model()->index(row, column);
+                grid->scrollTo(cell, QAbstractItemView::EnsureVisible);
+                QCoreApplication::processEvents();
+                const QRect hit = grid->visualRect(cell).intersected(grid->viewport()->rect());
+                if (hit.isEmpty() || grid->indexAt(hit.center()) != cell) return false;
+                QTest::mouseClick(grid->viewport(), Qt::LeftButton, Qt::NoModifier, hit.center());
+                return grid->currentIndex() == cell;
+            };
+            // The equal first row can be selected in the peer without moving
+            // the active source's existing difference. An ordinary repeated
+            // click of the same source cell already realigns the peer.
+            QVERIFY(clickCell(table, 1, 1));
+            QTRY_VERIFY(at(1, 1));
+            QCOMPARE(session.currentDifference(), 0);
+            QCOMPARE(peer->currentIndex().row(), 1);
+            QVERIFY(clickCell(peer, 0, 2));
+            QCOMPARE(session.currentDifference(), 0);
+            QVERIFY(at(1, 1));
+            QVERIFY(clickCell(table, 1, 1));
+            QCOMPARE(peer->currentIndex().row(), 1);
+            QVERIFY(clickCell(peer, 0, 2));
+            table->setFocus(); // focus alone must not change current row
+            QTRY_VERIFY(table->hasFocus());
+            QVERIFY(at(1, 1));
+            QCOMPARE(peer->currentIndex().row(), 0);
+            QSignalSpy navigation(&session, &TableCompareSession::currentDifferenceChanged);
+            const auto result = find(QStringLiteral("needle"));
+            QVERIFY2(result.ok(true), qPrintable(result.diagnostic));
+            QTRY_VERIFY(at(1, 1));
+            QCOMPARE(peer->currentIndex().row(), 1);
+            QCOMPARE(session.currentDifference(), 0);
+            QCOMPARE(navigation.count(), 1);
+            QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+            QTRY_VERIFY(table->hasFocus());
+
+            QVERIFY(clickCell(peer, 0, 2));
+            table->setFocus();
+            QTRY_VERIFY(table->hasFocus());
+            QVERIFY(at(1, 1));
+            QCOMPARE(peer->currentIndex().row(), 0);
+            navigation.clear();
+            QTest::keyClick(table, Qt::Key_F3);
+            QTRY_VERIFY(at(1, 2));
+            QCOMPARE(peer->currentIndex().row(), 1);
+            QCOMPARE(session.currentDifference(), 0);
+            QCOMPARE(navigation.count(), 1);
+            // With the peer already aligned, another same-row search needs
+            // no navigation signal. Moving to a different row emits once.
+            navigation.clear();
+            QTest::keyClick(table, Qt::Key_F3, Qt::ShiftModifier);
+            QTRY_VERIFY(at(1, 1));
+            QCOMPARE(navigation.count(), 0);
+            QTest::keyClick(table, Qt::Key_F3);
+            QTRY_VERIFY(at(1, 2));
+            QCOMPARE(navigation.count(), 0);
+            QTest::keyClick(table, Qt::Key_F3);
+            QTRY_VERIFY(at(2, 1));
+            QCOMPARE(peer->currentIndex().row(), 2);
+            QCOMPARE(session.currentDifference(), 1);
+            QCOMPARE(navigation.count(), 1);
+        } else if (mode == 6) {
+            const auto old = table->currentIndex();
+            const auto oldSelection = table->selectionModel()->selection();
+            const int difference = session.currentDifference();
+            const auto result = find(QStringLiteral("needle"));
+            QVERIFY2(result.ok(true), qPrintable(result.diagnostic));
+            QCOMPARE(table->currentIndex(), old);
+            QVERIFY(table->selectionModel()->selection() == oldSelection);
+            QCOMPARE(session.currentDifference(), difference);
+            QVERIFY(session.statusText().contains("not found", Qt::CaseInsensitive)
+                    || session.statusText().contains("no visible", Qt::CaseInsensitive));
+        } else if (mode == 4) {
+            const auto result = find(QString(QChar(0x2205)));
+            QVERIFY2(result.ok(true), qPrintable(result.diagnostic));
+            QTRY_VERIFY(at(1, 1));
+            QVERIFY(table->currentIndex().data(Qt::EditRole).isValid());
+            QCOMPARE(clipboard->text(), sentinel);
+            QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+            QTRY_VERIFY(table->hasFocus());
+            QTest::keyClick(table, Qt::Key_F3);
+            QTRY_VERIFY(at(1, 1)); // the literal cell is the only real hit
+            const auto unicode = find(QStringLiteral("A\u00a0B"));
+            QVERIFY2(unicode.ok(true), qPrintable(unicode.diagnostic));
+            QTRY_VERIFY(at(2, 1));
+            QCOMPARE(table->currentIndex().data(Qt::EditRole).toString(), raw);
+            QCOMPARE(clipboard->text(), sentinel);
+            auto *copy = table->findChild<QAction *>("tableCopyCell");
+            QVERIFY(copy && copy->isEnabled());
+            copy->trigger();
+            QCOMPARE(clipboard->text(), raw);
+            clipboard->setText(sentinel);
+        } else {
+            const bool caseMode = mode == 3;
+            const auto result = find(QStringLiteral("needle"), caseMode);
+            QVERIFY2(result.ok(true), qPrintable(result.diagnostic));
+            QVERIFY(!result.initialMatchCase);
+            const int row = mode == 1 ? 0 : 1;
+            const int firstColumn = mode == 2 || mode == 3 ? 2 : 1;
+            QTRY_VERIFY(at(row, firstColumn));
+            QCOMPARE(table->currentIndex().data(Qt::EditRole).toString(),
+                     firstColumn == 1
+                         ? (leftSide ? QStringLiteral("Needle-L") : QStringLiteral("Needle-R"))
+                         : (leftSide ? QStringLiteral("needle left B") : QStringLiteral("needle right B")));
+            QCOMPARE(peer->currentIndex().row(), row);
+            QCOMPARE(clipboard->text(), sentinel);
+            QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+            QTRY_VERIFY(table->hasFocus());
+            if (mode == 5) {
+                // Cancel and an accepted empty query retain the prior nonempty
+                // query and its mode, without replacing a multi-row selection.
+                table->selectionModel()->select(model->index(2, 0),
+                    QItemSelectionModel::Select | QItemSelectionModel::Rows);
+                const auto old = table->currentIndex();
+                const auto selection = table->selectionModel()->selection();
+                const int h = table->horizontalScrollBar()->value(), v = table->verticalScrollBar()->value();
+                const int difference = session.currentDifference();
+                const auto cancelled = find("never-match", true, false);
+                QVERIFY2(cancelled.ok(false), qPrintable(cancelled.diagnostic));
+                QCOMPARE(cancelled.initialText, QStringLiteral("needle"));
+                QVERIFY(!cancelled.initialMatchCase);
+                QCOMPARE(table->currentIndex(), old);
+                QVERIFY(table->selectionModel()->selection() == selection);
+                QCOMPARE(table->horizontalScrollBar()->value(), h);
+                QCOMPARE(table->verticalScrollBar()->value(), v);
+                QCOMPARE(session.currentDifference(), difference);
+                // Native/offscreen activation may finish asynchronously after
+                // closing a modal. Send the next real key only to the active,
+                // actually focused grid, without forcing focus in the fixture.
+                QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+                QTRY_VERIFY(table->hasFocus());
+                const auto empty = find(QString(), true);
+                QVERIFY2(empty.ok(true), qPrintable(empty.diagnostic));
+                QCOMPARE(empty.initialText, QStringLiteral("needle"));
+                QVERIFY(!empty.initialMatchCase);
+                QCOMPARE(table->currentIndex(), old);
+                QVERIFY(table->selectionModel()->selection() == selection);
+                QCOMPARE(table->horizontalScrollBar()->value(), h);
+                QCOMPARE(table->verticalScrollBar()->value(), v);
+                QCOMPARE(session.currentDifference(), difference);
+                QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+                QTRY_VERIFY(table->hasFocus());
+                QTest::keyClick(table, Qt::Key_F3);
+                QTRY_VERIFY(at(1, 2));
+                const auto missIndex = table->currentIndex();
+                const auto missSelection = table->selectionModel()->selection();
+                const int missH = table->horizontalScrollBar()->value(), missV = table->verticalScrollBar()->value();
+                const int missDifference = session.currentDifference();
+                const auto miss = find("never-match", true);
+                QVERIFY2(miss.ok(true), qPrintable(miss.diagnostic));
+                QCOMPARE(table->currentIndex(), missIndex);
+                QVERIFY(table->selectionModel()->selection() == missSelection);
+                QCOMPARE(table->horizontalScrollBar()->value(), missH);
+                QCOMPARE(table->verticalScrollBar()->value(), missV);
+                QCOMPARE(session.currentDifference(), missDifference);
+                QVERIFY(session.statusText().contains("not found", Qt::CaseInsensitive));
+            } else if (caseMode) {
+                QTest::keyClick(table, Qt::Key_F3);
+                QTRY_VERIFY(at(2, 1)); // uppercase Needle-L was skipped
+                QTest::keyClick(table, Qt::Key_F3, Qt::ShiftModifier);
+                QTRY_VERIFY(at(1, 2));
+                const auto capital = find(QStringLiteral("Needle"), true);
+                QVERIFY2(capital.ok(true), qPrintable(capital.diagnostic));
+                QCOMPARE(capital.initialText, QStringLiteral("needle"));
+                QVERIFY(capital.initialMatchCase);
+                QTRY_VERIFY(at(1, 1));
+            } else {
+                QTest::keyClick(table, Qt::Key_F3);
+                QTRY_VERIFY(at(row, mode == 2 ? 1 : 2));
+                QTest::keyClick(table, Qt::Key_F3);
+                QTRY_VERIFY(at(row + 1, 1));
+                QTest::keyClick(table, Qt::Key_F3, Qt::ShiftModifier);
+                QTRY_VERIFY(at(row, mode == 2 ? 1 : 2));
+                QTest::keyClick(table, Qt::Key_F3, Qt::ShiftModifier);
+                QTRY_VERIFY(at(row, firstColumn));
+                QTest::keyClick(table, Qt::Key_F3, Qt::ShiftModifier);
+                if (mode == 1) {
+                    QTRY_VERIFY(at(1, 1)); // wrap, excluding the equal A row and Quiet column
+                    QVERIFY(session.statusText().contains("wrap", Qt::CaseInsensitive));
+                } else {
+                    QTRY_VERIFY(at(0, 1));
+                }
+            }
+        }
+        QCOMPARE(clipboard->text(), sentinel);
+        QVERIFY(assertUnchanged());
     }
 
     void gridCopyCellActionUsesRawTextRatherThanMissingMarker()

@@ -1,5 +1,6 @@
 #include "MainWindow.h"
 #include "../Support/finddialogdriver.h"
+#include "../Support/tablefinddialogdriver.h"
 #include "archivecomparesession.h"
 #include "clioptions.h"
 #include "commandregistry.h"
@@ -2951,6 +2952,131 @@ private slots:
         QVERIFY(!session->isDirty() && !session->canSave());
         QCOMPARE(readFile(leftPath), leftBytes);
         QCOMPARE(readFile(rightPath), rightBytes);
+    }
+
+    void tableFindCommandsFollowActivePaneAndSession_data()
+    {
+        QTest::addColumn<bool>("leftSide");
+        QTest::newRow("left-window-command") << true;
+        QTest::newRow("right-window-command") << false;
+    }
+
+    void tableFindCommandsFollowActivePaneAndSession()
+    {
+        QFETCH(bool, leftSide);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath("left.csv");
+        const auto rightPath = directory.filePath("right.csv");
+        const auto otherLeft = directory.filePath("other-left.csv");
+        const auto otherRight = directory.filePath("other-right.csv");
+        const QByteArray leftBytes = "id,value\nA,hit left A\nB,hit left B\nC,hit left C\n";
+        const QByteArray rightBytes = "value,id\nhit right A,A\nhit right B,B\nhit right C,C\n";
+        const QByteArray otherLeftBytes = "id,value\nX,other left X\nY,other left Y\n";
+        const QByteArray otherRightBytes = "value,id\nother right X,X\nother right Y,Y\n";
+        writeFile(leftPath, leftBytes);
+        writeFile(rightPath, rightBytes);
+        writeFile(otherLeft, otherLeftBytes);
+        writeFile(otherRight, otherRightBytes);
+
+        MainWindow window;
+        window.resize(1280, 800);
+        window.show();
+        window.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&window));
+        auto *area = sessions(window);
+        auto *first = qobject_cast<TableCompareSession *>(window.openComparison("table", leftPath, rightPath));
+        QVERIFY(first && area);
+        const auto choosePositionMapping = [](TableCompareSession *session) {
+            auto options = session->comparisonOptions();
+            options.alignment = Table::RowAlignment::Position;
+            options.columnMode = Table::ColumnMappingMode::AutoName;
+            options.columns.clear();
+            return session->setComparisonOptions(options);
+        };
+        QVERIFY(choosePositionMapping(first));
+        auto *pane = first->widget()->findChild<QTableView *>(leftSide ? "leftTable" : "rightTable");
+        auto *peer = first->widget()->findChild<QTableView *>(leftSide ? "rightTable" : "leftTable");
+        QVERIFY(pane && peer);
+        pane->setCurrentIndex(pane->model()->index(0, 0));
+        pane->setFocus();
+        QTRY_VERIFY(pane->hasFocus());
+
+        auto &registry = CommandRegistry::instance();
+        const auto action = [&window](const QString &id) {
+            for (auto *candidate : window.findChildren<QAction *>()) {
+                if (candidate->property("commandId").toString() == id
+                    && candidate->objectName() == QStringLiteral("cmd_") + id) return candidate;
+            }
+            return static_cast<QAction *>(nullptr);
+        };
+        auto *findAction = action("edit.find");
+        auto *next = action("edit.findnext");
+        auto *previous = action("edit.findprevious");
+        QVERIFY(findAction && next && previous);
+        QVERIFY(registry.find("edit.find") && registry.find("edit.find")->enabled);
+        QVERIFY(findAction->isEnabled());
+        QVERIFY(!next->isEnabled() && !previous->isEnabled());
+        const auto search = [&](QTableView *table, const QString &query) {
+            auto result = TestSupport::answerTableFindDialog(query, false, true, [&] {
+                QTest::keySequence(table, QKeySequence::Find);
+            });
+            TestSupport::settleFindDialogOwner(&window);
+            return result;
+        };
+        const QString sentinel = QStringLiteral("table Find does not consume clipboard");
+        QApplication::clipboard()->setText(sentinel);
+        const auto result = search(pane, QStringLiteral("hit"));
+        QVERIFY2(result.ok(true), qPrintable(result.diagnostic));
+        QCOMPARE(pane->currentIndex().row(), 0);
+        QCOMPARE(pane->currentIndex().column(), 1);
+        QCOMPARE(pane->currentIndex().data(Qt::EditRole).toString(),
+                 leftSide ? QStringLiteral("hit left A") : QStringLiteral("hit right A"));
+        QVERIFY(next->isEnabled() && previous->isEnabled());
+        QVERIFY(QTest::qWaitForWindowActive(&window));
+        QTRY_VERIFY(pane->hasFocus());
+        QTest::keyClick(pane, Qt::Key_F3);
+        QTRY_COMPARE(pane->currentIndex().row(), 1);
+        QCOMPARE(first->currentDifference(), 1);
+        QCOMPARE(peer->currentIndex().row(), 1);
+        next->trigger();
+        QTRY_COMPARE(pane->currentIndex().row(), 2);
+        previous->trigger();
+        QTRY_COMPARE(pane->currentIndex().row(), 1);
+        QTest::keyClick(pane, Qt::Key_F3, Qt::ShiftModifier);
+        QTRY_COMPARE(pane->currentIndex().row(), 0);
+
+        auto *second = qobject_cast<TableCompareSession *>(window.openComparison("table", otherLeft, otherRight));
+        QVERIFY(second && second != first && choosePositionMapping(second));
+        auto *secondPane = second->widget()->findChild<QTableView *>(leftSide ? "leftTable" : "rightTable");
+        QVERIFY(secondPane);
+        secondPane->setCurrentIndex(secondPane->model()->index(0, 0));
+        secondPane->setFocus();
+        QTRY_VERIFY(secondPane->hasFocus());
+        QVERIFY(!next->isEnabled() && !previous->isEnabled());
+        const auto secondResult = search(secondPane, QStringLiteral("other"));
+        QVERIFY2(secondResult.ok(true), qPrintable(secondResult.diagnostic));
+        QVERIFY(secondResult.initialText.isEmpty());
+        QVERIFY(QTest::qWaitForWindowActive(&window));
+        QTRY_VERIFY(secondPane->hasFocus());
+        QTest::keyClick(secondPane, Qt::Key_F3);
+        QTRY_COMPARE(secondPane->currentIndex().row(), 1);
+        area->setCurrentWidget(first->widget());
+        pane->setFocus();
+        QTRY_VERIFY(pane->hasFocus());
+        QVERIFY(next->isEnabled() && previous->isEnabled());
+        QTest::keyClick(pane, Qt::Key_F3);
+        QTRY_COMPARE(pane->currentIndex().row(), 1);
+        QCOMPARE(pane->currentIndex().data(Qt::EditRole).toString(),
+                 leftSide ? QStringLiteral("hit left B") : QStringLiteral("hit right B"));
+
+        QCOMPARE(QApplication::clipboard()->text(), sentinel);
+        QVERIFY(!first->isDirty() && !first->canSave());
+        QVERIFY(!second->isDirty() && !second->canSave());
+        QCOMPARE(readFile(leftPath), leftBytes);
+        QCOMPARE(readFile(rightPath), rightBytes);
+        QCOMPARE(readFile(otherLeft), otherLeftBytes);
+        QCOMPARE(readFile(otherRight), otherRightBytes);
     }
 
     void tableDifferenceClipboardReport_data()
