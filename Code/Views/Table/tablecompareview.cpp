@@ -455,7 +455,14 @@ TableCompareView::TableCompareView(TableCompareSession *session, QWidget *parent
         connect(m_tables[side]->verticalScrollBar(), &QScrollBar::valueChanged,
                 m_tables[1 - side]->verticalScrollBar(), &QScrollBar::setValue);
         connect(m_tables[side]->horizontalScrollBar(), &QScrollBar::valueChanged,
-                m_tables[1 - side]->horizontalScrollBar(), &QScrollBar::setValue);
+                this, [this, side](int value) {
+            if (m_linkingHorizontalScroll) return;
+            // The originating scrollbar owns its full legal range. A shorter
+            // peer may clamp, but its synchronous valueChanged must not feed
+            // that clamped value back into the source.
+            const QScopedValueRollback<bool> linking(m_linkingHorizontalScroll, true);
+            m_tables[1 - side]->horizontalScrollBar()->setValue(value);
+        });
     }
     layout->addWidget(splitter, 1);
     m_summary = new QLabel(this);
@@ -606,8 +613,9 @@ void TableCompareView::selectDifference(int index)
 {
     const int resultRow = m_session->comparison().differences.value(index, -1);
     if (resultRow < 0) return;
+    const int origin = m_selectionOrigin;
     for (int side = 0; side < 2; ++side) {
-        if (side == m_selectionOrigin) continue;
+        if (side == origin) continue;
         const int row = m_models[side]->visibleRow(resultRow);
         if (row < 0) continue;
         auto *table = m_tables[side];
@@ -623,9 +631,16 @@ void TableCompareView::selectDifference(int index)
         // Selection synchronization also changes the current row; don't feed it
         // back into the session's navigation signal.
         const QScopedValueRollback<int> synchronizing(m_selectionOrigin, side);
+        // Selecting a difference from one grid can scroll the peer to its own
+        // current column. That is not a new horizontal user gesture: keep the
+        // originating view's position and clamp the peer to it after navigation.
+        const QScopedValueRollback<bool> linking(m_linkingHorizontalScroll,
+                                                  m_linkingHorizontalScroll || origin >= 0);
         table->selectionModel()->setCurrentIndex(cell,
             QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
         table->scrollTo(cell);
+        if (origin >= 0)
+            table->horizontalScrollBar()->setValue(m_tables[origin]->horizontalScrollBar()->value());
     }
 }
 

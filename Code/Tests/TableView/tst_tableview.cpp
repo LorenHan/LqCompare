@@ -14,6 +14,7 @@
 #include <QLineEdit>
 #include <QPushButton>
 #include <QScopedPointer>
+#include <QScrollBar>
 #include <QSet>
 #include <QTableView>
 #include <QTableWidget>
@@ -930,6 +931,168 @@ private slots:
         QCOMPARE(readFile(rightPath), rightBytes);
     }
 
+    void horizontalScrollSourceSurvivesPeerClamp_data()
+    {
+        QTest::addColumn<bool>("longLeft");
+        QTest::addColumn<bool>("peerNoRange");
+        QTest::newRow("left-longer") << true << false;
+        QTest::newRow("right-longer") << false << false;
+        QTest::newRow("left-narrow-peer-no-range") << true << true;
+        QTest::newRow("right-narrow-peer-no-range") << false << true;
+    }
+
+    void horizontalScrollSourceSurvivesPeerClamp()
+    {
+        QFETCH(bool, longLeft);
+        QFETCH(bool, peerNoRange);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto lp = directory.filePath("left.csv"), rp = directory.filePath("right.csv");
+        QByteArray lb("id,name,constant,value\n"), rb("value,id,constant,name\n");
+        for (int i = 0; i < 60; ++i) {
+            const QByteArray id = QByteArray::number(i);
+            const bool changed = (i % 2 == 0);
+            const QByteArray lName = changed ? QByteArray("left-") + id : QByteArray("same-") + id;
+            const QByteArray rName = changed ? QByteArray("right-") + id : lName;
+            const QByteArray lValue = changed ? QByteArray("L") + id : QByteArray("E") + id;
+            const QByteArray rValue = changed ? QByteArray("R") + id : lValue;
+            lb += id + "," + lName + ",constant," + lValue + "\n";
+            rb += rValue + "," + id + ",constant," + rName + "\n";
+        }
+        writeFile(lp, lb); writeFile(rp, rb);
+        TableCompareSession session(lp, rp);
+        QVERIFY(session.open());
+        auto options = session.comparisonOptions();
+        options.columnMode = Table::ColumnMappingMode::AutoName;
+        options.alignment = Table::RowAlignment::Position;
+        QVERIFY(session.setComparisonOptions(options));
+        QCOMPARE(session.comparison().differences.size(), 30);
+        QCOMPARE(session.comparison().columns[3].right, 0);
+        QScopedPointer<QWidget> widget(session.createWidget());
+        auto *source = widget->findChild<QTableView *>(longLeft ? "leftTable" : "rightTable");
+        auto *peer = widget->findChild<QTableView *>(longLeft ? "rightTable" : "leftTable");
+        QVERIFY(source && peer);
+        widget->resize(760, 720);
+        widget->show();
+        widget->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        // Real independent user-adjustable column widths imply unequal legal
+        // horizontal offsets even when the two views show the same mapped cells.
+        for (int col = 0; col < 4; ++col) {
+            source->setColumnWidth(col, 400);
+            peer->setColumnWidth(col, peerNoRange ? 50 : 155);
+        }
+        QCoreApplication::processEvents();
+        auto *sh = source->horizontalScrollBar(), *ph = peer->horizontalScrollBar();
+        auto *sv = source->verticalScrollBar(), *pv = peer->verticalScrollBar();
+        QVERIFY(sh->maximum() > ph->maximum() + 200);
+        if (peerNoRange) QCOMPARE(ph->maximum(), 0);
+        else QVERIFY(ph->maximum() > 0);
+        QVERIFY(sv->maximum() > 40 && pv->maximum() > 40);
+        sh->setValue(0); ph->setValue(0);
+        const auto far = source->model()->index(0, 3);
+        QVERIFY(far.isValid());
+        QCOMPARE(source->currentIndex().row(), 0);
+        QCOMPARE(peer->currentIndex().row(), 0);
+        QVERIFY(!source->viewport()->rect().intersects(source->visualRect(far)));
+        QSignalSpy sourceMoved(sh, &QScrollBar::valueChanged);
+        QSignalSpy peerMoved(ph, &QScrollBar::valueChanged);
+        QSignalSpy navigation(&session, &TableCompareSession::currentDifferenceChanged);
+        QSignalSpy comparisons(&session, &TableCompareSession::comparisonChanged);
+        const quint64 revision = session.dirtyRevision();
+
+        // A real scrollbar key action must be able to reach the source's own
+        // maximum. The peer clamps once, not recursively driving the source back.
+        QTest::keyClick(sh, Qt::Key_End);
+        QCoreApplication::processEvents();
+        qInfo() << "horizontal source/peer offsets" << sh->value() << sh->maximum()
+                << ph->value() << ph->maximum() << "source signals" << sourceMoved.count()
+                << "peer signals" << peerMoved.count() << "source cell" << source->visualRect(far)
+                << "viewport" << source->viewport()->rect();
+        QCOMPARE(sh->value(), sh->maximum());
+        QCOMPARE(ph->value(), ph->maximum());
+        QCOMPARE(sourceMoved.count(), 1);
+        QCOMPARE(peerMoved.count(), peerNoRange ? 0 : 1);
+        QCOMPARE(navigation.count(), 0);
+        QCOMPARE(comparisons.count(), 0);
+        const int rightmost = sh->value();
+
+        const QRect visible = source->visualRect(far).intersected(source->viewport()->rect());
+        QVERIFY(!visible.isEmpty());
+        QCOMPARE(source->indexAt(visible.center()), far);
+        QTest::mouseClick(source->viewport(), Qt::LeftButton, Qt::NoModifier, visible.center());
+        QCOMPARE(source->currentIndex(), far);
+        QTRY_VERIFY(source->hasFocus());
+        QCOMPARE(sh->value(), rightmost);
+        QCOMPARE(ph->value(), ph->maximum());
+        QCOMPARE(navigation.count(), 0);
+        auto *copy = source->findChild<QAction *>("tableCopyCell");
+        QVERIFY(copy && copy->isEnabled());
+        auto *clipboard = QApplication::clipboard();
+        const QString previousClipboard = clipboard->text();
+        copy->trigger();
+        const QString copied = clipboard->text();
+        clipboard->setText(previousClipboard);
+        QCOMPARE(copied, longLeft ? QStringLiteral("L0") : QStringLiteral("R0"));
+
+        // A normal row move on the source must not let the synchronized peer
+        // (whose own current cell is still column zero) pan the source back.
+        QTest::keyClick(source, Qt::Key_Down);
+        QCOMPARE(source->currentIndex().row(), 1);
+        QCOMPARE(source->currentIndex().column(), 3);
+        QCOMPARE(session.currentDifference(), 0);
+        // Qt's own scrollTo for a cell wider than its viewport can align the
+        // cell's left edge rather than keep the scrollbar at absolute maximum.
+        // This equal row does not invoke difference navigation. Use its actual
+        // legal native position as the control, still beyond the peer's range.
+        const int nativeSourceAfterEqual = sh->value();
+        QVERIFY(nativeSourceAfterEqual > ph->maximum());
+        QCOMPARE(ph->value(), ph->maximum());
+        const QRect equalVisible = source->visualRect(source->currentIndex()).intersected(source->viewport()->rect());
+        QVERIFY(!equalVisible.isEmpty());
+        QCOMPARE(source->indexAt(equalVisible.center()), source->currentIndex());
+        QTest::keyClick(source, Qt::Key_Down);
+        QCOMPARE(source->currentIndex().row(), 2);
+        QCOMPARE(source->currentIndex().column(), 3);
+        QCOMPARE(session.currentDifference(), 1);
+        QCOMPARE(peer->currentIndex().row(), 2);
+        QCOMPARE(sh->value(), nativeSourceAfterEqual);
+        const QRect differenceVisible = source->visualRect(source->currentIndex()).intersected(source->viewport()->rect());
+        QVERIFY(!differenceVisible.isEmpty());
+        QCOMPARE(source->indexAt(differenceVisible.center()), source->currentIndex());
+        QCOMPARE(ph->value(), ph->maximum());
+        QCOMPARE(navigation.count(), 1);
+        QCOMPARE(comparisons.count(), 0);
+
+        // When the shorter side is genuinely scrolled by the user, it becomes
+        // the source in turn. A zero-range scrollbar has no movement to emit.
+        if (!peerNoRange) {
+            QTest::keyClick(ph, Qt::Key_Home);
+            QCOMPARE(ph->value(), 0);
+            QCOMPARE(sh->value(), 0);
+            QTest::keyClick(ph, Qt::Key_End);
+            QCOMPARE(ph->value(), ph->maximum());
+            QCOMPARE(sh->value(), ph->value());
+        }
+        QTest::keyClick(sh, Qt::Key_Home);
+        QCOMPARE(sh->value(), 0);
+        QCOMPARE(ph->value(), 0);
+        sv->setValue(10);
+        QCOMPARE(pv->value(), 10);
+        QTest::keyClick(sv, Qt::Key_Down);
+        QVERIFY(sv->value() > 10);
+        QCOMPARE(pv->value(), sv->value());
+        QCOMPARE(source->currentIndex().row(), 2);
+        QCOMPARE(source->currentIndex().column(), 3);
+        QCOMPARE(peer->currentIndex().row(), 2);
+        QCOMPARE(session.currentDifference(), 1);
+        QCOMPARE(navigation.count(), 1);
+        QCOMPARE(comparisons.count(), 0);
+        QCOMPARE(session.dirtyRevision(), revision);
+        QVERIFY(!session.isDirty() && !session.canSave());
+        QCOMPARE(readFile(lp), lb); QCOMPARE(readFile(rp), rb);
+    }
+
     void columnVisibilityPreservesSelectedRows_data()
     {
         QTest::addColumn<bool>("leftSide");
@@ -983,20 +1146,60 @@ private slots:
         auto *copyCell = active->findChild<QAction *>("tableCopyCell");
         auto *copyRows = active->findChild<QAction *>("tableCopyRows");
         QVERIFY(copyCell && copyRows);
-        widget->resize(1550, 720);
+        widget->resize(shiftRange ? 760 : 1550, 720);
         widget->show();
         widget->activateWindow();
         QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        if (shiftRange) {
+            for (int column = 0; column < model->columnCount(); ++column) {
+                active->setColumnWidth(column, 400);
+                other->setColumnWidth(column, 155);
+            }
+            QCoreApplication::processEvents();
+            QVERIFY(active->horizontalScrollBar()->maximum() > other->horizontalScrollBar()->maximum());
+        }
         if (filterRows) QTest::mouseClick(rows, Qt::LeftButton);
         QCOMPARE(rows->isChecked(), filterRows);
         QCOMPARE(model->rowCount(), filterRows ? 3 : 5);
         QVERIFY(!cols->isChecked());
         const int startingColumn = shiftRange ? 3 : 0;
         auto click = [&](int row, Qt::KeyboardModifiers modifiers) {
-            const QPoint pos = active->visualRect(model->index(row, startingColumn)).center();
-            if (!active->viewport()->rect().contains(pos)) return false;
+            const QModelIndex target = model->index(row, startingColumn);
+            if (!target.isValid() || active->isColumnHidden(startingColumn)) {
+                qWarning() << "selection fixture target invalid or hidden" << row << startingColumn;
+                return false;
+            }
+            // CI windows can be narrower than the requested top-level size.
+            // A mapped cell at column 3 may be horizontally off-screen before
+            // the first click. Scroll to the actual target just as a user would,
+            // without selecting it or changing any comparison/filter settings.
+            const QRect before = active->visualRect(target);
+            active->scrollTo(target, QAbstractItemView::EnsureVisible);
+            QCoreApplication::processEvents();
+            const QRect viewport = active->viewport()->rect();
+            const QRect cell = active->visualRect(target);
+            const QRect visible = cell.intersected(viewport);
+            if (visible.isEmpty()) {
+                qWarning() << "selection fixture target still outside viewport"
+                           << row << startingColumn << "before" << before
+                           << "cell" << cell << "viewport" << viewport;
+                return false;
+            }
+            // Use a genuinely visible part of the cell, even when a wide cell
+            // itself is larger than a platform's available viewport.
+            const QPoint pos = visible.center();
+            const QModelIndex hit = active->indexAt(pos);
+            qInfo() << "selection fixture target" << row << startingColumn
+                    << "before" << before << "cell" << cell << "viewport" << viewport
+                    << "visible" << visible << "click" << pos << "hit" << hit.row() << hit.column()
+                    << "hscroll" << active->horizontalScrollBar()->value();
+            if (!viewport.contains(pos) || hit != target) return false;
             QTest::mouseClick(active->viewport(), Qt::LeftButton, modifiers, pos);
-            return active->currentIndex().row() == row;
+            const QModelIndex current = active->currentIndex();
+            if (current != target)
+                qWarning() << "selection fixture click selected" << current.row() << current.column()
+                           << "instead of" << row << startingColumn;
+            return current == target;
         };
         QVERIFY(click(0, Qt::NoModifier));
         QTRY_VERIFY(active->hasFocus());

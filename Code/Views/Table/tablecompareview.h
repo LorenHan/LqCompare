@@ -68,6 +68,7 @@ private:
     QAction *m_copyCell[2];
     QAction *m_copyRows[2];
     int m_selectionOrigin = -1;
+    bool m_linkingHorizontalScroll = false;
     QCheckBox *m_differencesOnly;
     QCheckBox *m_differenceColumns;
     QComboBox *m_alignment;
