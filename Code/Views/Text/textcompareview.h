@@ -57,6 +57,8 @@ class TextCompareView : public QWidget {
 public:
     explicit TextCompareView(TextCompareSession *session, QWidget *parent = nullptr);
     bool findText(const QString &text, bool backward = false, bool caseSensitive = false);
+    bool repeatFind(bool backward = false);
+    bool hasSearchText() const { return !m_searchText.isEmpty(); }
     bool goToLine(int oneBasedLine, bool left = true);
     void promptFind();
     void promptGoToLine();
@@ -71,6 +73,8 @@ public:
     /// 只有用户看到的字变了，任何用例都不会红（TXT-009 第一版实测漏检过）。
     /// 断言要靠这个函数取「期望文案」，所以它必须是可见的。
     static QString whitespaceLabel(Text::Whitespace mode);
+signals:
+    void searchAvailabilityChanged();
 private:
     void refresh();
     void refreshActions();
@@ -115,7 +119,9 @@ private:
     int m_activeSide = 0;
     bool m_hasNonbreakingSpace[2] = {};
     QString m_searchText;
+    bool m_searchCaseSensitive = false;
     QVector<QShortcut *> m_shortcuts;
+    QVector<QShortcut *> m_repeatShortcuts;
 };
 }
 #endif

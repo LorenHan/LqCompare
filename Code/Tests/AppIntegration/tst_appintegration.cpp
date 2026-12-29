@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "../Support/finddialogdriver.h"
 #include "archivecomparesession.h"
 #include "clioptions.h"
 #include "commandregistry.h"
@@ -2811,6 +2812,131 @@ private slots:
         QCOMPARE(activated.count(), 1); QCOMPARE(ambiguous.count(), 0);
         QTest::keyClick(pane, Qt::Key_F7);
         QTRY_COMPARE_WITH_TIMEOUT(text->currentDifference(), 0, 1000);
+    }
+
+    void repeatFindCommandsFollowCurrentTextSession()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath("left.txt"), rightPath = directory.filePath("right.txt");
+        const auto otherLeft = directory.filePath("other-left.txt"), otherRight = directory.filePath("other-right.txt");
+        const auto binLeft = directory.filePath("left.bin"), binRight = directory.filePath("right.bin");
+        const QByteArray leftBytes("top\nneedle first\nneedle second\nneedle third\nend\n");
+        const QByteArray rightBytes("top\nother\nneedle second\nelse\nend\n");
+        const QByteArray otherLeftBytes("top\nother first\nother second\nend\n");
+        const QByteArray otherRightBytes("top\nother right\nelse\nend\n");
+        const QByteArray binLeftBytes("abcabcabc"), binRightBytes("abcabcabd");
+        writeFile(leftPath, leftBytes);
+        writeFile(rightPath, rightBytes);
+        writeFile(otherLeft, otherLeftBytes);
+        writeFile(otherRight, otherRightBytes);
+        writeFile(binLeft, binLeftBytes);
+        writeFile(binRight, binRightBytes);
+
+        MainWindow window;
+        window.resize(1280, 800);
+        window.show();
+        window.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&window));
+        auto *area = sessions(window);
+        auto *first = qobject_cast<TextCompareSession *>(window.openComparison("text", leftPath, rightPath));
+        QVERIFY(first && area);
+        QVERIFY(!first->usesLocalShortcuts());
+        auto *pane = first->widget()->findChild<TextPane *>("leftTextPane");
+        QVERIFY(pane && first->goToLine(1, true));
+        QTRY_VERIFY(pane->hasFocus());
+        auto &registry = CommandRegistry::instance();
+        const auto *initialNext = registry.find("edit.findnext");
+        QVERIFY(!initialNext || !initialNext->enabled);
+        const auto line = [](TextPane *editor) {
+            return editor->lineNumbers().value(editor->textCursor().blockNumber(), -1);
+        };
+        const auto search = [&](TextPane *editor, const QString &query) {
+            return TestSupport::answerFindDialog(query, true, [&] {
+                QTest::keySequence(editor, QKeySequence::Find);
+            });
+        };
+
+        const auto found = search(pane, QStringLiteral("needle"));
+        QVERIFY2(found.ok(true), qPrintable(found.diagnostic));
+        QCOMPARE(line(pane), 1);
+        TestSupport::settleFindDialogOwner(&window);
+        QVERIFY(QTest::qWaitForWindowActive(&window));
+        QTRY_VERIFY(pane->hasFocus());
+        QTest::keyClick(pane, Qt::Key_F3);
+        QTRY_COMPARE(line(pane), 2);
+        // MainWindow's command binder is authoritative: Ribbon actions and
+        // keyboard shortcuts must share one search state and execute once.
+        const auto action = [&window](const QString &id) {
+            for (auto *candidate : window.findChildren<QAction *>()) {
+                if (candidate->property("commandId").toString() == id
+                    && candidate->objectName() == QStringLiteral("cmd_") + id) return candidate;
+            }
+            return static_cast<QAction *>(nullptr);
+        };
+        auto *next = action(QStringLiteral("edit.findnext"));
+        auto *previous = action(QStringLiteral("edit.findprevious"));
+        QVERIFY(next && previous && next->isEnabled() && previous->isEnabled());
+        next->trigger();
+        QTRY_COMPARE(line(pane), 3);
+        previous->trigger();
+        QTRY_COMPARE(line(pane), 2);
+        pane->setFocus();
+        QTest::keyClick(pane, Qt::Key_F3, Qt::ShiftModifier);
+        QTRY_COMPARE(line(pane), 1);
+
+        auto *second = qobject_cast<TextCompareSession *>(window.openComparison("text", otherLeft, otherRight));
+        QVERIFY(second && second != first);
+        auto *otherPane = second->widget()->findChild<TextPane *>("leftTextPane");
+        QVERIFY(otherPane && second->goToLine(1, true));
+        QTRY_VERIFY(otherPane->hasFocus());
+        QVERIFY(!next->isEnabled() && !previous->isEnabled());
+        QTest::keyClick(otherPane, Qt::Key_F3);
+        QCOMPARE(line(otherPane), 0);
+        const auto otherFound = search(otherPane, QStringLiteral("other"));
+        QVERIFY2(otherFound.ok(true), qPrintable(otherFound.diagnostic));
+        TestSupport::settleFindDialogOwner(&window);
+        QVERIFY(QTest::qWaitForWindowActive(&window));
+        QTRY_VERIFY(otherPane->hasFocus());
+        QTest::keyClick(otherPane, Qt::Key_F3);
+        QTRY_COMPARE(line(otherPane), 2);
+        QCOMPARE(otherPane->textCursor().selectedText(), QStringLiteral("other"));
+        area->setCurrentWidget(first->widget());
+        pane->setFocus();
+        QTRY_VERIFY(pane->hasFocus());
+        QVERIFY(next->isEnabled() && previous->isEnabled());
+        QTest::keyClick(pane, Qt::Key_F3);
+        QTRY_COMPARE(line(pane), 2);
+        QCOMPARE(pane->textCursor().selectedText(), QStringLiteral("needle"));
+
+        auto *hex = qobject_cast<HexCompareSession *>(window.openComparison("hex", binLeft, binRight));
+        QVERIFY(hex);
+        auto *hexPane = hex->widget()->findChild<QWidget *>(QStringLiteral("hexLeftPane"));
+        QVERIFY(hexPane);
+        hexPane->setFocus();
+        QTRY_VERIFY(hexPane->hasFocus());
+        QVERIFY(!next->isEnabled() && !previous->isEnabled());
+        hex->setSearchLeftSide(true);
+        QVERIFY(hex->findText(QStringLiteral("abc")));
+        QTRY_COMPARE_WITH_TIMEOUT(hex->searchResult().state, Hex::SearchState::Found, 1000);
+        QCOMPARE(hex->currentOffset(), qint64(0));
+        QTest::keyClick(hexPane, Qt::Key_F3);
+        QTRY_COMPARE_WITH_TIMEOUT(hex->currentOffset(), qint64(3), 1000);
+        QTest::keyClick(hexPane, Qt::Key_F3, Qt::ShiftModifier);
+        QTRY_COMPARE_WITH_TIMEOUT(hex->currentOffset(), qint64(0), 1000);
+        area->setCurrentWidget(first->widget());
+        pane->setFocus();
+        QTRY_VERIFY(pane->hasFocus());
+        QTest::keyClick(pane, Qt::Key_F3);
+        QTRY_COMPARE(line(pane), 3);
+        QCOMPARE(pane->textCursor().selectedText(), QStringLiteral("needle"));
+        QCOMPARE(readFile(leftPath), leftBytes);
+        QCOMPARE(readFile(rightPath), rightBytes);
+        QCOMPARE(readFile(otherLeft), otherLeftBytes);
+        QCOMPARE(readFile(otherRight), otherRightBytes);
+        QCOMPARE(readFile(binLeft), binLeftBytes);
+        QCOMPARE(readFile(binRight), binRightBytes);
+        QVERIFY(!first->isDirty() && !second->isDirty());
     }
 
     void hexDifferenceShortcutsAreUnambiguous()

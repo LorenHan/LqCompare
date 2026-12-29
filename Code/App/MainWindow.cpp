@@ -170,6 +170,9 @@ void MainWindow::updateCommandState()
     for (const auto &id : {"nav.prevdiff", "nav.nextdiff"})
         registry.setEnabled(QString::fromLatin1(id), navigable, tr("Open a supported comparison first."));
     for (const auto &id : {"nav.gotoline", "edit.find"}) registry.setEnabled(QString::fromLatin1(id), text != nullptr);
+    for (const auto &id : {"edit.findnext", "edit.findprevious"})
+        registry.setEnabled(QString::fromLatin1(id), ready && text && text->hasSearchText(),
+                            tr("Find text in the current comparison first."));
     registry.setEnabled(QStringLiteral("file.editable"), text && !text->isSideReadOnly(false));
     registry.setEnabled(QStringLiteral("edit.undo"), (text && text->canUndo()) || (merge && merge->canUndo()));
     registry.setEnabled(QStringLiteral("edit.redo"), (text && text->canRedo()) || (merge && merge->canRedo()));
@@ -383,9 +386,19 @@ void MainWindow::registerCommands()
              else if (auto *merge = qobject_cast<TextMergeSession *>(m_sessions->currentSession())) merge->redo(); }});
 
     add({"edit.find", "TXT-028", "文本比对", tr("Find"),
-         tr("Find text and highlight every match in the pane."), icon("ribbon_search.svg"),
+         tr("Find and select text in the active pane."), icon("ribbon_search.svg"),
          QKeySequence::Find,
          [this]() { if (auto *text = qobject_cast<TextCompareSession *>(m_sessions->currentSession())) text->findText(); }});
+
+    add({"edit.findnext", "TXT-028", "文本比对", tr("Find Next"),
+         tr("Find the next occurrence of the last search in the active text pane."), icon("ribbon_next.svg"),
+         QKeySequence(Qt::Key_F3),
+         [this]() { if (auto *text = qobject_cast<TextCompareSession *>(m_sessions->currentSession())) text->findNext(); }});
+
+    add({"edit.findprevious", "TXT-028", "文本比对", tr("Find Previous"),
+         tr("Find the previous occurrence of the last search in the active text pane."), icon("ribbon_prev.svg"),
+         QKeySequence(Qt::SHIFT | Qt::Key_F3),
+         [this]() { if (auto *text = qobject_cast<TextCompareSession *>(m_sessions->currentSession())) text->findPrevious(); }});
 
     // --- View --------------------------------------------------------------
     add({"view.outputpane", "SESS-020", "会话", tr("Output Pane"),
@@ -711,6 +724,7 @@ CompareSession *MainWindow::openDocument(const SessionDocument &document, const 
         connect(text, &TextCompareSession::readOnlyChanged, this, &MainWindow::updateCommandState);
         connect(text, &TextCompareSession::pathsChanged, this, [this, text] { remember(text); });
         connect(text, &TextCompareSession::comparisonChanged, this, &MainWindow::updateCommandState);
+        connect(text, &TextCompareSession::searchAvailabilityChanged, this, &MainWindow::updateCommandState);
     } else if (auto *folder = qobject_cast<FolderCompareSession *>(session)) {
         folder->setPaths(left, right);
         connect(folder, &FolderCompareSession::compareFilesRequested, this,

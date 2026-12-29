@@ -105,7 +105,12 @@ bool TextCompareSession::loadPair(const QString &left, const QString &right, QSt
     return true;
 }
 
-QWidget *TextCompareSession::createView(QWidget *parent) { return new TextCompareView(this, parent); }
+QWidget *TextCompareSession::createView(QWidget *parent)
+{
+    auto *view = new TextCompareView(this, parent);
+    connect(view, &TextCompareView::searchAvailabilityChanged, this, &TextCompareSession::searchAvailabilityChanged);
+    return view;
+}
 bool TextCompareSession::doOpen(QString *error)
 {
     const auto previousLeftCodec = m_leftCodec;
@@ -547,6 +552,11 @@ bool TextCompareSession::findText(const QString &text, bool backward, bool caseS
     auto *view = qobject_cast<TextCompareView *>(widget());
     return view && view->findText(text, backward, caseSensitive);
 }
+bool TextCompareSession::hasSearchText() const
+{
+    const auto *view = qobject_cast<TextCompareView *>(widget());
+    return view && view->hasSearchText();
+}
 bool TextCompareSession::goToLine(int oneBasedLine, bool left)
 {
     auto *view = qobject_cast<TextCompareView *>(widget());
@@ -555,6 +565,14 @@ bool TextCompareSession::goToLine(int oneBasedLine, bool left)
 void TextCompareSession::findText()
 {
     if (auto *view = qobject_cast<TextCompareView *>(widget())) view->promptFind();
+}
+void TextCompareSession::findNext()
+{
+    if (auto *view = qobject_cast<TextCompareView *>(widget())) view->repeatFind(false);
+}
+void TextCompareSession::findPrevious()
+{
+    if (auto *view = qobject_cast<TextCompareView *>(widget())) view->repeatFind(true);
 }
 void TextCompareSession::goToLine()
 {

@@ -1,6 +1,7 @@
 #include <QtTest>
 #include <QFile>
 #include "../Support/savefilepickerdriver.h"
+#include "../Support/finddialogdriver.h"
 #include <QClipboard>
 #include <QTemporaryDir>
 #include <QScopedPointer>
@@ -640,6 +641,173 @@ private slots:
         QCOMPARE(session.currentDifference(), 0);
     }
 
+    void repeatFindShortcutNavigatesAndWraps()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath("left.txt"), rightPath = directory.filePath("right.txt");
+        const QByteArray leftBytes("top\nNeedle one needle two\nanchor\nNeedle three\nend\n");
+        const QByteArray rightBytes("top\nneedle right first\nanchor\nneedle right second\nend\n");
+        writeFile(leftPath, leftBytes);
+        writeFile(rightPath, rightBytes);
+        TextCompareSession session(leftPath, rightPath);
+        QVERIFY(session.open());
+        QScopedPointer<QWidget> widget(session.createWidget());
+        widget->resize(1250, 700);
+        widget->show();
+        widget->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        auto *left = widget->findChild<TextPane *>("leftTextPane");
+        auto *right = widget->findChild<TextPane *>("rightTextPane");
+        QVERIFY(left && right);
+        const auto location = [](TextPane *pane) {
+            const auto cursor = pane->textCursor();
+            return qMakePair(pane->lineNumbers().value(cursor.blockNumber(), -1),
+                             cursor.selectionStart() - cursor.block().position());
+        };
+
+        QVERIFY(session.goToLine(1, true));
+        QTRY_VERIFY(left->hasFocus());
+        const auto initial = left->textCursor();
+        QTest::keyClick(left, Qt::Key_F3);
+        QCOMPARE(left->textCursor().position(), initial.position());
+        QCOMPARE(left->textCursor().anchor(), initial.anchor());
+
+        const auto openFind = [&](const QString &text, bool accepted) {
+            return TestSupport::answerFindDialog(text, accepted, [&] {
+                QTest::keySequence(left, QKeySequence::Find);
+            });
+        };
+        const auto first = openFind(QStringLiteral("needle"), true);
+        QVERIFY2(first.ok(true), qPrintable(first.diagnostic));
+        QCOMPARE(left->textCursor().selectedText(), QStringLiteral("Needle"));
+        QCOMPARE(location(left), qMakePair(1, 0));
+        TestSupport::settleFindDialogOwner(widget.data());
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        QTRY_VERIFY(left->hasFocus());
+
+        QTest::keyClick(left, Qt::Key_F3);
+        QTRY_COMPARE(location(left), qMakePair(1, 11));
+        QCOMPARE(left->textCursor().selectedText(), QStringLiteral("needle"));
+        QTest::keyClick(left, Qt::Key_F3);
+        QTRY_COMPARE(location(left), qMakePair(3, 0));
+        QTest::keyClick(left, Qt::Key_F3);
+        QTRY_COMPARE(location(left), qMakePair(1, 0));
+        QVERIFY(session.statusText().contains(QStringLiteral("wrapped")));
+        QTest::keyClick(left, Qt::Key_F3, Qt::ShiftModifier);
+        QTRY_COMPARE(location(left), qMakePair(3, 0));
+        QVERIFY(session.statusText().contains(QStringLiteral("wrapped")));
+        QTest::keyClick(left, Qt::Key_F3, Qt::ShiftModifier);
+        QTRY_COMPARE(location(left), qMakePair(1, 11));
+        QVERIFY(!session.statusText().contains(QStringLiteral("wrapped")));
+
+        const auto cancelled = openFind(QStringLiteral("other"), false);
+        QVERIFY2(cancelled.ok(false), qPrintable(cancelled.diagnostic));
+        QCOMPARE(location(left), qMakePair(1, 11));
+        TestSupport::settleFindDialogOwner(widget.data());
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        QTRY_VERIFY(left->hasFocus());
+        QTest::keyClick(left, Qt::Key_F3);
+        QTRY_COMPARE(location(left), qMakePair(3, 0));
+        const auto empty = openFind(QString(), true);
+        QVERIFY2(empty.ok(true), qPrintable(empty.diagnostic));
+        TestSupport::settleFindDialogOwner(widget.data());
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        QTRY_VERIFY(left->hasFocus());
+        QTest::keyClick(left, Qt::Key_F3);
+        QTRY_COMPARE(location(left), qMakePair(1, 0));
+
+        // The search term belongs to this comparison. The user chooses which
+        // file to search by moving focus, without reopening the Find dialog.
+        QVERIFY(session.goToLine(1, false));
+        QTRY_VERIFY(right->hasFocus());
+        QTest::keyClick(right, Qt::Key_F3);
+        QTRY_COMPARE(location(right), qMakePair(1, 0));
+        QCOMPARE(right->textCursor().selectedText(), QStringLiteral("needle"));
+        QTest::keyClick(right, Qt::Key_F3);
+        QTRY_COMPARE(location(right), qMakePair(3, 0));
+        QTest::keyClick(right, Qt::Key_F3, Qt::ShiftModifier);
+        QTRY_COMPARE(location(right), qMakePair(1, 0));
+        QCOMPARE(readFile(leftPath), leftBytes);
+        QCOMPARE(readFile(rightPath), rightBytes);
+        QVERIFY(!session.isDirty());
+    }
+
+    void repeatFindRetainsCaseModeAndMissPreservesSelection()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath("left.txt"), rightPath = directory.filePath("right.txt");
+        const QByteArray leftBytes("top\nNeedle one\nneedle lowercase\nNeedle two\nend\n");
+        const QByteArray rightBytes("top\nneedle lower only\nanchor\nelse\nend\n");
+        writeFile(leftPath, leftBytes);
+        writeFile(rightPath, rightBytes);
+        TextCompareSession session(leftPath, rightPath);
+        QVERIFY(session.open());
+        session.setReadOnly(true, true);
+        QScopedPointer<QWidget> widget(session.createWidget());
+        widget->resize(1200, 700);
+        widget->show();
+        widget->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        auto *left = widget->findChild<TextPane *>("leftTextPane");
+        auto *right = widget->findChild<TextPane *>("rightTextPane");
+        QVERIFY(left && right);
+        QVERIFY(session.goToLine(1, true));
+        QTRY_VERIFY(left->hasFocus());
+        QVERIFY(session.findText(QStringLiteral("Needle"), false, true));
+        QCOMPARE(left->lineNumbers().value(left->textCursor().blockNumber()), 1);
+        QTest::keyClick(left, Qt::Key_F3);
+        QTRY_COMPARE(left->lineNumbers().value(left->textCursor().blockNumber()), 3);
+        QCOMPARE(left->textCursor().selectedText(), QStringLiteral("Needle"));
+
+        // Repeating a case-sensitive query in a read-only pane without a
+        // matching case must keep both the caret and the merge selection.
+        QVERIFY(session.goToLine(2, false));
+        QTRY_VERIFY(right->hasFocus());
+        const auto cursor = right->textCursor();
+        const auto difference = session.currentDifference();
+        QTest::keyClick(right, Qt::Key_F3);
+        QTRY_VERIFY(session.statusText().contains(QStringLiteral("not found")));
+        QCOMPARE(right->textCursor().position(), cursor.position());
+        QCOMPARE(right->textCursor().anchor(), cursor.anchor());
+        QCOMPARE(session.currentDifference(), difference);
+        QCOMPARE(readFile(leftPath), leftBytes);
+        QCOMPARE(readFile(rightPath), rightBytes);
+        QVERIFY(!session.isDirty());
+    }
+
+    void repeatFindLocalShortcutsRespectDelegation()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath("left.txt"), rightPath = directory.filePath("right.txt");
+        const QByteArray leftBytes("top\nmatch first\nmatch second\nend\n");
+        const QByteArray rightBytes("top\nmatch other\nelse\nend\n");
+        writeFile(leftPath, leftBytes);
+        writeFile(rightPath, rightBytes);
+        TextCompareSession session(leftPath, rightPath);
+        QVERIFY(session.open());
+        QScopedPointer<QWidget> widget(session.createWidget());
+        widget->show();
+        widget->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        auto *left = widget->findChild<TextPane *>("leftTextPane");
+        QVERIFY(left && session.goToLine(1, true));
+        QTRY_VERIFY(left->hasFocus());
+        QVERIFY(session.findText(QStringLiteral("match")));
+        const auto before = left->textCursor();
+        session.setUseLocalShortcuts(false);
+        QTest::keyClick(left, Qt::Key_F3);
+        QCOMPARE(left->textCursor().position(), before.position());
+        QCOMPARE(left->textCursor().anchor(), before.anchor());
+        session.setUseLocalShortcuts(true);
+        QTest::keyClick(left, Qt::Key_F3);
+        QTRY_COMPARE(left->lineNumbers().value(left->textCursor().blockNumber()), 2);
+        QCOMPARE(readFile(leftPath), leftBytes);
+        QCOMPARE(readFile(rightPath), rightBytes);
+    }
+
     void findDistinguishesNormalAndNonbreakingSpace()
     {
         QTemporaryDir temp;
@@ -1224,12 +1392,29 @@ private slots:
         session.setUseLocalShortcuts(false);
         QScopedPointer<QWidget> widget(session.createWidget());
         const auto shortcuts = widget->findChildren<QShortcut *>();
-        QCOMPARE(shortcuts.size(), 5);
-        for (QShortcut *shortcut : shortcuts) QVERIFY(!shortcut->isEnabled());
+        QList<QKeySequence> required{QKeySequence(Qt::Key_F8), QKeySequence(Qt::Key_F7),
+            QKeySequence(QKeySequence::Find), QKeySequence(QKeySequence::Undo), QKeySequence(QKeySequence::Redo),
+            QKeySequence(Qt::Key_F3), QKeySequence(Qt::SHIFT | Qt::Key_F3)};
+        QCOMPARE(shortcuts.size(), required.size());
+        for (QShortcut *shortcut : shortcuts) {
+            QVERIFY(required.removeOne(shortcut->key()));
+            QVERIFY(!shortcut->isEnabled());
+        }
+        QVERIFY(required.isEmpty());
         session.setUseLocalShortcuts(true);
+        for (QShortcut *shortcut : shortcuts) {
+            const bool repeats = shortcut->key() == QKeySequence(Qt::Key_F3)
+                || shortcut->key() == QKeySequence(Qt::SHIFT | Qt::Key_F3);
+            QCOMPARE(shortcut->isEnabled(), !repeats);
+        }
+        // Even a query without a hit can be repeated after edits or a pane
+        // change, but no prior query means there is nothing to repeat.
+        QVERIFY(!session.findText(QStringLiteral("not found in this empty comparison")));
         for (QShortcut *shortcut : shortcuts) QVERIFY(shortcut->isEnabled());
         session.setUseLocalShortcuts(false);
         for (QShortcut *shortcut : shortcuts) QVERIFY(!shortcut->isEnabled());
+        session.setUseLocalShortcuts(true);
+        for (QShortcut *shortcut : shortcuts) QVERIFY(shortcut->isEnabled());
     }
 
     // TXT-008 标准 1 后半句：被忽略的差异**仍要在视图里留下弱化标记**。

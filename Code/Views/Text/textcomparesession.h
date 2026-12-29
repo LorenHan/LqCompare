@@ -96,6 +96,7 @@ public:
     bool canUndo() const;
     bool canRedo() const;
     bool findText(const QString &text, bool backward = false, bool caseSensitive = false);
+    bool hasSearchText() const;
     bool goToLine(int oneBasedLine, bool left = true);
 
 public slots:
@@ -106,6 +107,8 @@ public slots:
     void undo();
     void redo();
     void findText();
+    void findNext();
+    void findPrevious();
     void goToLine();
     void editSide(bool left);
 
@@ -115,6 +118,7 @@ signals:
     void pathsChanged();
     void readOnlyChanged();
     void localShortcutsChanged(bool enabled);
+    void searchAvailabilityChanged();
 
 protected:
     QWidget *createView(QWidget *parent) override;

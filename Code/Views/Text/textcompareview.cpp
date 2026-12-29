@@ -231,7 +231,8 @@ TextCompareView::TextCompareView(TextCompareSession *session, QWidget *parent)
     m_copyToLeft->setToolTip(tr("Copy the selected difference into the left buffer. Save writes it to disk."));
     m_undo = command(tr("Undo"), QStringLiteral("undoText"), [session] { session->undo(); });
     m_redo = command(tr("Redo"), QStringLiteral("redoText"), [session] { session->redo(); });
-    command(tr("Find…"), QStringLiteral("findText"), [session] { session->findText(); });
+    auto *findButton = command(tr("Find…"), QStringLiteral("findText"), [session] { session->findText(); });
+    findButton->setToolTip(tr("Find text in the active file. Default shortcuts: F3 for the next match, Shift+F3 for the previous match."));
     toolbar->addStretch();
     layout->addLayout(toolbar);
 
@@ -363,6 +364,17 @@ TextCompareView::TextCompareView(TextCompareSession *session, QWidget *parent)
     auto *find = new QShortcut(QKeySequence::Find, this);
     find->setContext(Qt::WidgetWithChildrenShortcut);
     connect(find, &QShortcut::activated, this, &TextCompareView::promptFind);
+    auto *findNext = new QShortcut(QKeySequence(Qt::Key_F3), this);
+    findNext->setObjectName(QStringLiteral("textFindNextShortcut"));
+    findNext->setContext(Qt::WidgetWithChildrenShortcut);
+    findNext->setAutoRepeat(false);
+    connect(findNext, &QShortcut::activated, session, &TextCompareSession::findNext);
+    auto *findPrevious = new QShortcut(QKeySequence(Qt::SHIFT | Qt::Key_F3), this);
+    findPrevious->setObjectName(QStringLiteral("textFindPreviousShortcut"));
+    findPrevious->setContext(Qt::WidgetWithChildrenShortcut);
+    findPrevious->setAutoRepeat(false);
+    connect(findPrevious, &QShortcut::activated, session, &TextCompareSession::findPrevious);
+    m_repeatShortcuts = {findNext, findPrevious};
     auto *undo = new QShortcut(QKeySequence::Undo, this);
     undo->setContext(Qt::WidgetWithChildrenShortcut);
     connect(undo, &QShortcut::activated, session, &TextCompareSession::undo);
@@ -599,6 +611,7 @@ void TextCompareView::refreshActions()
 void TextCompareView::setUseLocalShortcuts(bool enabled)
 {
     for (QShortcut *shortcut : m_shortcuts) shortcut->setEnabled(enabled);
+    for (QShortcut *shortcut : m_repeatShortcuts) shortcut->setEnabled(enabled && hasSearchText());
 }
 
 void TextCompareView::highlight()
@@ -713,7 +726,13 @@ void TextCompareView::save(bool left, bool saveAs)
 bool TextCompareView::findText(const QString &text, bool backward, bool caseSensitive)
 {
     if (text.isEmpty()) return false;
+    const bool firstQuery = !hasSearchText();
     m_searchText = text;
+    m_searchCaseSensitive = caseSensitive;
+    if (firstQuery) {
+        setUseLocalShortcuts(m_session->usesLocalShortcuts());
+        emit searchAvailabilityChanged();
+    }
     TextPane *pane = m_panes[m_activeSide];
     QTextDocument::FindFlags flags;
     if (backward) flags |= QTextDocument::FindBackward;
@@ -758,6 +777,9 @@ bool TextCompareView::findText(const QString &text, bool backward, bool caseSens
     if (!match.isNull()) {
         pane->setTextCursor(match);
         pane->setFocus();
+        // Do not leave the previous wrap or no-match message on a normal hit.
+        m_session->setStatusText(tr("Found text in the %1 file.")
+            .arg(m_activeSide == 0 ? tr("left") : tr("right")));
         return true;
     }
     QTextCursor boundary(document);
@@ -773,6 +795,12 @@ bool TextCompareView::findText(const QString &text, bool backward, bool caseSens
     m_session->setStatusText(tr("Text not found in the %1 file: %2")
         .arg(m_activeSide == 0 ? tr("left") : tr("right"), text));
     return false;
+}
+
+bool TextCompareView::repeatFind(bool backward)
+{
+    if (!hasSearchText() || m_session->state() != CompareSession::State::Open) return false;
+    return findText(m_searchText, backward, m_searchCaseSensitive);
 }
 
 bool TextCompareView::goToLine(int oneBasedLine, bool left)

@@ -189,6 +189,7 @@ const QVector<PageSpec> &layout()
               {
                   {"edit.find", QT_TRANSLATE_NOOP("RibbonLayout", "Find"), "TXT-028", Large},
                   {"edit.findnext", QT_TRANSLATE_NOOP("RibbonLayout", "Find Next"), "TXT-028", Small},
+                  {"edit.findprevious", QT_TRANSLATE_NOOP("RibbonLayout", "Find Previous"), "TXT-028", Small},
                   {"edit.replace", QT_TRANSLATE_NOOP("RibbonLayout", "Replace"), "TXT-028", Small},
               }},
              {"ribbonGroupSelection", QT_TRANSLATE_NOOP("RibbonLayout", "Selection"),
