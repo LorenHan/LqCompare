@@ -1387,6 +1387,11 @@ private slots:
         int sidePrompts = 0, pickers = 0, overwritePrompts = 0;
         bool mutated = false, mutationOk = true, unexpected = false, timedOut = false, declined = false;
         QPointer<QDialog> previousDialog;
+        QPointer<QFileDialog> activePicker;
+        bool filenameEntered = false, clickQueued = false, pickerClicked = false;
+        bool pickerFinished = false, pickerAccepted = false;
+        bool filenameReady = false, filenameFocused = false, saveEnabled = false;
+        QString pickerFilename, pickerSelection;
         QElapsedTimer elapsed;
         elapsed.start();
         QTimer poll;
@@ -1399,24 +1404,89 @@ private slots:
                 modal->reject();
                 return;
             }
+            // A visible file picker can need several event-loop turns to
+            // reach a valid filename. Do not deduplicate it as a completed
+            // modal until the actual Save button has been clicked once.
+            if (auto *picker = qobject_cast<QFileDialog *>(modal)) {
+                // Some platform pickers remain open after declining their
+                // built-in confirmation. Cancel that picker too.
+                if (declined) { picker->reject(); return; }
+                if (!pickers) {
+                    ++pickers;
+                    activePicker = picker;
+                    previousDialog = modal;
+                    QObject::connect(picker, &QDialog::finished, &poll, [&](int code) {
+                        pickerFinished = true;
+                        pickerAccepted = code == QDialog::Accepted;
+                    });
+                    if (picker->acceptMode() != QFileDialog::AcceptSave) {
+                        unexpected = true;
+                        picker->reject();
+                    }
+                    return;
+                }
+                if (activePicker.data() != picker) {
+                    unexpected = true;
+                    picker->reject();
+                    return;
+                }
+                if (clickQueued) return;
+                auto *filename = picker->findChild<QLineEdit *>(QStringLiteral("fileNameEdit"));
+                filenameReady = filename && filename->isVisible() && filename->isEnabled()
+                    && !filename->isReadOnly();
+                filenameFocused = filename && filename->hasFocus();
+                pickerFilename = filename ? filename->text() : QString();
+                const QStringList selected = picker->selectedFiles();
+                pickerSelection = selected.join(QStringLiteral(", "));
+                auto *box = picker->findChild<QDialogButtonBox *>();
+                auto *save = box ? box->button(QDialogButtonBox::Save) : nullptr;
+                saveEnabled = save && save->isVisible() && save->isEnabled();
+                if (!filenameEntered) {
+                    if (!filenameReady) return;
+                    filename->setFocus(Qt::OtherFocusReason);
+                    filenameFocused = filename->hasFocus();
+                    if (!filenameFocused) return;
+                    // QFileDialog::selectFile() on Qt 5.15 intentionally
+                    // does not fill the focused edit of a visible dialog.
+                    filename->setText(QDir::toNativeSeparators(destination));
+                    filenameEntered = true;
+                    pickerFilename = filename->text();
+                    return;
+                }
+                if (selected.size() != 1 || QDir::fromNativeSeparators(selected.first()) != destination
+                    || !saveEnabled)
+                    return;
+                clickQueued = true;
+                const QPointer<QFileDialog> safe(picker);
+                const QPointer<QPushButton> safeSave(save);
+                // Click outside this poll callback: a native confirmation
+                // may enter another modal event loop before click returns.
+                QTimer::singleShot(0, &poll, [&, safe, safeSave] {
+                    if (!safe || !safeSave || QApplication::activeModalWidget() != safe.data()) {
+                        unexpected = true;
+                        if (safe) safe->reject();
+                        return;
+                    }
+                    const QStringList selectedNow = safe->selectedFiles();
+                    pickerSelection = selectedNow.join(QStringLiteral(", "));
+                    saveEnabled = safeSave->isVisible() && safeSave->isEnabled();
+                    if (selectedNow.size() != 1
+                        || QDir::fromNativeSeparators(selectedNow.first()) != destination || !saveEnabled) {
+                        unexpected = true;
+                        safe->reject();
+                        return;
+                    }
+                    pickerClicked = true;
+                    safeSave->click();
+                });
+                return;
+            }
             if (modal == previousDialog.data()) return;
             previousDialog = modal;
             if (auto *side = qobject_cast<QInputDialog *>(modal)) {
                 ++sidePrompts;
                 side->setTextValue(QStringLiteral("Right"));
                 side->accept();
-                return;
-            }
-            if (auto *picker = qobject_cast<QFileDialog *>(modal)) {
-                ++pickers;
-                // Some platform pickers remain open after declining their
-                // built-in confirmation. Cancel that picker too.
-                if (declined) { picker->reject(); return; }
-                picker->selectFile(destination);
-                const QPointer<QFileDialog> safe(picker);
-                QTimer::singleShot(0, &window, [safe] {
-                    if (safe) QMetaObject::invokeMethod(safe.data(), "accept");
-                });
                 return;
             }
             if (auto *confirmation = qobject_cast<QMessageBox *>(modal)) {
@@ -1468,7 +1538,16 @@ private slots:
             button->click();
         }
         poll.stop();
-        QVERIFY(triggered && !timedOut && !unexpected && mutationOk);
+        const QString pickerDiagnostic = QStringLiteral("triggered=%1 timedOut=%2 unexpected=%3 mutationOk=%4 "
+            "pickers=%5 filenameReady=%6 filenameFocused=%7 entered=%8 queued=%9 clicked=%10 "
+            "finished=%11 accepted=%12 saveEnabled=%13 filename=%14 selection=%15 expected=%16")
+            .arg(triggered).arg(timedOut).arg(unexpected).arg(mutationOk).arg(pickers)
+            .arg(filenameReady).arg(filenameFocused).arg(filenameEntered).arg(clickQueued)
+            .arg(pickerClicked).arg(pickerFinished).arg(pickerAccepted).arg(saveEnabled)
+            .arg(pickerFilename, pickerSelection, destination);
+        QVERIFY2(triggered && !timedOut && !unexpected && mutationOk, qPrintable(pickerDiagnostic));
+        QVERIFY2(filenameEntered && pickerClicked && pickerFinished
+                 && (scenario == 5 || pickerAccepted), qPrintable(pickerDiagnostic));
         QCOMPARE(sidePrompts, entry == 0 ? 1 : 0);
         QVERIFY(pickers >= 1);
         QCOMPARE(overwritePrompts, scenario == 0 ? 0 : 1);

@@ -3,6 +3,7 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QListWidget>
+#include <QLineEdit>
 #include <QFile>
 #include "../Support/savefilepickerdriver.h"
 #include <QPlainTextEdit>
@@ -65,6 +66,7 @@ private slots:
     void eolAndEncodingArePreserved();
     void externalChangeAndInputProtection();
     void standaloneSaveWithEmptyOutputPath();
+    void savePickerHandlesFocusedFilename();
     void outputSelectionKeepsConfirmedDestinationSnapshot_data();
     void outputSelectionKeepsConfirmedDestinationSnapshot();
     void reselectingMergeOutputThroughParentAliasKeepsProtection();
@@ -291,6 +293,56 @@ void MergeViewTests::standaloneSaveWithEmptyOutputPath()
     QCOMPARE(readFile(f.base), QByteArray("base\n"));
     QCOMPARE(readFile(f.left), QByteArray("left\n"));
     QCOMPARE(readFile(f.right), QByteArray("right\n"));
+}
+
+void MergeViewTests::savePickerHandlesFocusedFilename()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString initialDir = directory.filePath(QStringLiteral("initial"));
+    const QString outputDir = directory.filePath(QStringLiteral("destination"));
+    QVERIFY(QDir().mkpath(initialDir));
+    QVERIFY(QDir().mkpath(outputDir));
+    const QString target = QDir(outputDir).filePath(QStringLiteral("ordinary output.txt"));
+
+    QFileDialog dialog;
+    dialog.setOption(QFileDialog::DontUseNativeDialog);
+    dialog.setAcceptMode(QFileDialog::AcceptSave);
+    dialog.setFileMode(QFileDialog::AnyFile);
+    dialog.setDirectory(initialDir);
+    dialog.setModal(true);
+    dialog.show();
+    dialog.activateWindow();
+    QVERIFY(QTest::qWaitForWindowActive(&dialog));
+    auto *fileName = dialog.findChild<QLineEdit *>(QStringLiteral("fileNameEdit"));
+    QVERIFY(fileName && fileName->isVisible() && fileName->isEnabled());
+    fileName->clear();
+    fileName->setFocus(Qt::OtherFocusReason);
+    QTRY_VERIFY(fileName->hasFocus());
+    QVERIFY(fileName->text().isEmpty());
+    QCOMPARE(dialog.selectedFiles().size(), 1);
+    QVERIFY(QFileInfo(dialog.selectedFiles().first()).isDir());
+    auto *box = dialog.findChild<QDialogButtonBox *>();
+    auto *save = box ? box->button(QDialogButtonBox::Save) : nullptr;
+    QVERIFY(save && !save->isEnabled());
+
+    // Real focused filename field: Qt 5.15 selectFile() on a visible
+    // dialog deliberately leaves this edit unchanged. The driver must
+    // enter the filename as a user would, and accept only the exact file.
+    bool focusedInModalLoop = false;
+    const auto picker = TestSupport::saveNewFileThroughPicker(target, [&] {
+        QTimer::singleShot(0, &dialog, [&] {
+            fileName->setFocus(Qt::OtherFocusReason);
+            focusedInModalLoop = dialog.isVisible() && fileName->hasFocus();
+        });
+        dialog.exec();
+    });
+    QVERIFY(focusedInModalLoop);
+    QVERIFY2(picker.ok(), qPrintable(picker.diagnostic));
+    QCOMPARE(dialog.result(), int(QDialog::Accepted));
+    QCOMPARE(dialog.selectedFiles(), QStringList{target});
+    // Selecting an output path in the real picker does not itself write data.
+    QVERIFY(!QFileInfo::exists(target));
 }
 
 void MergeViewTests::outputSelectionKeepsConfirmedDestinationSnapshot_data()
