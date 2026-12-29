@@ -620,8 +620,12 @@ FolderCompareView::FolderCompareView(QWidget *parent) : QWidget(parent)
     resetDisplay->setObjectName(QStringLiteral("folderResetDisplay"));
     displayToolbar->addWidget(resetDisplay);
     displayToolbar->addStretch();
+    auto *expandDifferences = new QPushButton(tr("展开差异目录"), this);
+    expandDifferences->setObjectName(QStringLiteral("folderExpandDifferences"));
+    expandDifferences->setToolTip(tr("仅展开当前显示范围内差异项的上级目录；保留已有展开、选择和扫描范围。"));
     auto *expand = new QPushButton(tr("展开全部"), this);
     auto *collapse = new QPushButton(tr("折叠全部"), this);
+    displayToolbar->addWidget(expandDifferences);
     displayToolbar->addWidget(expand);
     displayToolbar->addWidget(collapse);
     layout->addLayout(displayToolbar);
@@ -721,6 +725,38 @@ FolderCompareView::FolderCompareView(QWidget *parent) : QWidget(parent)
     connect(m_hideEmpty, &QCheckBox::toggled, this, [this](bool hide) {
         m_filterModel->setHideEmpty(hide);
         updateCount();
+    });
+    connect(expandDifferences, &QPushButton::clicked, this, [this] {
+        const auto differences = differenceIndexes();
+        if (differences.isEmpty()) {
+            emit navigationStatus(tr("当前显示范围没有差异；可重置显示筛选查看其他条目。"));
+            return;
+        }
+        // Reuse the exact filtered navigation stops, not directory aggregate
+        // statuses. Expand each unique ancestor once, from parent to child.
+        // Empty/unscanned directory stops themselves need no expansion.
+        QSet<QModelIndex> visited;
+        int opened = 0;
+        for (const QModelIndex &difference : differences) {
+            QVector<QModelIndex> ancestors;
+            for (QModelIndex parent = difference.parent();
+                 parent.isValid() && !visited.contains(parent); parent = parent.parent()) {
+                visited.insert(parent);
+                ancestors.append(parent);
+            }
+            for (int i = ancestors.size() - 1; i >= 0; --i) {
+                const auto &parent = ancestors.at(i);
+                if (m_leftTree->isExpanded(parent) && m_rightTree->isExpanded(parent))
+                    continue;
+                m_leftTree->expand(parent);
+                m_rightTree->expand(parent);
+                ++opened;
+            }
+        }
+        // Unlike reveal(), don't select, center, or focus any stop and never
+        // collapse another branch that the user deliberately left open.
+        emit navigationStatus(tr("当前显示范围有 %1 处差异；新展开 %2 个目录。")
+                                  .arg(differences.size()).arg(opened));
     });
     connect(expand, &QPushButton::clicked, m_leftTree, &QTreeView::expandAll);
     connect(expand, &QPushButton::clicked, m_rightTree, &QTreeView::expandAll);
