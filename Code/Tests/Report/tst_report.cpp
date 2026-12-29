@@ -7,6 +7,15 @@
 #include <algorithm>
 #include "report.h"
 
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
 using namespace LqCompare;
 namespace R = LqCompare::Report;
 
@@ -641,6 +650,70 @@ private slots:
                  QStringList{QStringLiteral("new-report.html")});
     }
 
+    void confirmedOverwriteDoesNotDiscardLaterDestinationChanges_data()
+    {
+        QTest::addColumn<int>("change");
+        QTest::newRow("new-file-after-confirmation") << 0;
+        QTest::newRow("changed-existing-file") << 1;
+        QTest::newRow("same-size-restored-mtime") << 2;
+        QTest::newRow("existing-file-deleted") << 3;
+        QTest::newRow("existing-file-replaced") << 4;
+        QTest::newRow("same-bytes-replacement") << 5;
+    }
+    void confirmedOverwriteDoesNotDiscardLaterDestinationChanges()
+    {
+        QFETCH(int, change);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto path = dir.filePath(QStringLiteral("report.html"));
+        const auto backup = dir.filePath(QStringLiteral("moved-original.html"));
+        const auto source = dir.filePath(QStringLiteral("original.txt"));
+        const QByteArray initial("first report"), competing("other report");
+        const QByteArray sourceBytes("never overwrite a comparison source\r\n");
+        putBytes(source, sourceBytes);
+        auto model = fixtureModel();
+        model.metadata.leftSource = source;
+        if (change != 0) putBytes(path, initial);
+        const auto initialMtime = QFileInfo(path).lastModified();
+        bool acted = false;
+        bool mutationSucceeded = false;
+        const R::Progress progress = [&](qint64, qint64) {
+            if (acted) return;
+            acted = true;
+            if (change == 3) {
+                mutationSucceeded = QFile::remove(path);
+            } else {
+                if (change >= 4 && !QFile::rename(path, backup)) return;
+                putBytes(path, change == 5 ? initial : competing);
+                mutationSucceeded = true;
+                if (change == 2 || change == 5) {
+                    QFile file(path);
+                    mutationSucceeded = file.open(QIODevice::ReadWrite)
+                        && file.setFileTime(initialMtime, QFileDevice::FileModificationTime);
+                    file.close();
+                }
+            }
+        };
+        QString error;
+        const bool written = R::writeFile(path, model, {}, &error, nullptr, progress, true);
+        QVERIFY(acted);
+        QVERIFY(mutationSucceeded);
+        if (change == 3) {
+            QVERIFY2(!QFileInfo::exists(path), "Export recreated an externally deleted file.");
+        } else {
+            QCOMPARE(readBytes(path), change == 5 ? initial : competing);
+        }
+        QVERIFY(!written);
+        QVERIFY(!error.isEmpty());
+        QCOMPARE(readBytes(source), sourceBytes);
+        if (change >= 4) QCOMPARE(readBytes(backup), initial);
+        QStringList expected{QStringLiteral("original.txt")};
+        if (change != 3) expected << QStringLiteral("report.html");
+        if (change >= 4) expected << QStringLiteral("moved-original.html");
+        expected.sort();
+        QCOMPARE(QDir(dir.path()).entryList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot), expected);
+    }
+
     void destinationBecomesSymlinkDuringGeneration()
     {
 #ifdef Q_OS_WIN
@@ -804,6 +877,50 @@ private slots:
         QVERIFY(!R::writeFile(path, model, {}, &error, nullptr, {}, true));
         QVERIFY(!error.isEmpty());
         QCOMPARE(readBytes(path), sourceBytes);
+    }
+
+    void cannotExportOverComparisonSourceHardLink_data()
+    {
+        QTest::addColumn<bool>("leftSource");
+        QTest::newRow("left-source-alias") << true;
+        QTest::newRow("right-source-alias") << false;
+    }
+
+    void cannotExportOverComparisonSourceHardLink()
+    {
+        QFETCH(bool, leftSource);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString leftPath = dir.filePath(QStringLiteral("left.txt"));
+        const QString rightPath = dir.filePath(QStringLiteral("right.txt"));
+        const QString target = dir.filePath(QStringLiteral("report.html"));
+        const QByteArray leftBytes("left\r\n"), rightBytes("right\n");
+        putBytes(leftPath, leftBytes);
+        putBytes(rightPath, rightBytes);
+        const QString sourcePath = leftSource ? leftPath : rightPath;
+#ifdef Q_OS_WIN
+        const auto nativeLink = QDir::toNativeSeparators(target);
+        const auto nativeSource = QDir::toNativeSeparators(sourcePath);
+        if (!CreateHardLinkW(reinterpret_cast<LPCWSTR>(nativeLink.utf16()),
+                            reinterpret_cast<LPCWSTR>(nativeSource.utf16()), nullptr))
+            QSKIP("Filesystem does not support hard links");
+#else
+        if (::link(QFile::encodeName(sourcePath).constData(), QFile::encodeName(target).constData()) != 0)
+            QSKIP("Filesystem does not support hard links");
+#endif
+        QString error;
+        Text::Document left, right;
+        QVERIFY2(Text::Document::load(leftPath, &left, &error), qPrintable(error));
+        QVERIFY2(Text::Document::load(rightPath, &right, &error), qPrintable(error));
+        const auto model = R::fromText(left, right, Text::compare(left.lines(), right.lines()));
+        const bool written = R::writeFile(target, model, {}, &error, nullptr, {}, true);
+        QCOMPARE(readBytes(target), leftSource ? leftBytes : rightBytes);
+        QVERIFY(!written);
+        QVERIFY(!error.isEmpty());
+        QCOMPARE(readBytes(leftPath), leftBytes);
+        QCOMPARE(readBytes(rightPath), rightBytes);
+        QCOMPARE(QDir(dir.path()).entryList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot),
+                 QStringList({QStringLiteral("left.txt"), QStringLiteral("report.html"), QStringLiteral("right.txt")}));
     }
 
     void htmlGroupsAndLineNumberOption()

@@ -1,9 +1,11 @@
 #include "report.h"
 #include "compareconclusion.h"
+#include "mergeoutput.h"
 #include "pathname.h"
 
 #include <QBuffer>
 #include <QCoreApplication>
+#include <QDir>
 #include <QFileInfo>
 #include <QSaveFile>
 
@@ -458,25 +460,60 @@ bool writeFile(const QString &path, const Model &model, const Options &options, 
     if (error) error->clear();
     const auto fail = [error](const QString &message) { if (error) *error = message; return false; };
     if (path.isEmpty()) return fail(QStringLiteral("报表输出路径不能为空"));
-    if (sameFile(path, model.metadata.leftSource) || sameFile(path, model.metadata.rightSource))
+    const auto absoluteSource = [](const QString &source) {
+        return source.isEmpty() ? QString() : QFileInfo(source).absoluteFilePath();
+    };
+    const QString leftSource = absoluteSource(model.metadata.leftSource);
+    const QString rightSource = absoluteSource(model.metadata.rightSource);
+    if (sameFile(path, leftSource) || sameFile(path, rightSource))
         return fail(QStringLiteral("报表不能覆盖比较源文件"));
     const QFileInfo destination(path);
-    if ((destination.exists() || destination.isSymLink()) && !overwrite)
+    const bool existed = destination.exists();
+    if ((existed || destination.isSymLink()) && !overwrite)
         return fail(QStringLiteral("报表目标已存在，需要明确选择覆盖"));
     if (destination.isSymLink()) return fail(QStringLiteral("报表目标不能是符号链接"));
-    QSaveFile file(path);
+    if (cancelled && cancelled->load()) return fail(QStringLiteral("报表生成已取消"));
+
+    // Overwrite applies only to the destination observed at export start.
+    // Reuse the identity/content/directory guard already used for merge output,
+    // but keep report generation streamed through its own QSaveFile. Feed
+    // regular-file sources to the guard for hard-link identity protection;
+    // comparison directory roots still use the report's own source checks.
+    QStringList fileSources;
+    for (const QString &source : {leftSource, rightSource})
+        if (!source.isEmpty() && QFileInfo(source).isFile()) fileSources.append(source);
+    Merge::OutputFile guard;
+    QString guardError;
+    if (!guard.setPath(path, fileSources, &guardError))
+        return fail(QStringLiteral("无法确认报表目标原始状态：") + guardError);
+    const QString target = guard.path(); // freeze the absolute path during callbacks
+    const QString changed = QStringLiteral("报表生成期间目标已出现或发生变化，请重新选择输出路径");
+    const QFileInfo selectedTarget(target);
+    const QString parent = QFileInfo(selectedTarget.absolutePath()).canonicalFilePath();
+    if (parent.isEmpty() || selectedTarget.exists() != existed
+            || sameFile(target, leftSource) || sameFile(target, rightSource))
+        return fail(changed);
+    if (cancelled && cancelled->load()) return fail(QStringLiteral("报表生成已取消"));
+
+    // Do not let a retargeted directory symlink redirect the eventual rename.
+    // The public target and its parent are still verified below.
+    QSaveFile file(QDir(parent).filePath(selectedTarget.fileName()));
     file.setDirectWriteFallback(false);
     if (!file.open(QIODevice::WriteOnly)) return fail(QStringLiteral("无法创建报表：") + file.errorString());
     if (!write(&file, model, options, error, cancelled, progress)) { file.cancelWriting(); return false; }
     if (cancelled && cancelled->load()) { file.cancelWriting(); return fail(QStringLiteral("报表生成已取消")); }
-    // Streaming may take time and the progress callback can process events.
-    // Recheck the destination immediately before committing the temporary file.
-    const QFileInfo finalDestination(path);
+    // Revalidate immediately before committing. A path may have been edited,
+    // deleted, or replaced while streaming, even when overwrite was confirmed.
+    const QFileInfo finalDestination(target);
     if (finalDestination.isSymLink() || (!overwrite && finalDestination.exists())
-            || sameFile(path, model.metadata.leftSource) || sameFile(path, model.metadata.rightSource)) {
+            || QFileInfo(finalDestination.absolutePath()).canonicalFilePath() != parent
+            || sameFile(target, leftSource) || sameFile(target, rightSource)
+            || !guard.checkUnchanged(&guardError)) {
         file.cancelWriting();
-        return fail(QStringLiteral("报表生成期间目标已出现或发生变化，请重新选择输出路径"));
+        return fail(guardError.isEmpty() ? changed : changed + QStringLiteral("：") + guardError);
     }
+    if (cancelled && cancelled->load()) { file.cancelWriting(); return fail(QStringLiteral("报表生成已取消")); }
+    // Verification and atomic replacement are separate operations, not CAS.
     if (!file.commit()) return fail(QStringLiteral("报表原子保存失败：") + file.errorString());
     return true;
 }
