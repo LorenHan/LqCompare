@@ -115,6 +115,9 @@ QString TextCompareView::whitespaceLabel(Text::Whitespace mode)
 TextPane::TextPane(QWidget *parent) : QPlainTextEdit(parent), m_gutter(new Gutter(this))
 {
     setReadOnly(true);
+    // Comparison panes remain read-only: the separate Edit command owns changes.
+    // Enable native caret movement and keyboard selection/Copy, exactly as in Merge.
+    setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
     setLineWrapMode(QPlainTextEdit::NoWrap);
     setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     setTabStopDistance(fontMetrics().horizontalAdvance(QLatin1Char(' ')) * 4);

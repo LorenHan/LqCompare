@@ -1356,6 +1356,226 @@ private slots:
         QCOMPARE(session.currentDifference(), oldDifference);
     }
 
+    void readOnlyKeyboardCaretChoosesDifference_data()
+    {
+        QTest::addColumn<bool>("leftSide");
+        QTest::newRow("left") << true;
+        QTest::newRow("right") << false;
+    }
+
+    void readOnlyKeyboardCaretChoosesDifference()
+    {
+        QFETCH(bool, leftSide);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath(QStringLiteral("left.txt"));
+        const auto rightPath = directory.filePath(QStringLiteral("right.txt"));
+        const QByteArray leftBytes("config alpha=1\nanchor one\nconfig beta=2\nanchor two\nconfig gamma=3\n");
+        const QByteArray rightBytes("config alpha=7\nanchor one\nconfig beta=8\nanchor two\nconfig gamma=9\n");
+        writeFile(leftPath, leftBytes);
+        writeFile(rightPath, rightBytes);
+        TextCompareSession session(leftPath, rightPath);
+        QVERIFY(session.open());
+        QScopedPointer<QWidget> widget(session.createWidget());
+        widget->resize(1100, 550);
+        widget->show();
+        widget->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        auto *pane = widget->findChild<TextPane *>(leftSide ? "leftTextPane" : "rightTextPane");
+        auto *other = widget->findChild<TextPane *>(leftSide ? "rightTextPane" : "leftTextPane");
+        auto *copy = widget->findChild<QPushButton *>(leftSide ? "copyToRight" : "copyToLeft");
+        QVERIFY(pane && other && copy);
+        QCOMPARE(session.differenceCount(), 3);
+        QCOMPARE(pane->lineNumbers(), QVector<int>({0, 1, 2, 3, 4}));
+        QCOMPARE(other->lineNumbers(), pane->lineNumbers());
+        QVERIFY(pane->isReadOnly());
+        session.firstDifference();
+        QVERIFY(session.goToLine(1, leftSide));
+        QTRY_VERIFY(pane->hasFocus());
+        QCOMPARE(pane->textCursor().blockNumber(), 0);
+        QCOMPARE(session.currentDifference(), 0);
+        const int otherPosition = other->textCursor().position();
+
+        // Use native focused keyboard navigation, not setTextCursor/goToLine to
+        // synthesize the expected new destination. An unchanged row is a navigation
+        // anchor without replacing the currently selected copy target.
+        QTest::keyClick(pane, Qt::Key_Down);
+        QTRY_COMPARE(pane->textCursor().blockNumber(), 1);
+        QCOMPARE(session.currentDifference(), 0);
+        QTest::keyClick(pane, Qt::Key_Down);
+        QTRY_COMPARE(pane->textCursor().blockNumber(), 2);
+        QCOMPARE(session.currentDifference(), 1);
+        QCOMPARE(other->textCursor().position(), otherPosition);
+
+        QTest::keyClick(pane, Qt::Key_Up);
+        QTRY_COMPARE(pane->textCursor().blockNumber(), 1);
+        QCOMPARE(session.currentDifference(), 1);
+        // From the unchanged line immediately before the second difference, F8
+        // must select the second (not third) run despite the retained target.
+        QTest::keyClick(pane, Qt::Key_F8);
+        QTRY_COMPARE(session.currentDifference(), 1);
+        QCOMPARE(pane->textCursor().blockNumber(), 2);
+        QTest::keyClick(pane, Qt::Key_Up);
+        QTRY_COMPARE(pane->textCursor().blockNumber(), 1);
+        QTest::keyClick(pane, Qt::Key_F7);
+        QTRY_COMPARE(session.currentDifference(), 0);
+        QCOMPARE(pane->textCursor().blockNumber(), 0);
+        QTest::keyClick(pane, Qt::Key_Down);
+        QTest::keyClick(pane, Qt::Key_Down);
+        QTRY_COMPARE(session.currentDifference(), 1);
+
+        QCOMPARE(session.leftDocument().bytes(), leftBytes);
+        QCOMPARE(session.rightDocument().bytes(), rightBytes);
+        QVERIFY(!session.isDirty());
+        QVERIFY(copy->isEnabled());
+        QTest::mouseClick(copy, Qt::LeftButton);
+        const QByteArray copiedLeft("config alpha=1\nanchor one\nconfig beta=8\nanchor two\nconfig gamma=3\n");
+        const QByteArray copiedRight("config alpha=7\nanchor one\nconfig beta=2\nanchor two\nconfig gamma=9\n");
+        QCOMPARE(session.leftDocument().bytes(), leftSide ? leftBytes : copiedLeft);
+        QCOMPARE(session.rightDocument().bytes(), leftSide ? copiedRight : rightBytes);
+        QVERIFY(session.isDirty());
+        QCOMPARE(readFile(leftPath), leftBytes);
+        QCOMPARE(readFile(rightPath), rightBytes);
+        session.undo();
+        QCOMPARE(session.leftDocument().bytes(), leftBytes);
+        QCOMPARE(session.rightDocument().bytes(), rightBytes);
+        QVERIFY(!session.isDirty());
+    }
+
+    void readOnlyKeyboardSelectionCopiesRawSource_data()
+    {
+        QTest::addColumn<bool>("leftSide");
+        QTest::addColumn<bool>("acrossGap");
+        QTest::newRow("left-line") << true << false;
+        QTest::newRow("right-line") << false << false;
+        QTest::newRow("left-gap-and-blank") << true << true;
+        QTest::newRow("right-gap-and-blank") << false << true;
+    }
+
+    void readOnlyKeyboardSelectionCopiesRawSource()
+    {
+        QFETCH(bool, leftSide);
+        QFETCH(bool, acrossGap);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath(QStringLiteral("left.txt"));
+        const auto rightPath = directory.filePath(QStringLiteral("right.txt"));
+        const QString raw = QStringLiteral("a\u00a0b\u2028c\u2029d");
+        const QByteArray fewer = (raw + QStringLiteral("\n\nomega\n")).toUtf8();
+        const QByteArray more = (raw + QStringLiteral("\nINSERT\n\nomega\n")).toUtf8();
+        const QByteArray leftBytes = leftSide ? fewer : more;
+        const QByteArray rightBytes = leftSide ? more : fewer;
+        writeFile(leftPath, leftBytes);
+        writeFile(rightPath, rightBytes);
+        TextCompareSession session(leftPath, rightPath);
+        // A file-side read-only policy must still permit caret navigation and
+        // copying of the original content from either source pane.
+        session.setReadOnly(true, true);
+        QVERIFY(session.open());
+        QScopedPointer<QWidget> widget(session.createWidget());
+        widget->resize(1100, 550);
+        widget->show();
+        widget->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        auto *pane = widget->findChild<TextPane *>(leftSide ? "leftTextPane" : "rightTextPane");
+        QVERIFY(pane);
+        QVERIFY(pane->isReadOnly());
+        QCOMPARE(pane->lineNumbers(), QVector<int>({0, -1, 1, 2}));
+        QCOMPARE(pane->document()->firstBlock().text(), QStringLiteral("a\u00a0b\u21b5c\u00b6d"));
+        QVERIFY(session.goToLine(1, leftSide));
+        QTRY_VERIFY(pane->hasFocus());
+        QCOMPARE(pane->textCursor().position(), 0);
+        if (acrossGap) {
+            // First visual line → alignment placeholder → real blank → next
+            // source line. Keyboard selection traverses the real aligned view;
+            // copied plain text omits only the synthetic placeholder.
+            for (int i = 0; i < 3; ++i)
+                QTest::keyClick(pane, Qt::Key_Down, Qt::ShiftModifier);
+            QTRY_COMPARE(pane->textCursor().blockNumber(), 3);
+            QCOMPARE(pane->textCursor().positionInBlock(), 0);
+        } else {
+            // Select to line end with the native platform shortcut (Shift+End on
+            // Windows/Linux; corresponding standard shortcut on macOS).
+            const auto bindings = QKeySequence::keyBindings(QKeySequence::SelectEndOfLine);
+            QVERIFY(!bindings.isEmpty());
+            QTest::keySequence(pane, bindings.first());
+            QTRY_COMPARE(pane->textCursor().positionInBlock(), raw.size());
+        }
+        QVERIFY(pane->textCursor().hasSelection());
+        QCOMPARE(pane->textCursor().anchor(), 0);
+        auto *clipboard = QApplication::clipboard();
+        const QString previous = clipboard->text();
+        clipboard->setText(QStringLiteral("keyboard-copy-sentinel"));
+        QTest::keySequence(pane, QKeySequence::Copy);
+        const QString actual = clipboard->text();
+        clipboard->setText(previous);
+        QCOMPARE(actual, acrossGap ? raw + QStringLiteral("\n\n") : raw);
+        QVERIFY(!session.isDirty());
+        QCOMPARE(session.leftDocument().bytes(), leftBytes);
+        QCOMPARE(session.rightDocument().bytes(), rightBytes);
+        QCOMPARE(readFile(leftPath), leftBytes);
+        QCOMPARE(readFile(rightPath), rightBytes);
+    }
+
+    void readOnlyKeyboardLineEndsAndCannotEdit_data()
+    {
+        QTest::addColumn<bool>("leftSide");
+        QTest::newRow("left-writable-file-readonly-pane") << true;
+        QTest::newRow("right-writable-file-readonly-pane") << false;
+    }
+
+    void readOnlyKeyboardLineEndsAndCannotEdit()
+    {
+        QFETCH(bool, leftSide);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath(QStringLiteral("left.txt"));
+        const auto rightPath = directory.filePath(QStringLiteral("right.txt"));
+        const QByteArray bytes("first line\nmiddle line\nlast line\n");
+        writeFile(leftPath, bytes);
+        writeFile(rightPath, bytes);
+        TextCompareSession session(leftPath, rightPath);
+        QVERIFY(session.open());
+        QScopedPointer<QWidget> widget(session.createWidget());
+        widget->resize(1100, 550);
+        widget->show();
+        widget->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        auto *pane = widget->findChild<TextPane *>(leftSide ? "leftTextPane" : "rightTextPane");
+        QVERIFY(pane);
+        QVERIFY(pane->isReadOnly());
+        QVERIFY(!session.isSideReadOnly(leftSide));
+        QVERIFY(session.goToLine(2, leftSide));
+        QTRY_VERIFY(pane->hasFocus());
+        const auto end = QKeySequence::keyBindings(QKeySequence::MoveToEndOfLine);
+        const auto home = QKeySequence::keyBindings(QKeySequence::MoveToStartOfLine);
+        QVERIFY(!end.isEmpty() && !home.isEmpty());
+        QTest::keySequence(pane, end.first());
+        QTRY_COMPARE(pane->textCursor().positionInBlock(), int(QStringLiteral("middle line").size()));
+        QCOMPARE(pane->textCursor().blockNumber(), 1);
+        QTest::keySequence(pane, home.first());
+        QTRY_COMPARE(pane->textCursor().positionInBlock(), 0);
+        QCOMPARE(pane->textCursor().blockNumber(), 1);
+        QTest::keyClick(pane, Qt::Key_Right, Qt::ShiftModifier);
+        QTest::keyClick(pane, Qt::Key_Right, Qt::ShiftModifier);
+        QTRY_COMPARE(pane->textCursor().selectedText(), QStringLiteral("mi"));
+
+        const QString displayed = pane->toPlainText();
+        QTest::keyClicks(pane, "unexpected typing");
+        QTest::keyClick(pane, Qt::Key_Backspace);
+        QTest::keyClick(pane, Qt::Key_Delete);
+        QCOMPARE(pane->toPlainText(), displayed);
+        QVERIFY(pane->isReadOnly());
+        QVERIFY(!pane->textInteractionFlags().testFlag(Qt::TextEditable));
+        QVERIFY(pane->textInteractionFlags().testFlag(Qt::TextSelectableByMouse));
+        QVERIFY(!session.isDirty());
+        QVERIFY(!session.canUndo());
+        QCOMPARE(session.leftDocument().bytes(), bytes);
+        QCOMPARE(session.rightDocument().bytes(), bytes);
+        QCOMPARE(readFile(leftPath), bytes);
+        QCOMPARE(readFile(rightPath), bytes);
+    }
+
     void nextAndPreviousUseCursorOnUnchangedLine()
     {
         TextCompareSession session;
