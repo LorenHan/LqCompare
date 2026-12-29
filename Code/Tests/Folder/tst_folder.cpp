@@ -1796,6 +1796,346 @@ private slots:
         QVERIFY(unchangedSelection() && unchangedScope());
     }
 
+    void compareSelectedFilesUsesExactlyOneRealFilePerPane_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::newRow("different-root-names-sorted-filtered") << 0;
+        QTest::newRow("different-subdirectories-raw-unicode-paths") << 1;
+        QTest::newRow("same-aligned-file-pair") << 2;
+        QTest::newRow("missing-selected-side-disabled") << 3;
+        QTest::newRow("multiple-selected-rows-disabled") << 4;
+        QTest::newRow("directory-selection-disabled") << 5;
+        QTest::newRow("displayed-excluded-file-disabled") << 6;
+        QTest::newRow("collapsed-selected-child-disabled") << 7;
+        QTest::newRow("one-pane-only-disabled") << 8;
+        QTest::newRow("ordinary-symbolic-link-disabled") << 9;
+        QTest::newRow("filter-removes-selected-files-disabled") << 10;
+        QTest::newRow("ordinary-aligned-double-click-control") << 11;
+        QTest::newRow("toolbar-collapse-retained-child-and-expand-restoration") << 12;
+    }
+
+    void compareSelectedFilesUsesExactlyOneRealFilePerPane()
+    {
+        QFETCH(int, mode);
+        Pair pair;
+        const QString oldRoot = QStringLiteral("run old.txt");
+        const QString newRoot = QStringLiteral("run new.txt");
+        const QString oldNested = QStringLiteral("left nested/测量 old.txt");
+        const QString newNested = QStringLiteral("right nested/测量 new.txt");
+        const QString common = QStringLiteral("shared.txt");
+        QMap<QString, QByteArray> leftFiles = {
+            {oldRoot, "old measurement"}, {oldNested, "old nested"},
+            {common, "left aligned"}, {QStringLiteral("extra-left.txt"), "extra"},
+            {QStringLiteral("excluded.bin"), "excluded left"},
+            {QStringLiteral("same-dir/identical.txt"), "same"}
+        };
+        QMap<QString, QByteArray> rightFiles = {
+            {newRoot, "new measurement"}, {newNested, "new nested"},
+            {common, "right aligned"}, {QStringLiteral("extra-right.txt"), "extra"},
+            {QStringLiteral("excluded.bin"), "excluded right"},
+            {QStringLiteral("same-dir/identical.txt"), "same"}
+        };
+        for (auto it = leftFiles.cbegin(); it != leftFiles.cend(); ++it)
+            QVERIFY(writeFile(pair.left + "/" + it.key(), it.value()));
+        for (auto it = rightFiles.cbegin(); it != rightFiles.cend(); ++it)
+            QVERIFY(writeFile(pair.right + "/" + it.key(), it.value()));
+        const QString link = pair.left + QStringLiteral("/ordinary-link.txt");
+        if (mode == 9) {
+            // Use the established cross-platform fixture helper for a normal
+            // local link to another ordinary test file, not external data.
+            LQCOMPARE_REQUIRE_PATCH_SYMLINK(pair.left + "/" + oldRoot, link, false);
+        }
+        const auto originalFilesIntact = [&] {
+            for (const auto &side : {qMakePair(pair.left, leftFiles), qMakePair(pair.right, rightFiles)}) {
+                for (auto it = side.second.cbegin(); it != side.second.cend(); ++it) {
+                    QFile file(side.first + "/" + it.key());
+                    if (!file.open(QIODevice::ReadOnly) || file.readAll() != it.value()) return false;
+                }
+            }
+            return mode != 9 || QFileInfo(link).isSymbolicLink();
+        };
+        Folder::Options options;
+        options.compareTimestamps = false;
+        options.compareContent = true;
+        options.scanMaskDeclaration = QStringLiteral("*.txt");
+        FolderCompareSession session(pair.left, pair.right);
+        QVERIFY(session.setComparisonOptions(options));
+        std::unique_ptr<QWidget> widget(session.createWidget());
+        widget->resize(qMax(1650, widget->minimumSizeHint().width() + 80), 780);
+        widget->show();
+        QSignalSpy finished(&session, &FolderCompareSession::scanFinished);
+        QVERIFY(session.open());
+        QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!session.isScanning(), 5000);
+        QVERIFY(!session.isDirty() && !session.canSave() && session.result().complete);
+        auto *view = session.view();
+        auto *left = view->leftTree(), *right = view->rightTree();
+        auto *model = left->model();
+        QCOMPARE(right->model(), model);
+        const auto *leftOrphan = findEntry(session.result(), oldRoot);
+        const auto *rightOrphan = findEntry(session.result(), newRoot);
+        const auto *excluded = findEntry(session.result(), QStringLiteral("excluded.bin"));
+        QVERIFY(leftOrphan && rightOrphan && excluded);
+        QCOMPARE(leftOrphan->left.kind, Folder::Kind::File);
+        QCOMPARE(leftOrphan->right.kind, Folder::Kind::Missing);
+        QCOMPARE(rightOrphan->right.kind, Folder::Kind::File);
+        QCOMPARE(rightOrphan->left.kind, Folder::Kind::Missing);
+        QVERIFY(!excluded->inComparison());
+        if (mode == 9) {
+            const auto *entry = findEntry(session.result(), QStringLiteral("ordinary-link.txt"));
+            QVERIFY(entry);
+            QCOMPARE(entry->left.kind, Folder::Kind::SymbolicLink);
+        }
+        auto *filter = view->findChild<QComboBox *>(QStringLiteral("folderStatusFilter"));
+        auto *hideExcluded = view->findChild<QCheckBox *>(QStringLiteral("folderHideExcluded"));
+        QVERIFY(filter && hideExcluded);
+        if (mode == 0) filter->setCurrentIndex(filter->findData(-2));
+        if (mode == 6) hideExcluded->setChecked(false);
+        left->sortByColumn(0, Qt::DescendingOrder);
+        QApplication::processEvents();
+
+        const auto pathIndex = [&](const QString &path) {
+            QModelIndex parent;
+            QString accumulated;
+            for (const auto &part : path.split(QLatin1Char('/'))) {
+                if (!accumulated.isEmpty()) accumulated += QLatin1Char('/');
+                accumulated += part;
+                QModelIndex next;
+                for (int row = 0; row < model->rowCount(parent); ++row) {
+                    const auto candidate = model->index(row, 0, parent);
+                    if (candidate.data(Qt::UserRole + 1).toString() == accumulated) {
+                        next = candidate;
+                        break;
+                    }
+                }
+                if (!next.isValid()) return QModelIndex();
+                parent = next;
+            }
+            return parent;
+        };
+        const auto clickRow = [&](QTreeView *tree, const QString &path,
+                                  Qt::KeyboardModifiers modifiers = Qt::NoModifier) {
+            auto index = pathIndex(path);
+            if (!index.isValid()) return false;
+            if (tree == right) index = index.siblingAtColumn(4);
+            tree->scrollTo(index, QAbstractItemView::EnsureVisible);
+            QApplication::processEvents();
+            const QRect hit = tree->visualRect(index).intersected(tree->viewport()->rect());
+            if (hit.isEmpty() || tree->indexAt(hit.center()) != index) return false;
+            QTest::mouseClick(tree->viewport(), Qt::LeftButton, modifiers, hit.center());
+            QApplication::processEvents();
+            return tree->currentIndex() == index;
+        };
+        const auto selectedPaths = [](QTreeView *tree) {
+            QSet<QString> paths;
+            for (const auto &index : tree->selectionModel()->selectedRows())
+                paths.insert(index.data(Qt::UserRole + 1).toString());
+            return paths;
+        };
+        const auto expandedPaths = [&](QTreeView *tree) {
+            QSet<QString> paths;
+            std::function<void(const QModelIndex &)> visit = [&](const QModelIndex &parent) {
+                for (int row = 0; row < model->rowCount(parent); ++row) {
+                    const auto child = model->index(row, 0, parent);
+                    if (tree->isExpanded(child)) paths.insert(child.data(Qt::UserRole + 1).toString());
+                    visit(child);
+                }
+            };
+            visit({});
+            return paths;
+        };
+
+        // The additive toolbar row uses the other pane's real sort order,
+        // matching the independent native Collapse All workflow.
+        if (mode == 12) {
+            right->sortByColumn(4, Qt::DescendingOrder);
+            QApplication::processEvents();
+        }
+        QString selectedLeft = mode == 1 || mode == 7 || mode == 12 ? oldNested : oldRoot;
+        QString selectedRight = mode == 1 ? newNested : newRoot;
+        if (mode == 2 || mode == 11) selectedLeft = selectedRight = common;
+        if (mode == 3) selectedLeft = newRoot; // row exists, but LEFT side does not
+        if (mode == 5) selectedLeft = QStringLiteral("left nested");
+        if (mode == 6) selectedLeft = QStringLiteral("excluded.bin");
+        if (mode == 9) selectedLeft = QStringLiteral("ordinary-link.txt");
+        QVERIFY2(clickRow(left, selectedLeft), "Actual left-pane row selection");
+        if (mode == 4)
+            QVERIFY2(clickRow(left, QStringLiteral("extra-left.txt"), Qt::ControlModifier),
+                     "Actual left-pane Ctrl multi-selection");
+        if (mode != 8 && mode != 11)
+            QVERIFY2(clickRow(right, selectedRight), "Actual independent right-pane selection");
+        const QSet<QString> expectedLeft = mode == 4
+            ? QSet<QString>({selectedLeft, QStringLiteral("extra-left.txt")}) : QSet<QString>({selectedLeft});
+        QVERIFY(selectedPaths(left) == expectedLeft);
+        QVERIFY(selectedPaths(right) == (mode == 8 || mode == 11
+            ? QSet<QString>() : QSet<QString>({selectedRight})));
+        if (mode == 7) {
+            const auto parent = pathIndex(QStringLiteral("left nested"));
+            QVERIFY(parent.isValid() && left->isExpanded(parent));
+            left->collapse(parent);
+            QApplication::processEvents();
+            QVERIFY(!left->isExpanded(parent) && !right->isExpanded(parent));
+        }
+        if (mode == 12) {
+            const auto parent = pathIndex(QStringLiteral("left nested"));
+            const auto selectedChild = pathIndex(oldNested);
+            QVERIFY(parent.isValid() && selectedChild.isValid()
+                    && left->isExpanded(parent) && right->isExpanded(parent));
+            QCOMPARE(left->currentIndex(), selectedChild);
+            const QPersistentModelIndex previousLeft(left->currentIndex());
+            const QPersistentModelIndex previousRight(right->currentIndex());
+            if (auto *compareButton = view->findChild<QPushButton *>(QStringLiteral("folderCompareSelectedFiles")))
+                QVERIFY(compareButton->isEnabled());
+            QPushButton *collapse = nullptr;
+            for (auto *candidate : view->findChildren<QPushButton *>()) {
+                if (candidate->text() == QStringLiteral("折叠全部")) {
+                    collapse = candidate;
+                    break;
+                }
+            }
+            QVERIFY(collapse && collapse->isVisible() && collapse->isEnabled());
+            QCOMPARE(widget->childAt(collapse->mapTo(widget.get(), collapse->rect().center())),
+                     static_cast<QWidget *>(collapse));
+            QSignalSpy click(collapse, &QPushButton::clicked);
+            QSignalSpy requests(&session, &FolderCompareSession::compareFilesRequested);
+            // Real existing toolbar gesture: do not replace this with
+            // tree->collapse(), which has different native Qt handling.
+            QTest::mouseClick(collapse, Qt::LeftButton, Qt::NoModifier, collapse->rect().center());
+            QApplication::processEvents();
+            QTest::qWait(35);
+            QApplication::processEvents();
+            QCOMPARE(click.count(), 1);
+            qInfo() << "actual Collapse All left/right parent flags"
+                    << left->isExpanded(parent) << right->isExpanded(parent)
+                    << "left retained child" << selectedPaths(left).contains(oldNested);
+            QVERIFY(!left->isExpanded(parent) && !right->isExpanded(parent));
+            QVERIFY(left->visualRect(selectedChild).isEmpty());
+            QVERIFY(previousLeft.isValid() && previousRight.isValid());
+            QCOMPARE(left->currentIndex(), QModelIndex(previousLeft));
+            QCOMPARE(right->currentIndex(), QModelIndex(previousRight));
+            QVERIFY(selectedPaths(left) == QSet<QString>({oldNested}));
+            QVERIFY(selectedPaths(right) == QSet<QString>({newRoot}));
+            QCOMPARE(requests.count(), 0);
+            QCOMPARE(finished.count(), 1);
+        }
+        if (mode == 10) {
+            filter->setCurrentIndex(filter->findData(int(Folder::Status::Same)));
+            QApplication::processEvents();
+            QVERIFY(!pathIndex(oldRoot).isValid() && !pathIndex(newRoot).isValid());
+        }
+        const auto leftSelection = selectedPaths(left), rightSelection = selectedPaths(right);
+        const QPersistentModelIndex leftCurrent(left->currentIndex()), rightCurrent(right->currentIndex());
+        const auto leftExpansion = expandedPaths(left), rightExpansion = expandedPaths(right);
+        const auto viewOptions = view->options(), sessionOptions = session.comparisonOptions();
+        const auto resultOptions = session.resultOptions();
+        const int resultRows = session.result().entries.size();
+        const int filterBefore = filter->currentData().toInt();
+        QSignalSpy opened(&session, &FolderCompareSession::compareFilesRequested);
+        QSignalSpy scans(view, &FolderCompareView::rescanRequested);
+        QSignalSpy compares(view, &FolderCompareView::compareRequested);
+        QSignalSpy resets(model, &QAbstractItemModel::modelReset);
+        const auto scopeUnchanged = [&] {
+            return finished.count() == 1 && !session.isScanning() && !session.isDirty()
+                && !session.canSave() && scans.isEmpty() && compares.isEmpty() && resets.isEmpty()
+                && session.result().entries.size() == resultRows
+                && sameOptions(view->options(), viewOptions)
+                && sameOptions(session.comparisonOptions(), sessionOptions)
+                && sameOptions(session.resultOptions(), resultOptions)
+                && filter->currentData().toInt() == filterBefore
+                && expandedPaths(left) == leftExpansion && expandedPaths(right) == rightExpansion
+                && selectedPaths(left) == leftSelection && selectedPaths(right) == rightSelection
+                && left->currentIndex() == QModelIndex(leftCurrent)
+                && right->currentIndex() == QModelIndex(rightCurrent)
+                && originalFilesIntact();
+        };
+        QVERIFY(scopeUnchanged());
+
+        if (mode == 11) {
+            const auto index = pathIndex(common);
+            QVERIFY(index.isValid());
+            const QRect hit = left->visualRect(index).intersected(left->viewport()->rect());
+            QVERIFY(!hit.isEmpty() && left->indexAt(hit.center()) == index);
+            QTest::mouseDClick(left->viewport(), Qt::LeftButton, Qt::NoModifier, hit.center());
+            QTRY_COMPARE(opened.count(), 1);
+        } else {
+            auto *button = view->findChild<QPushButton *>(QStringLiteral("folderCompareSelectedFiles"));
+            QVERIFY2(button, "Missing visible Compare Selected Files folder toolbar action");
+            QVERIFY(button->isVisible());
+            const QPoint hit = button->mapTo(widget.get(), button->rect().center());
+            QCOMPARE(widget->childAt(hit), static_cast<QWidget *>(button));
+            const bool eligible = mode <= 2;
+            QCOMPARE(button->isEnabled(), eligible);
+            QVERIFY(!button->toolTip().isEmpty());
+            QTest::mouseClick(button, Qt::LeftButton, Qt::NoModifier, button->rect().center());
+            QApplication::processEvents();
+            QCOMPARE(opened.count(), eligible ? 1 : 0);
+        }
+        if (mode <= 2 || mode == 11) {
+            const auto arguments = opened.first();
+            QCOMPARE(arguments.size(), 2);
+            QCOMPARE(QDir::fromNativeSeparators(arguments.at(0).toString()), pair.left + "/" + selectedLeft);
+            QCOMPARE(QDir::fromNativeSeparators(arguments.at(1).toString()), pair.right + "/" + selectedRight);
+        }
+        QVERIFY(scopeUnchanged());
+        if (mode == 12) {
+            // Disabled click above preserved the hidden child selection and
+            // emitted no request. Restore via the actual existing toolbar,
+            // not by reselecting the child or setting the compare button.
+            QCOMPARE(opened.count(), 0);
+            QPushButton *expandAll = nullptr;
+            for (auto *candidate : view->findChildren<QPushButton *>()) {
+                if (candidate->text() == QStringLiteral("展开全部")) {
+                    expandAll = candidate;
+                    break;
+                }
+            }
+            QVERIFY(expandAll && expandAll->isVisible() && expandAll->isEnabled());
+            QCOMPARE(widget->childAt(expandAll->mapTo(widget.get(), expandAll->rect().center())),
+                     static_cast<QWidget *>(expandAll));
+            QSignalSpy click(expandAll, &QPushButton::clicked);
+            QTest::mouseClick(expandAll, Qt::LeftButton, Qt::NoModifier, expandAll->rect().center());
+            QApplication::processEvents();
+            QTest::qWait(35);
+            QApplication::processEvents();
+            QCOMPARE(click.count(), 1);
+            const auto parent = pathIndex(QStringLiteral("left nested"));
+            const auto child = pathIndex(oldNested);
+            QVERIFY(parent.isValid() && child.isValid());
+            QVERIFY(left->isExpanded(parent) && right->isExpanded(parent));
+            QVERIFY(!left->visualRect(child).isEmpty());
+            QCOMPARE(opened.count(), 0);
+            QVERIFY(selectedPaths(left) == leftSelection && selectedPaths(right) == rightSelection);
+            QVERIFY(leftCurrent.isValid() && rightCurrent.isValid());
+            QCOMPARE(left->currentIndex(), QModelIndex(leftCurrent));
+            QCOMPARE(right->currentIndex(), QModelIndex(rightCurrent));
+            const auto expandedBeforeOpenL = expandedPaths(left), expandedBeforeOpenR = expandedPaths(right);
+            auto *button = view->findChild<QPushButton *>(QStringLiteral("folderCompareSelectedFiles"));
+            QVERIFY(button && button->isVisible() && button->isEnabled());
+            QCOMPARE(widget->childAt(button->mapTo(widget.get(), button->rect().center())),
+                     static_cast<QWidget *>(button));
+            QTest::mouseClick(button, Qt::LeftButton, Qt::NoModifier, button->rect().center());
+            QApplication::processEvents();
+            QCOMPARE(opened.count(), 1);
+            const auto arguments = opened.first();
+            QCOMPARE(arguments.size(), 2);
+            QCOMPARE(QDir::fromNativeSeparators(arguments.at(0).toString()), pair.left + "/" + oldNested);
+            QCOMPARE(QDir::fromNativeSeparators(arguments.at(1).toString()), pair.right + "/" + newRoot);
+            QVERIFY(expandedPaths(left) == expandedBeforeOpenL && expandedPaths(right) == expandedBeforeOpenR);
+            QVERIFY(selectedPaths(left) == leftSelection && selectedPaths(right) == rightSelection);
+            QCOMPARE(left->currentIndex(), QModelIndex(leftCurrent));
+            QCOMPARE(right->currentIndex(), QModelIndex(rightCurrent));
+            QCOMPARE(finished.count(), 1);
+            QVERIFY(!session.isScanning() && !session.isDirty() && !session.canSave()
+                    && scans.isEmpty() && compares.isEmpty() && resets.isEmpty());
+            QCOMPARE(session.result().entries.size(), resultRows);
+            QCOMPARE(filter->currentData().toInt(), filterBefore);
+            QVERIFY(sameOptions(view->options(), viewOptions)
+                    && sameOptions(session.comparisonOptions(), sessionOptions)
+                    && sameOptions(session.resultOptions(), resultOptions)
+                    && originalFilesIntact());
+        }
+    }
+
     void hideEmptyFoldersKeepsReadErrorsVisible()
     {
         Pair pair;

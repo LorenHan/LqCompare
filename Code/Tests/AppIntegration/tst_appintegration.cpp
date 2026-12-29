@@ -39,6 +39,7 @@
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPainter>
+#include <QPersistentModelIndex>
 #include <QPointer>
 #include <QPlainTextEdit>
 #include <QProxyStyle>
@@ -61,6 +62,7 @@
 #include <QTextOption>
 #include <QTextBlock>
 #include <QTimer>
+#include <QTreeView>
 #include <QWindow>
 
 #include <cmath>
@@ -2720,6 +2722,134 @@ private slots:
         QCOMPARE(area->sessionCount(), 5);
         QVERIFY(area->closeAllSessions());
         QCOMPARE(area->sessionCount(), 0);
+    }
+
+    void folderCompareSelectedFilesOpensRealMappedChild_data()
+    {
+        QTest::addColumn<bool>("tableMode");
+        QTest::newRow("different-text-file-names") << false;
+        QTest::newRow("different-csv-file-names") << true;
+    }
+
+    void folderCompareSelectedFilesOpensRealMappedChild()
+    {
+        QFETCH(bool, tableMode);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto left = directory.filePath("left"), right = directory.filePath("right");
+        QVERIFY(QDir().mkpath(left + "/run old"));
+        QVERIFY(QDir().mkpath(right + "/run new"));
+        const QString suffix = tableMode ? QStringLiteral(".csv") : QStringLiteral(".txt");
+        const QString leftRelative = QStringLiteral("run old/测量 A") + suffix;
+        const QString rightRelative = QStringLiteral("run new/测量 B") + suffix;
+        const auto leftFile = left + "/" + leftRelative;
+        const auto rightFile = right + "/" + rightRelative;
+        const QByteArray leftBytes = tableMode ? QByteArray("id,value\nA,10\n") : QByteArray("old measurement\n");
+        const QByteArray rightBytes = tableMode ? QByteArray("id,value\nA,20\n") : QByteArray("new measurement\n");
+        writeFile(leftFile, leftBytes);
+        writeFile(rightFile, rightBytes);
+        writeFile(left + "/anchor.txt", "same anchor\n");
+        writeFile(right + "/anchor.txt", "same anchor\n");
+        MainWindow window;
+        window.resize(1650, 850);
+        window.show();
+        window.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&window));
+        auto *area = sessions(window);
+        auto *folder = qobject_cast<FolderCompareSession *>(window.openComparison("folder", left, right));
+        QVERIFY(folder && area && folder->widget());
+        QTRY_VERIFY_WITH_TIMEOUT(!folder->isScanning(), 5000);
+        QCOMPARE(folder->state(), CompareSession::State::Open);
+        QCOMPARE(area->sessionCount(), 1);
+        auto *leftTree = folder->widget()->findChild<QTreeView *>("folderLeftTree");
+        auto *rightTree = folder->widget()->findChild<QTreeView *>("folderRightTree");
+        QVERIFY(leftTree && rightTree);
+        auto *model = leftTree->model();
+        QCOMPARE(rightTree->model(), model);
+        const auto pathIndex = [&](const QString &path) {
+            QModelIndex parent;
+            QString accumulated;
+            for (const auto &part : path.split(QLatin1Char('/'))) {
+                if (!accumulated.isEmpty()) accumulated += QLatin1Char('/');
+                accumulated += part;
+                QModelIndex next;
+                for (int row = 0; row < model->rowCount(parent); ++row) {
+                    const auto index = model->index(row, 0, parent);
+                    if (index.data(Qt::UserRole + 1).toString() == accumulated) {
+                        next = index;
+                        break;
+                    }
+                }
+                if (!next.isValid()) return QModelIndex();
+                parent = next;
+            }
+            return parent;
+        };
+        const auto clickFile = [&](QTreeView *tree, const QString &relative) {
+            auto index = pathIndex(relative);
+            if (!index.isValid()) return false;
+            if (tree == rightTree) index = index.siblingAtColumn(4);
+            tree->scrollTo(index, QAbstractItemView::EnsureVisible);
+            QApplication::processEvents();
+            const QRect hit = tree->visualRect(index).intersected(tree->viewport()->rect());
+            if (hit.isEmpty() || tree->indexAt(hit.center()) != index) return false;
+            QTest::mouseClick(tree->viewport(), Qt::LeftButton, Qt::NoModifier, hit.center());
+            QApplication::processEvents();
+            return tree->currentIndex() == index;
+        };
+        QVERIFY2(clickFile(leftTree, leftRelative), "Real left tree selection");
+        QVERIFY2(clickFile(rightTree, rightRelative), "Real right tree selection");
+        QCOMPARE(leftTree->selectionModel()->selectedRows().size(), 1);
+        QCOMPARE(rightTree->selectionModel()->selectedRows().size(), 1);
+        QCOMPARE(area->sessionCount(), 1);
+        const QPersistentModelIndex leftIndex(leftTree->currentIndex()), rightIndex(rightTree->currentIndex());
+        const auto leftSelection = leftTree->selectionModel()->selectedRows();
+        const auto rightSelection = rightTree->selectionModel()->selectedRows();
+        const auto leftParent = pathIndex(QStringLiteral("run old"));
+        const auto rightParent = pathIndex(QStringLiteral("run new"));
+        QVERIFY(leftParent.isValid() && rightParent.isValid()
+                && leftTree->isExpanded(leftParent) && rightTree->isExpanded(rightParent));
+        QSignalSpy scanFinished(folder, &FolderCompareSession::scanFinished);
+        auto *button = folder->widget()->findChild<QPushButton *>("folderCompareSelectedFiles");
+        QVERIFY2(button, "Missing actual Compare Selected Files command in folder session");
+        QVERIFY(button->isVisible() && button->isEnabled());
+        const QPoint center = button->mapTo(&window, button->rect().center());
+        QCOMPARE(window.childAt(center), static_cast<QWidget *>(button));
+        QTest::mouseClick(button, Qt::LeftButton, Qt::NoModifier, button->rect().center());
+        QTRY_COMPARE(area->sessionCount(), 2);
+        auto *child = area->currentSession();
+        QVERIFY(child && child != folder && child->state() == CompareSession::State::Open);
+        if (tableMode) {
+            auto *table = qobject_cast<TableCompareSession *>(child);
+            QVERIFY(table);
+            QCOMPARE(QDir::fromNativeSeparators(table->leftPath()), leftFile);
+            QCOMPARE(QDir::fromNativeSeparators(table->rightPath()), rightFile);
+            QCOMPARE(table->leftDocument().rows.at(0).at(1), QStringLiteral("10"));
+            QCOMPARE(table->rightDocument().rows.at(0).at(1), QStringLiteral("20"));
+        } else {
+            auto *text = qobject_cast<TextCompareSession *>(child);
+            QVERIFY(text);
+            QCOMPARE(QDir::fromNativeSeparators(text->leftPath()), leftFile);
+            QCOMPARE(QDir::fromNativeSeparators(text->rightPath()), rightFile);
+        }
+        QVERIFY(!child->isDirty());
+        QCOMPARE(readFile(leftFile), leftBytes);
+        QCOMPARE(readFile(rightFile), rightBytes);
+
+        area->setCurrentWidget(folder->widget());
+        QTRY_COMPARE(area->currentSession(), static_cast<CompareSession *>(folder));
+        QVERIFY(leftIndex.isValid() && rightIndex.isValid());
+        QCOMPARE(leftTree->currentIndex(), QModelIndex(leftIndex));
+        QCOMPARE(rightTree->currentIndex(), QModelIndex(rightIndex));
+        QCOMPARE(leftTree->selectionModel()->selectedRows(), leftSelection);
+        QCOMPARE(rightTree->selectionModel()->selectedRows(), rightSelection);
+        QVERIFY(leftTree->isExpanded(leftParent) && rightTree->isExpanded(rightParent));
+        QCOMPARE(scanFinished.count(), 0);
+        QVERIFY(!folder->isDirty() && !folder->canSave());
+        QCOMPARE(readFile(leftFile), leftBytes);
+        QCOMPARE(readFile(rightFile), rightBytes);
+        QCOMPARE(readFile(left + "/anchor.txt"), QByteArray("same anchor\n"));
+        QCOMPARE(readFile(right + "/anchor.txt"), QByteArray("same anchor\n"));
     }
 
     void destroyingWindowBeforeDeferredSessionDeletion_data()

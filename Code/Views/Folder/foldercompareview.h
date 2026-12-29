@@ -121,6 +121,9 @@ protected:
 
 private:
     void activate(const QModelIndex &index);
+    QString selectedFilePath(const QTreeView *tree, bool left) const;
+    void updateCompareSelectedAvailability();
+    void compareSelectedFiles();
     void updateCount();
     // 把档位写进两个控件，并决定深度控件是否可改。
     // `fromUser` 为真时（用户真的选了档位）才把档位确定的深度写回控件；
@@ -160,6 +163,7 @@ private:
     QLabel *m_maskError;
     QComboBox *m_filter;
     QPushButton *m_cancel;
+    QPushButton *m_compareSelected = nullptr;
     QLabel *m_status;
     QLabel *m_count = nullptr;
     QTreeView *m_leftTree;

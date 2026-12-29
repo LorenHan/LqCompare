@@ -13,6 +13,7 @@
 #include <QDoubleSpinBox>
 #include <QEvent>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QHeaderView>
 #include <QHBoxLayout>
 #include <QIcon>
@@ -491,9 +492,14 @@ FolderCompareView::FolderCompareView(QWidget *parent) : QWidget(parent)
     previous->setObjectName(QStringLiteral("folderPreviousDifference"));
     next->setObjectName(QStringLiteral("folderNextDifference"));
     selectDifferences->setObjectName(QStringLiteral("folderSelectDifferences"));
+    m_compareSelected = new QPushButton(tr("比较选中文件"), this);
+    m_compareSelected->setObjectName(QStringLiteral("folderCompareSelectedFiles"));
+    m_compareSelected->setEnabled(false);
+    m_compareSelected->setToolTip(tr("请在左右窗格各选中一个参与当前比较的可见普通文件。"));
     toolbar->addWidget(previous);
     toolbar->addWidget(next);
     toolbar->addWidget(selectDifferences);
+    toolbar->addWidget(m_compareSelected);
     toolbar->addStretch();
     auto *optionsToggle = new QToolButton(this);
     optionsToggle->setText(tr("文件夹选项"));
@@ -661,6 +667,10 @@ FolderCompareView::FolderCompareView(QWidget *parent) : QWidget(parent)
         connect(tree, &QTreeView::activated, this, &FolderCompareView::activate);
         connect(tree->selectionModel(), &QItemSelectionModel::selectionChanged,
                 this, [this] { updateCount(); });
+        // A collapsed branch can retain its selected child in the selection
+        // model. Do not let an invisible retained selection enable opening.
+        connect(tree, &QTreeView::expanded, this, &FolderCompareView::updateCompareSelectedAvailability);
+        connect(tree, &QTreeView::collapsed, this, &FolderCompareView::updateCompareSelectedAvailability);
         // 右键「为什么是这个状态」（DIR-011 第 4 条）。菜单的构造走一个
         // 独立函数而不是埋在 lambda 里：埋在 lambda 里就没法在不弹菜单的情况下
         // 验证「菜单里确实有这一项」。
@@ -714,6 +724,7 @@ FolderCompareView::FolderCompareView(QWidget *parent) : QWidget(parent)
     connect(previous, &QPushButton::clicked, this, &FolderCompareView::previousDifference);
     connect(next, &QPushButton::clicked, this, &FolderCompareView::nextDifference);
     connect(selectDifferences, &QPushButton::clicked, this, &FolderCompareView::selectAllDifferences);
+    connect(m_compareSelected, &QPushButton::clicked, this, &FolderCompareView::compareSelectedFiles);
     connect(resetDisplay, &QPushButton::clicked, this, &FolderCompareView::resetDisplayFilters);
     connect(m_filter, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
         setStatusFilter(m_filter->currentData().toInt());
@@ -1032,6 +1043,7 @@ void FolderCompareView::setResult(const Folder::Result &result)
 void FolderCompareView::setScanning(bool scanning)
 {
     m_cancel->setEnabled(scanning);
+    updateCompareSelectedAvailability();
 }
 
 void FolderCompareView::setStatus(const QString &status)
@@ -1086,10 +1098,72 @@ void FolderCompareView::activate(const QModelIndex &index)
         emit compareFilesRequested(entry->left.info.path, entry->right.info.path);
 }
 
+QString FolderCompareView::selectedFilePath(const QTreeView *tree, bool left) const
+{
+    const auto rows = tree->selectionModel()->selectedRows();
+    if (rows.size() != 1)
+        return {};
+    const auto index = rows.first();
+    if (!index.isValid() || index.model() != m_filterModel
+        || !m_filterModel->matchesOwnFilters(index)
+        || tree->isRowHidden(index.row(), index.parent()))
+        return {};
+    for (QModelIndex parent = index.parent(); parent.isValid(); parent = parent.parent()) {
+        if (!tree->isExpanded(parent) || tree->isRowHidden(parent.row(), parent.parent()))
+            return {};
+    }
+    const auto *entry = entryForIndex(index);
+    if (!entry || !entry->inComparison()
+        || entry->status == Folder::Status::Error || entry->status == Folder::Status::TypeConflict)
+        return {};
+    // The selected row's actual side is authoritative. An aligned row may
+    // contain no file on this side, even though the other side has one.
+    const auto &side = left ? entry->left : entry->right;
+    if (side.kind != Folder::Kind::File || !side.info.exists || side.info.path.isEmpty()
+        || side.info.isSymLink || side.info.isDirectory || !side.error.isEmpty())
+        return {};
+    return side.info.path;
+}
+
+void FolderCompareView::updateCompareSelectedAvailability()
+{
+    const bool available = m_hasResult && !m_cancel->isEnabled()
+        && !selectedFilePath(m_leftTree, true).isEmpty()
+        && !selectedFilePath(m_rightTree, false).isEmpty();
+    m_compareSelected->setEnabled(available);
+    m_compareSelected->setToolTip(available
+        ? tr("在独立比较页中比较左右选中的文件，不改变文件夹配对或扫描范围。")
+        : tr("请在左右窗格各选中一个参与当前比较的可见普通文件。"));
+}
+
+void FolderCompareView::compareSelectedFiles()
+{
+    // Re-read both selections on invocation, not a saved cursor or a
+    // previously enabled button. This is an explicit one-file-per-side
+    // navigation and never changes the parent folder's pairing.
+    const QString left = selectedFilePath(m_leftTree, true);
+    const QString right = selectedFilePath(m_rightTree, false);
+    if (!m_hasResult || m_cancel->isEnabled() || left.isEmpty() || right.isEmpty()) {
+        updateCompareSelectedAvailability();
+        emit navigationStatus(tr("请在左右窗格各选中一个参与当前比较的可见普通文件。"));
+        return;
+    }
+    // The scanned paths may have changed since display. As in the folder
+    // scanner, only regular files, not links or special files, are opened.
+    const QFileInfo leftFile(left), rightFile(right);
+    if (!leftFile.isFile() || leftFile.isSymLink() || !rightFile.isFile() || rightFile.isSymLink()) {
+        m_compareSelected->setEnabled(false);
+        emit navigationStatus(tr("选中文件已不存在或不再是普通文件，请刷新比较。"));
+        return;
+    }
+    emit compareFilesRequested(left, right);
+}
+
 void FolderCompareView::updateCount()
 {
     if (!m_count)
         return;
+    updateCompareSelectedAvailability();
     int visible = 0;
     visitIndexes(m_filterModel, {}, [&visible](const QModelIndex &) { ++visible; });
     m_count->setText(tr("显示 %1 / 共 %2 · 扫描排除 %3 · 左选 %4 / 右选 %5")
