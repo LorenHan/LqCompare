@@ -66,17 +66,40 @@ public:
         return {changes, {}};
     }
     Result<QVector<Commit>> log(const Repository &, const LogQuery &query,
-                                const std::atomic_bool *) const override
+                                const std::atomic_bool *cancel) const override
     {
         recordThread();
-        QMutexLocker lock(&mutex);
-        logs.append(query);
-        if (query.limit == 1) {
-            Commit resolved;
-            resolved.id = "resolved:" + query.revision;
-            return {{resolved}, {}};
+        QVector<Commit> result;
+        {
+            QMutexLocker lock(&mutex);
+            logs.append(query);
+            if (query.limit == 1) {
+                Commit resolved;
+                resolved.id = "resolved:" + query.revision;
+                return {{resolved}, {}};
+            }
+            // Match the existing literal query fields before pagination.
+            // This fake records the actual query; a separate temporary real
+            // repository verifies Git's native filtering behavior.
+            QVector<Commit> matching;
+            for (const Commit &entry : commits) {
+                const QString author = entry.author + QStringLiteral(" <") + entry.email + QStringLiteral(">");
+                if ((!query.author.isEmpty() && !author.contains(query.author, Qt::CaseSensitive))
+                    || (!query.message.isEmpty() && !entry.message.contains(query.message, Qt::CaseSensitive)))
+                    continue;
+                matching.append(entry);
+            }
+            result = matching.mid(query.skip, query.limit);
         }
-        return {commits.mid(query.skip, query.limit), {}};
+        if (blockNextLog.exchange(false)) {
+            blockedLogEntered.store(true);
+            // Return the old captured response only when the fixture
+            // releases it. The RAII guard releases on every test exit.
+            blockedLogRelease.acquire();
+            if (cancel && cancel->load()) logCancellationObserved.store(true);
+            blockedLogExited.store(true);
+        }
+        return {result, {}};
     }
     Result<QVector<Change>> diff(const Repository &repo, const Source &left,
                                  const Source &right, const std::atomic_bool *cancel) const override
@@ -154,6 +177,11 @@ public:
     mutable std::atomic_bool blockedEntered{false};
     mutable std::atomic_bool blockedExited{false};
     mutable std::atomic_bool cancellationObserved{false};
+    mutable std::atomic_bool blockNextLog{false};
+    mutable std::atomic_bool blockedLogEntered{false};
+    mutable QSemaphore blockedLogRelease;
+    mutable std::atomic_bool blockedLogExited{false};
+    mutable std::atomic_bool logCancellationObserved{false};
 
 private:
     void recordThread() const
@@ -754,6 +782,441 @@ private slots:
             QTest::qWait(50);
             QVERIFY(view.grab().save(screenshot));
         }
+    }
+
+    void historyFiltersUseAppliedQueryAndPagination_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::newRow("literal-author-and-full-message-and-clear") << 0;
+        QTest::newRow("pagination-ignores-unapplied-draft-and-keeps-detail") << 1;
+        QTest::newRow("new-query-zero-match-and-recovery") << 2;
+        QTest::newRow("mode-switch-and-independent-view") << 3;
+        QTest::newRow("existing-unfiltered-pagination-control") << 4;
+        QTest::newRow("superseded-filter-result-cannot-return") << 5;
+    }
+
+    void historyFiltersUseAppliedQueryAndPagination()
+    {
+        QFETCH(int, mode);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        QVERIFY(QDir(directory.path()).mkdir("scope"));
+        const QString author = QStringLiteral("Engineer [QA]");
+        const QString email = QStringLiteral("qa@example.invalid");
+        const QString message = QStringLiteral("fault.[7]");
+        const QString alternateAuthor = QStringLiteral("Other Author");
+        const QString alternateMessage = QStringLiteral("alternate target");
+        QVector<Commit> entries;
+        const auto makeEntry = [](const QString &id, const QString &name, const QString &mail,
+                                  const QString &body) {
+            Commit result = commit(id, {QStringLiteral("parent-") + id});
+            result.author = name;
+            result.email = mail;
+            result.subject = QStringLiteral("Ordinary subject ") + id;
+            result.message = result.subject + QStringLiteral("\n\n") + body + QStringLiteral("\n");
+            return result;
+        };
+        entries.append(makeEntry("wrong-author", alternateAuthor, "other@example.invalid", message));
+        entries.append(makeEntry("wrong-message", author, email, QStringLiteral("faultX7")));
+        entries.append(makeEntry("wrong-case", author, email, QStringLiteral("FAULT.[7]")));
+        entries.append(makeEntry("alternate", alternateAuthor, "other@example.invalid", alternateMessage));
+        for (int i = 0; i < 125; ++i)
+            entries.append(makeEntry(QStringLiteral("match-%1").arg(i, 3, 10, QLatin1Char('0')),
+                                     author, email, QStringLiteral("Body contains ") + message));
+        auto backend = QSharedPointer<FakeBackend>::create();
+        backend->setRoot(directory.path());
+        backend->setCommits(entries);
+        backend->setChanges({change("M", "scope/target.txt"), change("M", "scope/other.txt")});
+        VcsView view(directory.filePath("scope"), backend);
+        view.setMode(VcsView::History);
+        view.resize(1100, 660);
+        view.show();
+        view.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&view));
+        auto *history = view.findChild<QTreeWidget *>("vcsCommits");
+        auto *files = view.findChild<QTreeWidget *>("vcsChanges");
+        auto *more = view.findChild<QPushButton *>("vcsLoadMore");
+        auto *details = view.findChild<QPlainTextEdit *>("vcsCommitDetails");
+        auto *compare = view.findChild<QPushButton *>("vcsCompare");
+        auto *status = view.findChild<QLabel *>("vcsStatus");
+        auto *direction = view.findChild<QLabel *>("vcsDirection");
+        auto *filePathFilter = view.findChild<QLineEdit *>("vcsChangePathFilter");
+        auto *fileCount = view.findChild<QLabel *>("vcsChangeVisibleCount");
+        QVERIFY(history && files && more && details && compare && status && direction && filePathFilter && fileCount);
+        QTRY_COMPARE(history->topLevelItemCount(), 100);
+        QTRY_COMPARE(files->topLevelItemCount(), 2);
+        QTRY_VERIFY(!view.isBusy());
+        QVERIFY(history->currentItem());
+        QCOMPARE(history->currentItem()->toolTip(0), entries.first().id);
+        QVERIFY(details->toPlainText().contains(entries.first().id));
+        QCOMPARE(backend->logCalls().size(), 1);
+        const LogQuery original = backend->logCalls().first();
+        QCOMPARE(original.revision, QString(40, 'a'));
+        QCOMPARE(original.path, QString("scope"));
+        QCOMPARE(original.skip, 0);
+        QCOMPARE(original.limit, 100);
+        QVERIFY(original.author.isEmpty() && original.message.isEmpty());
+        QVERIFY(more->isEnabled() && compare->isEnabled());
+
+        if (mode == 4) {
+            auto *selected = history->currentItem();
+            const auto selectedDetails = details->toPlainText();
+            const auto diffCount = backend->diffCalls().size();
+            QTest::mouseClick(more, Qt::LeftButton);
+            QTRY_COMPARE(history->topLevelItemCount(), entries.size());
+            QTRY_VERIFY(!view.isBusy());
+            QCOMPARE(backend->logCalls().size(), 2);
+            QCOMPARE(backend->logCalls().last().skip, 100);
+            QCOMPARE(backend->logCalls().last().path, original.path);
+            QCOMPARE(backend->logCalls().last().revision, original.revision);
+            QCOMPARE(history->currentItem(), selected);
+            QCOMPARE(details->toPlainText(), selectedDetails);
+            QCOMPARE(backend->diffCalls().size(), diffCount);
+            QVERIFY(!more->isEnabled());
+            return;
+        }
+
+        auto *authorEdit = view.findChild<QLineEdit *>("vcsHistoryAuthorFilter");
+        auto *messageEdit = view.findChild<QLineEdit *>("vcsHistoryMessageFilter");
+        auto *apply = view.findChild<QPushButton *>("vcsApplyHistoryFilters");
+        auto *summary = view.findChild<QLabel *>("vcsHistoryFilterStatus");
+        QVERIFY2(authorEdit && messageEdit && apply && summary, "Missing history query author/message/Apply controls");
+        QVERIFY(authorEdit->isVisible() && messageEdit->isVisible() && apply->isVisible() && summary->isVisible());
+        QCOMPARE(authorEdit->text(), QString());
+        QCOMPARE(messageEdit->text(), QString());
+        const auto enter = [](QLineEdit *edit, const QString &text) {
+            if (!edit || !edit->isVisible() || !edit->isEnabled()) return false;
+            QTest::mouseClick(edit, Qt::LeftButton);
+            if (!edit->hasFocus()) return false;
+            QTest::keySequence(edit, QKeySequence::SelectAll);
+            QTest::keyClick(edit, Qt::Key_Backspace);
+            if (!text.isEmpty()) QTest::keyClicks(edit, text);
+            return edit->text() == text;
+        };
+        const auto verifyQuery = [&](const QString &expectedAuthor, const QString &expectedMessage, int skip) {
+            const auto queried = backend->logCalls().last();
+            QCOMPARE(queried.revision, original.revision);
+            QCOMPARE(queried.path, original.path);
+            QCOMPARE(queried.author, expectedAuthor);
+            QCOMPARE(queried.message, expectedMessage);
+            QCOMPARE(queried.skip, skip);
+            QCOMPARE(queried.limit, 100);
+        };
+        const auto verifyLoaded = [&](int count, bool mayHaveMore) {
+            QCOMPARE(history->topLevelItemCount(), count);
+            QVERIFY2(summary->text().contains(QStringLiteral("已加载 %1 条").arg(count)), qPrintable(summary->text()));
+            QCOMPARE(more->isEnabled(), mayHaveMore);
+            if (mayHaveMore)
+                QVERIFY2(summary->text().contains(QStringLiteral("可能还有更多")), qPrintable(summary->text()));
+        };
+        auto *prior = history->currentItem();
+        const auto priorDetails = details->toPlainText();
+        const QString initialAuthor = mode == 1 ? email : author;
+        QVERIFY(enter(authorEdit, initialAuthor));
+        QVERIFY(enter(messageEdit, message));
+        QCOMPARE(backend->logCalls().size(), 1);
+        QCOMPARE(history->currentItem(), prior);
+        QCOMPARE(details->toPlainText(), priorDetails);
+        QVERIFY(summary->text().contains(QStringLiteral("未应用")));
+        QVERIFY(apply->isEnabled());
+        QTest::mouseClick(apply, Qt::LeftButton);
+        QTRY_COMPARE(backend->logCalls().size(), 2);
+        QTRY_VERIFY(!view.isBusy());
+        verifyQuery(initialAuthor, message, 0);
+        QTRY_VERIFY(history->currentItem() && history->currentItem()->toolTip(0) == QString("match-000"));
+        verifyLoaded(100, true);
+        QVERIFY(!summary->text().contains(QStringLiteral("未应用")));
+        QVERIFY(history->topLevelItem(99));
+        QCOMPARE(history->topLevelItem(99)->toolTip(0), QString("match-099"));
+        QVERIFY(details->toPlainText().contains(message));
+        QVERIFY(compare->isEnabled());
+
+        if (mode == 0) {
+            QVERIFY(enter(authorEdit, QString()));
+            QVERIFY(enter(messageEdit, QString()));
+            QCOMPARE(backend->logCalls().size(), 2);
+            QVERIFY(history->currentItem());
+            QCOMPARE(history->currentItem()->toolTip(0), QString("match-000"));
+            QVERIFY(summary->text().contains(QStringLiteral("未应用")));
+            QTest::keyClick(messageEdit, Qt::Key_Return);
+            QTRY_COMPARE(backend->logCalls().size(), 3);
+            QTRY_VERIFY(!view.isBusy());
+            verifyQuery(QString(), QString(), 0);
+            QVERIFY(history->currentItem());
+            QCOMPARE(history->currentItem()->toolTip(0), entries.first().id);
+            verifyLoaded(100, true);
+        } else if (mode == 1) {
+            // Independent VCS-009 change-list filter must continue to apply
+            // to the selected commit during ordinary history pagination.
+            QVERIFY(enter(filePathFilter, "target"));
+            QCOMPARE(fileCount->text(), QStringLiteral("可见 1 / 共 2"));
+            auto *selected = history->currentItem();
+            const auto selectedDetails = details->toPlainText();
+            const auto selectedDirection = direction->text();
+            const auto diffCount = backend->diffCalls().size();
+            QVERIFY(enter(authorEdit, alternateAuthor));
+            QVERIFY(enter(messageEdit, alternateMessage));
+            QCOMPARE(backend->logCalls().size(), 2);
+            QVERIFY(summary->text().contains(QStringLiteral("未应用")));
+            QTest::mouseClick(more, Qt::LeftButton);
+            QTRY_COMPARE(backend->logCalls().size(), 3);
+            QTRY_VERIFY(!view.isBusy());
+            verifyQuery(initialAuthor, message, 100);
+            verifyLoaded(125, false);
+            QVERIFY(history->topLevelItem(124));
+            QCOMPARE(history->topLevelItem(124)->toolTip(0), QString("match-124"));
+            QCOMPARE(history->currentItem(), selected);
+            QCOMPARE(details->toPlainText(), selectedDetails);
+            QCOMPARE(direction->text(), selectedDirection);
+            QCOMPARE(backend->diffCalls().size(), diffCount);
+            QCOMPARE(filePathFilter->text(), QString("target"));
+            QCOMPARE(fileCount->text(), QStringLiteral("可见 1 / 共 2"));
+            QVERIFY(summary->text().contains(QStringLiteral("未应用")));
+            // Submit the pending pair by the other real entrypoint.
+            QTest::mouseClick(messageEdit, Qt::LeftButton);
+            QVERIFY(messageEdit->hasFocus());
+            QTest::keyClick(messageEdit, Qt::Key_Return);
+            QTRY_COMPARE(backend->logCalls().size(), 4);
+            QTRY_VERIFY(!view.isBusy());
+            verifyQuery(alternateAuthor, alternateMessage, 0);
+            verifyLoaded(1, false);
+            QVERIFY(history->currentItem());
+            QCOMPARE(history->currentItem()->toolTip(0), QString("alternate"));
+            QVERIFY(details->toPlainText().contains(alternateMessage));
+            QCOMPARE(fileCount->text(), QStringLiteral("可见 1 / 共 2"));
+            QVERIFY(!summary->text().contains(QStringLiteral("未应用")));
+        } else if (mode == 2) {
+            QVERIFY(history->currentItem());
+            const QString selected = history->currentItem()->toolTip(0);
+            QVERIFY(enter(messageEdit, QStringLiteral("not present at all")));
+            QVERIFY(summary->text().contains(QStringLiteral("未应用")));
+            QVERIFY(history->currentItem());
+            QCOMPARE(history->currentItem()->toolTip(0), selected);
+            QTest::mouseClick(apply, Qt::LeftButton);
+            QTRY_COMPARE(backend->logCalls().size(), 3);
+            QTRY_VERIFY(!view.isBusy());
+            verifyQuery(initialAuthor, QStringLiteral("not present at all"), 0);
+            verifyLoaded(0, false);
+            QVERIFY(!history->currentItem() && history->selectedItems().isEmpty());
+            QVERIFY(details->toPlainText().isEmpty());
+            QCOMPARE(files->topLevelItemCount(), 0);
+            QVERIFY(!compare->isEnabled());
+            QVERIFY2(status->text().contains(QStringLiteral("没有匹配")), qPrintable(status->text()));
+            QVERIFY(!direction->text().contains(selected.left(12)));
+            const auto diffCount = backend->diffCalls().size();
+            QSignalSpy comparisons(&view, &VcsView::compareRequested);
+            QTest::mouseClick(compare, Qt::LeftButton);
+            QCOMPARE(comparisons.size(), 0);
+            QCOMPARE(backend->diffCalls().size(), diffCount);
+            QVERIFY(enter(authorEdit, alternateAuthor));
+            QVERIFY(enter(messageEdit, alternateMessage));
+            QTest::mouseClick(apply, Qt::LeftButton);
+            QTRY_COMPARE(backend->logCalls().size(), 4);
+            QTRY_VERIFY(!view.isBusy());
+            verifyQuery(alternateAuthor, alternateMessage, 0);
+            verifyLoaded(1, false);
+            QVERIFY(history->currentItem());
+            QCOMPARE(history->currentItem()->toolTip(0), QString("alternate"));
+            QVERIFY(compare->isEnabled());
+        } else if (mode == 3) {
+            QVERIFY(enter(messageEdit, alternateMessage)); // not applied
+            QCOMPARE(backend->logCalls().size(), 2);
+            const auto *modeCombo = view.findChild<QComboBox *>("vcsMode");
+            QVERIFY(modeCombo);
+            QVERIFY(chooseVcsFilterComboItem(view.findChild<QComboBox *>("vcsMode"), int(VcsView::Index)));
+            QTRY_COMPARE(view.mode(), VcsView::Index);
+            QTRY_VERIFY(!view.isBusy());
+            QVERIFY(!authorEdit->isVisible() && !messageEdit->isVisible() && !apply->isVisible());
+            QCOMPARE(backend->logCalls().size(), 2);
+            QVERIFY(chooseVcsFilterComboItem(view.findChild<QComboBox *>("vcsMode"), int(VcsView::History)));
+            QTRY_COMPARE(backend->logCalls().size(), 3);
+            QTRY_VERIFY(!view.isBusy());
+            verifyQuery(initialAuthor, message, 0);
+            verifyLoaded(100, true);
+            QCOMPARE(messageEdit->text(), alternateMessage);
+            QVERIFY(summary->text().contains(QStringLiteral("未应用")));
+            auto independent = QSharedPointer<FakeBackend>::create();
+            independent->setCommits(entries);
+            independent->setChanges({change("M", "another.txt")});
+            VcsView other(directory.path(), independent);
+            other.setMode(VcsView::History);
+            other.resize(1000, 600);
+            other.show();
+            auto *otherHistory = other.findChild<QTreeWidget *>("vcsCommits");
+            QTRY_COMPARE(otherHistory->topLevelItemCount(), 100);
+            QTRY_VERIFY(!other.isBusy());
+            QCOMPARE(independent->logCalls().first().author, QString());
+            QCOMPARE(independent->logCalls().first().message, QString());
+            QCOMPARE(other.findChild<QLineEdit *>("vcsHistoryAuthorFilter")->text(), QString());
+            QCOMPARE(other.findChild<QLineEdit *>("vcsHistoryMessageFilter")->text(), QString());
+            QVERIFY(history->currentItem());
+            QCOMPARE(history->currentItem()->toolTip(0), QString("match-000"));
+        } else if (mode == 5) {
+            // A slow submitted query can finish after another submitted
+            // query. Both are ordinary history reads in the same view.
+            auto *pool = QThreadPool::globalInstance();
+            struct ReleaseLog {
+                QSharedPointer<FakeBackend> backend;
+                QThreadPool *pool;
+                int previousThreads;
+                ~ReleaseLog() {
+                    backend->blockedLogRelease.release();
+                    pool->waitForDone();
+                    pool->setMaxThreadCount(previousThreads);
+                }
+            } release{backend, pool, pool->maxThreadCount()};
+            pool->setMaxThreadCount(qMax(2, release.previousThreads));
+            backend->blockNextLog.store(true);
+            QVERIFY(enter(authorEdit, alternateAuthor));
+            QVERIFY(enter(messageEdit, alternateMessage));
+            QTest::mouseClick(apply, Qt::LeftButton);
+            QTRY_VERIFY(backend->blockedLogEntered.load());
+            QVERIFY(view.isBusy());
+            verifyQuery(alternateAuthor, alternateMessage, 0);
+
+            // Latest explicit Apply wins even if the older worker ignores
+            // cancellation after it has already captured its result.
+            QVERIFY(enter(authorEdit, QString()));
+            QVERIFY(enter(messageEdit, QString()));
+            QVERIFY(apply->isEnabled());
+            QTest::mouseClick(apply, Qt::LeftButton);
+            QTRY_COMPARE(backend->logCalls().size(), 4);
+            QTRY_VERIFY(!view.isBusy());
+            verifyQuery(QString(), QString(), 0);
+            verifyLoaded(100, true);
+            QVERIFY(history->currentItem());
+            QCOMPARE(history->currentItem()->toolTip(0), entries.first().id);
+            const QString newestDetails = details->toPlainText();
+            const auto newestDiffCount = backend->diffCalls().size();
+            QVERIFY(!backend->blockedLogExited.load());
+            backend->blockedLogRelease.release();
+            QTRY_VERIFY(backend->blockedLogExited.load());
+            QVERIFY(pool->waitForDone(10000));
+            QCoreApplication::processEvents();
+            QVERIFY(backend->logCancellationObserved.load());
+            QCOMPARE(history->topLevelItemCount(), 100);
+            QVERIFY(history->currentItem());
+            QCOMPARE(history->currentItem()->toolTip(0), entries.first().id);
+            QCOMPARE(details->toPlainText(), newestDetails);
+            QCOMPARE(backend->diffCalls().size(), newestDiffCount);
+            QVERIFY(!summary->text().contains(QStringLiteral("未应用")));
+        }
+        QVERIFY(!backend->calledOnGui.load());
+    }
+
+    void historyFiltersSearchRealGitCommitBodies_data()
+    {
+        QTest::addColumn<bool>("byEmail");
+        QTest::newRow("literal-author-name") << false;
+        QTest::newRow("literal-author-email") << true;
+    }
+
+    void historyFiltersSearchRealGitCommitBodies()
+    {
+        QFETCH(bool, byEmail);
+        const QString git = QStandardPaths::findExecutable(QStringLiteral("git"));
+        QVERIFY2(!git.isEmpty(), "Real Git required for history filter fixture");
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        ViewGitFixture fixture(git, directory.path());
+        QVERIFY2(fixture.init(), qPrintable(fixture.error));
+        QVERIFY(QDir(directory.path()).mkdir("scope"));
+        const QString path = QStringLiteral("scope/report.txt");
+        const QString outside = QStringLiteral("outside.txt");
+        const QString author = QStringLiteral("Engineer [QA]");
+        const QString email = QStringLiteral("qa@example.invalid");
+        const QString literal = QStringLiteral("fault.[7]");
+        const auto write = [&](const QString &name, const QByteArray &bytes) {
+            QFile file(directory.filePath(name));
+            return file.open(QIODevice::WriteOnly | QIODevice::Truncate)
+                && file.write(bytes) == bytes.size();
+        };
+        const auto makeCommit = [&](const QString &name, const QString &mail, const QString &body,
+                                    const QString &file, const QByteArray &content) -> QByteArray {
+            if (!write(file, content) || !fixture.command({"add", "--", file})
+                || !fixture.command({"-c", "user.name=" + name, "-c", "user.email=" + mail,
+                                     "commit", "-q", "-m", "Ordinary summary", "-m", body})) return {};
+            QByteArray sha;
+            if (!fixture.command({"rev-parse", "HEAD"}, &sha)) return {};
+            return sha.trimmed();
+        };
+        const QByteArray parent = makeCommit("Seed Author", "seed@example.invalid", "Baseline", path, "base bytes\n");
+        QVERIFY2(!parent.isEmpty(), qPrintable(fixture.error));
+        const QByteArray matched = makeCommit(author, email, "Full body has " + literal, path, "matched bytes\n");
+        QVERIFY2(!matched.isEmpty(), qPrintable(fixture.error));
+        QVERIFY2(!makeCommit(author, email, "Full body has faultX7", path, "regex-like bytes\n").isEmpty(),
+                 qPrintable(fixture.error));
+        QVERIFY2(!makeCommit("Other Author", "other@example.invalid", "Full body has " + literal,
+                             path, "wrong author bytes\n").isEmpty(), qPrintable(fixture.error));
+        QVERIFY2(!makeCommit(author, email, "Full body has FAULT.[7]", path, "wrong case bytes\n").isEmpty(),
+                 qPrintable(fixture.error));
+        QVERIFY2(!makeCommit(author, email, "Full body has " + literal, outside, "outside scope bytes\n").isEmpty(),
+                 qPrintable(fixture.error));
+        QByteArray head, index, statusBefore;
+        QVERIFY2(fixture.command({"rev-parse", "HEAD"}, &head), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"ls-files", "--stage", "-z"}, &index), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"status", "--porcelain=v1", "-z"}, &statusBefore), qPrintable(fixture.error));
+
+        VcsView view(directory.filePath("scope"));
+        view.setMode(VcsView::History);
+        view.resize(1050, 650);
+        view.show();
+        view.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&view));
+        auto *history = view.findChild<QTreeWidget *>("vcsCommits");
+        auto *files = view.findChild<QTreeWidget *>("vcsChanges");
+        auto *details = view.findChild<QPlainTextEdit *>("vcsCommitDetails");
+        auto *compare = view.findChild<QPushButton *>("vcsCompare");
+        auto *more = view.findChild<QPushButton *>("vcsLoadMore");
+        QVERIFY(history && files && details && compare && more);
+        QTRY_COMPARE_WITH_TIMEOUT(history->topLevelItemCount(), 5, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(files->topLevelItemCount(), 1, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        auto *authorEdit = view.findChild<QLineEdit *>("vcsHistoryAuthorFilter");
+        auto *messageEdit = view.findChild<QLineEdit *>("vcsHistoryMessageFilter");
+        auto *apply = view.findChild<QPushButton *>("vcsApplyHistoryFilters");
+        auto *summary = view.findChild<QLabel *>("vcsHistoryFilterStatus");
+        QVERIFY2(authorEdit && messageEdit && apply && summary, "Missing real Git history query controls");
+        QTest::mouseClick(authorEdit, Qt::LeftButton);
+        QVERIFY(authorEdit->hasFocus());
+        QTest::keyClicks(authorEdit, byEmail ? email : author);
+        QTest::mouseClick(messageEdit, Qt::LeftButton);
+        QVERIFY(messageEdit->hasFocus());
+        QTest::keyClicks(messageEdit, literal);
+        QCOMPARE(authorEdit->text(), byEmail ? email : author);
+        QCOMPARE(messageEdit->text(), literal);
+        QCOMPARE(history->topLevelItemCount(), 5); // not applied yet
+        QVERIFY(summary->text().contains(QStringLiteral("未应用")));
+        QTest::mouseClick(apply, Qt::LeftButton);
+        QTRY_COMPARE_WITH_TIMEOUT(history->topLevelItemCount(), 1, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(files->topLevelItemCount(), 1, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        QVERIFY(history->currentItem());
+        QCOMPARE(history->currentItem()->toolTip(0), QString::fromLatin1(matched));
+        QVERIFY(details->toPlainText().contains(literal));
+        QVERIFY(details->toPlainText().contains(QString::fromLatin1(parent)));
+        QCOMPARE(files->topLevelItem(0)->text(2), path);
+        QVERIFY(compare->isEnabled() && !more->isEnabled());
+        QVERIFY(summary->text().contains(QStringLiteral("已加载 1 条")));
+        QVERIFY(!summary->text().contains(QStringLiteral("未应用")));
+        QSignalSpy comparisons(&view, &VcsView::compareRequested);
+        QTest::mouseClick(compare, Qt::LeftButton);
+        QTRY_COMPARE_WITH_TIMEOUT(comparisons.size(), 1, 10000);
+        const auto snapshot = qvariant_cast<Comparison>(comparisons.first().at(0));
+        QVERIFY(snapshot.lifetime);
+        QCOMPARE(readFile(snapshot.leftPath), QByteArray("base bytes\n"));
+        QCOMPARE(readFile(snapshot.rightPath), QByteArray("matched bytes\n"));
+        QVERIFY(snapshot.leftLabel.contains(QString::fromLatin1(parent.left(12))));
+        QVERIFY(snapshot.rightLabel.contains(QString::fromLatin1(matched.left(12))));
+        QCOMPARE(readFile(directory.filePath(path)), QByteArray("wrong case bytes\n"));
+        QCOMPARE(readFile(directory.filePath(outside)), QByteArray("outside scope bytes\n"));
+        QByteArray after;
+        QVERIFY2(fixture.command({"rev-parse", "HEAD"}, &after), qPrintable(fixture.error));
+        QCOMPARE(after, head);
+        QVERIFY2(fixture.command({"ls-files", "--stage", "-z"}, &after), qPrintable(fixture.error));
+        QCOMPARE(after, index);
+        QVERIFY2(fixture.command({"status", "--porcelain=v1", "-z"}, &after), qPrintable(fixture.error));
+        QCOMPARE(after, statusBefore);
     }
 
     void changeListFiltersAppliedResults_data()

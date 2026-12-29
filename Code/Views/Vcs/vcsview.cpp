@@ -6,6 +6,7 @@
 #include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFontMetrics>
 #include <QFutureWatcher>
 #include <QHeaderView>
 #include <QLabel>
@@ -89,6 +90,7 @@ struct WorkResult {
     Scope scope;
     QVector<Change> changes;
     QVector<Commit> commits;
+    LogQuery historyQuery;
     Source left, right;
     QString leftLabel, rightLabel;
     Comparison comparison;
@@ -130,6 +132,13 @@ public:
     QString leftLabel, rightLabel;
     QVector<Change> changes;
     QVector<Commit> commits;
+    // The submitted pair is independent of text being edited. Pagination
+    // copies the exact query which produced the currently applied result.
+    QString submittedHistoryAuthor, submittedHistoryMessage;
+    LogQuery appliedHistoryQuery;
+    QLineEdit *historyAuthorFilter = nullptr, *historyMessageFilter = nullptr;
+    QPushButton *applyHistoryFiltersButton = nullptr;
+    QLabel *historyFilterStatus = nullptr;
     QLineEdit *path = nullptr, *leftRevision = nullptr, *rightRevision = nullptr;
     QComboBox *mode = nullptr;
     QLineEdit *changePathFilter = nullptr;
@@ -157,6 +166,34 @@ public:
         return valid && index >= 0 && index < changes.size() ? index : -1;
     }
 
+    void updateHistoryFilterStatus()
+    {
+        QString summary = QStringLiteral("已加载 %1 条").arg(commits.size());
+        if (hasMore) summary += QStringLiteral("（可能还有更多）");
+        const bool applied = currentMode == History && repositoryReady;
+        const QString queryAuthor = applied ? appliedHistoryQuery.author : submittedHistoryAuthor;
+        const QString queryMessage = applied ? appliedHistoryQuery.message : submittedHistoryMessage;
+        const QString author = queryAuthor.isEmpty() ? QStringLiteral("不限") : queryAuthor;
+        const QString message = queryMessage.isEmpty() ? QStringLiteral("不限") : queryMessage;
+        const QString queryLabel = applied ? QStringLiteral("已应用")
+            : (busy ? QStringLiteral("正在查询") : QStringLiteral("尚未加载查询结果"));
+        const QFontMetrics metrics(historyFilterStatus->font());
+        summary += QStringLiteral(" · %1：作者 %2；消息 %3").arg(queryLabel,
+            metrics.elidedText(author, Qt::ElideRight, 140),
+            metrics.elidedText(message, Qt::ElideRight, 140));
+        QString fullText = QStringLiteral("%1：作者 %2；完整提交消息 %3").arg(queryLabel, author, message);
+        if (historyAuthorFilter->text() != submittedHistoryAuthor
+            || historyMessageFilter->text() != submittedHistoryMessage) {
+            summary += QStringLiteral(" · 有未应用筛选");
+            fullText += QStringLiteral("\n输入已更改；应用后才会重新查询。继续加载使用当前已应用条件。");
+        }
+        historyFilterStatus->setText(summary);
+        // The exact applied/requested text remains inspectable even when
+        // the compact summary elides a long value. Escape literal inputs.
+        historyFilterStatus->setToolTip(QStringLiteral("<qt>%1</qt>")
+            .arg(fullText.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br/>"))));
+    }
+
     void updateControls()
     {
         const QString unavailable = QStringLiteral("未检测到 git 可执行文件");
@@ -171,6 +208,12 @@ public:
         changeTypeFilter->setEnabled(available && repositoryReady);
         compareButton->setEnabled(available && repositoryReady && !busy && selectedChangeIndex() >= 0);
         loadMoreButton->setEnabled(available && repositoryReady && !busy && hasMore);
+        // A new explicit submission may supersede an in-flight read.
+        const bool historyFilterEnabled = available && currentMode == History;
+        historyAuthorFilter->setEnabled(historyFilterEnabled);
+        historyMessageFilter->setEnabled(historyFilterEnabled);
+        applyHistoryFiltersButton->setEnabled(historyFilterEnabled);
+        updateHistoryFilterStatus();
         for (QWidget *widget : QList<QWidget *>{mode, refreshButton, compareButton, loadMoreButton})
             widget->setToolTip(available ? QString() : unavailable);
     }
@@ -330,25 +373,39 @@ public:
         updateControls();
     }
 
-    void refresh()
+    void refresh(bool submitHistoryDraft = false)
     {
         started = true;
         available = true; // An explicit refresh also retries unavailable backends.
+        const Mode requestedMode = currentMode;
+        if (requestedMode == History && submitHistoryDraft) {
+            submittedHistoryAuthor = historyAuthorFilter->text();
+            submittedHistoryMessage = historyMessageFilter->text();
+        }
+        const QString requestedAuthor = submittedHistoryAuthor;
+        const QString requestedMessage = submittedHistoryMessage;
         repositoryReady = false;
         hasMore = false;
         populateFiles({});
         { const QSignalBlocker blocker(history); history->clear(); commits.clear(); }
         details->clear();
+        if (requestedMode == History) {
+            description->setText(QStringLiteral("选择提交查看相对第一个父提交的变更；根提交相对空版本。"));
+            leftLabel.clear();
+            rightLabel.clear();
+            loadMoreButton->setText(QStringLiteral("加载更多"));
+            updateHistoryFilterStatus();
+        }
         const QString requestedPath = path->text();
         const QString revisionA = leftRevision->text().trimmed(), revisionB = rightRevision->text().trimmed();
-        const Mode requestedMode = currentMode;
         if (requestedPath.isEmpty()) {
             stop(false);
             setStatus(QStringLiteral("请输入 Git 仓库内的文件或目录路径。"));
             return;
         }
         run(QStringLiteral("正在读取 Git 仓库…"),
-            [requestedPath, requestedMode, revisionA, revisionB](const Backend &backend, RepositoryCache &cache, const std::atomic_bool *cancel) {
+            [requestedPath, requestedMode, revisionA, revisionB, requestedAuthor, requestedMessage]
+            (const Backend &backend, RepositoryCache &cache, const std::atomic_bool *cancel) {
                 WorkResult result;
                 result.error = backend.availability();
                 if (result.error.isError()) return result;
@@ -366,7 +423,10 @@ public:
                     LogQuery query;
                     query.revision = result.repository.head.isEmpty() ? QStringLiteral("HEAD") : result.repository.head;
                     query.path = result.scope.path;
+                    query.author = requestedAuthor;
+                    query.message = requestedMessage;
                     query.limit = PageSize;
+                    result.historyQuery = query;
                     const auto page = backend.log(result.repository, query, cancel);
                     result.error = page.error;
                     result.commits = page.value;
@@ -403,9 +463,12 @@ public:
                 scope = result.scope;
                 repositoryReady = true;
                 if (requestedMode == History) {
+                    appliedHistoryQuery = result.historyQuery;
                     populateHistory(result.commits, false);
                     if (history->topLevelItemCount()) history->setCurrentItem(history->topLevelItem(0));
-                    else setStatus(QStringLiteral("当前路径没有提交记录。"));
+                    else setStatus(appliedHistoryQuery.author.isEmpty() && appliedHistoryQuery.message.isEmpty()
+                        ? QStringLiteral("当前路径没有提交记录。")
+                        : QStringLiteral("当前路径及日志筛选条件没有匹配的提交。"));
                 } else {
                     left = result.left;
                     right = result.right;
@@ -456,9 +519,7 @@ public:
     {
         if (busy || currentMode != History || !repositoryReady || !hasMore) return;
         const Repository repo = repository;
-        LogQuery query;
-        query.revision = repo.head.isEmpty() ? QStringLiteral("HEAD") : repo.head;
-        query.path = scope.path;
+        LogQuery query = appliedHistoryQuery;
         query.skip = commits.size();
         query.limit = PageSize;
         run(QStringLiteral("正在加载更多提交…"),
@@ -573,6 +634,31 @@ public:
         historyPanel = new QWidget(splitter);
         auto *historyLayout = new QVBoxLayout(historyPanel);
         historyLayout->setContentsMargins(0, 0, 0, 0);
+        historyAuthorFilter = new QLineEdit(historyPanel);
+        historyAuthorFilter->setObjectName(QStringLiteral("vcsHistoryAuthorFilter"));
+        historyAuthorFilter->setAccessibleName(QStringLiteral("提交作者筛选"));
+        historyAuthorFilter->setPlaceholderText(QStringLiteral("作者姓名或邮箱"));
+        historyAuthorFilter->setToolTip(QStringLiteral("在 Git 提交作者（姓名或邮箱）中按字面匹配，区分大小写。"));
+        historyAuthorFilter->setClearButtonEnabled(true);
+        historyLayout->addWidget(historyAuthorFilter);
+        auto *historyFilterRow = new QHBoxLayout;
+        historyMessageFilter = new QLineEdit(historyPanel);
+        historyMessageFilter->setObjectName(QStringLiteral("vcsHistoryMessageFilter"));
+        historyMessageFilter->setAccessibleName(QStringLiteral("完整提交消息筛选"));
+        historyMessageFilter->setPlaceholderText(QStringLiteral("完整提交消息包含…"));
+        historyMessageFilter->setToolTip(QStringLiteral("在完整提交消息中按字面匹配，区分大小写。与作者及路径条件同时生效。"));
+        historyMessageFilter->setClearButtonEnabled(true);
+        historyFilterRow->addWidget(historyMessageFilter, 1);
+        applyHistoryFiltersButton = new QPushButton(QStringLiteral("应用筛选"), historyPanel);
+        applyHistoryFiltersButton->setObjectName(QStringLiteral("vcsApplyHistoryFilters"));
+        applyHistoryFiltersButton->setToolTip(QStringLiteral("应用作者与消息条件，重新查询当前路径的提交日志。清空两项后应用可恢复全部。"));
+        historyFilterRow->addWidget(applyHistoryFiltersButton);
+        historyLayout->addLayout(historyFilterRow);
+        historyFilterStatus = new QLabel(historyPanel);
+        historyFilterStatus->setObjectName(QStringLiteral("vcsHistoryFilterStatus"));
+        historyFilterStatus->setTextFormat(Qt::PlainText);
+        historyFilterStatus->setWordWrap(true);
+        historyLayout->addWidget(historyFilterStatus);
         history = new QTreeWidget(historyPanel);
         history->setObjectName(QStringLiteral("vcsCommits"));
         history->setHeaderLabels({QStringLiteral("修订"), QStringLiteral("作者"), QStringLiteral("日期"), QStringLiteral("消息")});
@@ -672,6 +758,15 @@ public:
         QObject::connect(files, &QTreeWidget::itemSelectionChanged, q, [this] { updateControls(); });
         QObject::connect(files, &QTreeWidget::itemDoubleClicked, q, [this] { compare(); });
         QObject::connect(compareButton, &QPushButton::clicked, q, [this] { compare(); });
+        QObject::connect(historyAuthorFilter, &QLineEdit::textChanged, q, [this] { updateHistoryFilterStatus(); });
+        QObject::connect(historyMessageFilter, &QLineEdit::textChanged, q, [this] { updateHistoryFilterStatus(); });
+        const auto submitHistoryFilters = [this] {
+            if (currentMode == History && available)
+                refresh(true); // Reuse the current repository snapshot; global Refresh re-detects it.
+        };
+        QObject::connect(applyHistoryFiltersButton, &QPushButton::clicked, q, submitHistoryFilters);
+        QObject::connect(historyAuthorFilter, &QLineEdit::returnPressed, q, submitHistoryFilters);
+        QObject::connect(historyMessageFilter, &QLineEdit::returnPressed, q, submitHistoryFilters);
         QObject::connect(history, &QTreeWidget::itemSelectionChanged, q, [this] { selectCommit(); });
         QObject::connect(loadMoreButton, &QPushButton::clicked, q, [this] { loadMore(); });
         QObject::connect(history->verticalScrollBar(), &QScrollBar::valueChanged, q, [this](int value) {
@@ -729,7 +824,7 @@ void VcsView::refresh()
     //
     // 只失效当前路径，不整表清空：同一个视图里换过路径之后，别的路径的结论仍然成立。
     d->cache->invalidate(d->path->text());
-    d->refresh();
+    d->refresh(true);
 }
 void VcsView::cancel() { d->stop(true); }
 }
