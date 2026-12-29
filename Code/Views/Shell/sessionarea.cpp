@@ -6,6 +6,7 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPainter>
+#include <QPointer>
 #include <QProxyStyle>
 #include <QStyleOption>
 #include <QTabBar>
@@ -101,22 +102,39 @@ SessionArea::SessionArea(QWidget *parent) : QTabWidget(parent)
     tabBar()->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(tabBar(), &QTabBar::customContextMenuRequested, this, [this](const QPoint &point) {
         const int index = tabBar()->tabAt(point);
-        if (!sessionAt(index)) return;
-        QWidget *selected = widget(index);
+        const QPointer<CompareSession> target(sessionAt(index));
+        if (!target) return;
+        const QPointer<QWidget> selected(widget(index));
         QMenu menu(this);
         QAction *close = menu.addAction(tr("Close"));
         QAction *others = menu.addAction(tr("Close Others"));
         QAction *right = menu.addAction(tr("Close to the Right"));
         QAction *all = menu.addAction(tr("Close All"));
+        // The menu runs its own event loop. A tab may be closed while it is
+        // open; its relative actions then have no valid target.
+        connect(this, &SessionArea::sessionClosing, &menu,
+                [target, close, others, right](CompareSession *closing) {
+            if (closing != target.data()) return;
+            close->setEnabled(false);
+            others->setEnabled(false);
+            right->setEnabled(false);
+        });
         QAction *choice = menu.exec(tabBar()->mapToGlobal(point));
         if (!choice) return;
+        // Recheck even if an action was already activated when its tab closed,
+        // or the old page has been removed but not yet deleted. A new tab at
+        // the same index/title is not the selected session. Close All is an
+        // explicit global action and retains its usual unsaved-change prompts.
+        const int selectedIndex = selected ? indexOf(selected.data()) : -1;
+        if (choice != all && (!target || selectedIndex < 0 || sessionAt(selectedIndex) != target.data()))
+            return;
         QList<QWidget *> pages;
         for (int i = 0; i < count(); ++i) {
             QWidget *page = widget(i);
             if (!m_sessions.contains(page)) continue;
-            if (choice == all || (choice == close && page == selected)
-                || (choice == others && page != selected)
-                || (choice == right && i > indexOf(selected))) pages.append(page);
+            if (choice == all || (choice == close && page == selected.data())
+                || (choice == others && page != selected.data())
+                || (choice == right && i > selectedIndex)) pages.append(page);
         }
         closePages(pages);
     });
