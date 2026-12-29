@@ -1,6 +1,6 @@
 #include <QtTest>
 #include <QFile>
-#include <QFileDialog>
+#include "../Support/savefilepickerdriver.h"
 #include <QClipboard>
 #include <QTemporaryDir>
 #include <QScopedPointer>
@@ -398,28 +398,10 @@ private slots:
         QVERIFY(session.setText(false, QStringLiteral("standalone edit\n")));
         QScopedPointer<QWidget> view(session.createWidget());
         view->show();
-        bool picked = false;
-        QTimer picker;
-        picker.setInterval(10);
-        connect(&picker, &QTimer::timeout, view.data(), [&] {
-            if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
-                picker.stop();
-                dialog->selectFile(target);
-                picked = true;
-                QMetaObject::invokeMethod(dialog, "accept");
-            }
-        });
-        QTimer watchdog;
-        watchdog.setSingleShot(true);
-        connect(&watchdog, &QTimer::timeout, view.data(), [] {
-            if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) dialog->reject();
-        });
-        picker.start(); watchdog.start(10000);
         auto *button = view->findChild<QPushButton *>(QStringLiteral("saveAsRight"));
         QVERIFY(button && button->isEnabled());
-        button->click();
-        picker.stop(); watchdog.stop();
-        QVERIFY(picked);
+        const auto picker = TestSupport::saveNewFileThroughPicker(target, [&] { button->click(); });
+        QVERIFY2(picker.ok(), qPrintable(picker.diagnostic));
         QCOMPARE(readFile(target), QByteArray("standalone edit\n"));
         QCOMPARE(session.rightPath(), target);
         QVERIFY(!session.isDirty());

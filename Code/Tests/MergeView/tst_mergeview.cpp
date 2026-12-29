@@ -4,8 +4,7 @@
 #include <QClipboard>
 #include <QListWidget>
 #include <QFile>
-#include <QFileDialog>
-#include <QTimer>
+#include "../Support/savefilepickerdriver.h"
 #include <QPlainTextEdit>
 #include <QTemporaryDir>
 #include "textmergesession.h"
@@ -282,28 +281,10 @@ void MergeViewTests::standaloneSaveWithEmptyOutputPath()
     auto *view = session.createWidget(&owner);
     QVERIFY(view);
     owner.show();
-    bool picked = false;
-    QTimer picker;
-    picker.setInterval(10);
-    connect(&picker, &QTimer::timeout, &owner, [&] {
-        if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
-            picker.stop();
-            dialog->selectFile(f.output);
-            picked = true;
-            QMetaObject::invokeMethod(dialog, "accept");
-        }
-    });
-    QTimer watchdog;
-    watchdog.setSingleShot(true);
-    connect(&watchdog, &QTimer::timeout, &owner, [] {
-        if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) dialog->reject();
-    });
-    picker.start(); watchdog.start(10000);
     auto *save = view->findChild<QAction *>(QStringLiteral("mergeSave"));
     QVERIFY(save && save->isEnabled());
-    save->trigger();
-    picker.stop(); watchdog.stop();
-    QVERIFY(picked);
+    const auto picker = TestSupport::saveNewFileThroughPicker(f.output, [&] { save->trigger(); });
+    QVERIFY2(picker.ok(), qPrintable(picker.diagnostic));
     QCOMPARE(readFile(f.output), QByteArray("standalone merge\n"));
     QCOMPARE(session.outputPath(), f.output);
     QVERIFY(!session.isDirty());
