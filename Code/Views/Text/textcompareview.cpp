@@ -56,6 +56,38 @@ QString displayLine(QString text)
     text.replace(QChar(0x2029), QChar(0x00b6));
     return text;
 }
+// Whole-word search is deliberately literal, not a regular expression. The
+// adjacent Unicode scalar must not be an identifier constituent: a letter,
+// number, combining mark, or connector punctuation (including underscore).
+bool isWordAt(const QString &line, int position)
+{
+    if (position < 0 || position >= line.size()) return false;
+    const QChar c = line.at(position);
+    uint scalar = c.unicode();
+    if (c.isHighSurrogate() && position + 1 < line.size()
+        && line.at(position + 1).isLowSurrogate()) {
+        scalar = QChar::surrogateToUcs4(c, line.at(position + 1));
+    } else if (c.isLowSurrogate() && position > 0
+               && line.at(position - 1).isHighSurrogate()) {
+        scalar = QChar::surrogateToUcs4(line.at(position - 1), c);
+    }
+    return QChar::isLetterOrNumber(scalar) || QChar::isMark(scalar)
+        || QChar::category(scalar) == QChar::Punctuation_Connector;
+}
+
+bool scalarBoundary(const QString &line, int position)
+{
+    return position <= 0 || position >= line.size()
+        || !(line.at(position - 1).isHighSurrogate() && line.at(position).isLowSurrogate());
+}
+
+bool wholeWordAt(const QString &line, int start, int length)
+{
+    const int end = start + length;
+    return scalarBoundary(line, start) && scalarBoundary(line, end)
+        && !isWordAt(line, start - 1) && !isWordAt(line, end);
+}
+
 // 下拉里第 index 行对应哪一个模式。查到表外（下拉与表脱节）时退到默认模式，
 // 并让调用方拿到它——界面不允许产生一个引擎不认识的空白模式。
 Text::Whitespace whitespaceAt(int index)
@@ -824,10 +856,18 @@ void TextCompareView::save(bool left, bool saveAs)
 
 bool TextCompareView::findText(const QString &text, bool backward, bool caseSensitive)
 {
+    // Keep the existing public API a new substring query.
+    return findTextWithMode(text, backward, caseSensitive, false);
+}
+
+bool TextCompareView::findTextWithMode(const QString &text, bool backward, bool caseSensitive,
+                                       bool wholeWords)
+{
     if (text.isEmpty()) return false;
     const bool firstQuery = !hasSearchText();
     m_searchText = text;
     m_searchCaseSensitive = caseSensitive;
+    m_searchWholeWords = wholeWords;
     if (firstQuery) {
         setUseLocalShortcuts(m_session->usesLocalShortcuts());
         emit searchAvailabilityChanged();
@@ -844,7 +884,7 @@ bool TextCompareView::findText(const QString &text, bool backward, bool caseSens
     const bool spaceCanBeConfused = text.contains(QChar(0x00a0))
         || (m_hasNonbreakingSpace[m_activeSide] && text.contains(QLatin1Char(' ')));
     const auto find = [&](const QTextCursor &from) -> QTextCursor {
-        if (!containsDisplayMarker && !spaceCanBeConfused)
+        if (!wholeWords && !containsDisplayMarker && !spaceCanBeConfused)
             return document->find(text, from, flags);
         // 显示替代符和原文不同，但两者的 UTF-16 偏移相同。
         const bool left = m_activeSide == 0;
@@ -861,9 +901,18 @@ bool TextCompareView::findText(const QString &text, bool backward, bool caseSens
             const auto &line = original.at(source).text;
             const int column = qBound(0, origin - block.position(), int(line.size()));
             const int lastStart = column - text.size();
-            const int found = backward
+            int found = backward
                 ? (lastStart < 0 ? -1 : line.lastIndexOf(text, lastStart, sensitivity))
                 : line.indexOf(text, column, sensitivity);
+            // In whole-word mode, the actual source text defines both the
+            // literal match and its boundaries. Continue within the same
+            // source row after a rejected partial occurrence in either
+            // direction; never pass a negative offset to lastIndexOf.
+            while (wholeWords && found >= 0 && !wholeWordAt(line, found, text.size())) {
+                found = backward
+                    ? (found > 0 ? line.lastIndexOf(text, found - 1, sensitivity) : -1)
+                    : line.indexOf(text, found + 1, sensitivity);
+            }
             if (found < 0) continue;
             QTextCursor result(block);
             result.setPosition(block.position() + found);
@@ -899,7 +948,7 @@ bool TextCompareView::findText(const QString &text, bool backward, bool caseSens
 bool TextCompareView::repeatFind(bool backward)
 {
     if (!hasSearchText() || m_session->state() != CompareSession::State::Open) return false;
-    return findText(m_searchText, backward, m_searchCaseSensitive);
+    return findTextWithMode(m_searchText, backward, m_searchCaseSensitive, m_searchWholeWords);
 }
 
 bool TextCompareView::goToLine(int oneBasedLine, bool left)
@@ -957,6 +1006,12 @@ void TextCompareView::promptFind()
     matchCase->setChecked(m_searchCaseSensitive);
     matchCase->setToolTip(tr("Distinguish uppercase and lowercase letters when finding text."));
     layout->addWidget(matchCase);
+    auto *wholeWords = new QCheckBox(tr("Whole words"), &dialog);
+    wholeWords->setObjectName(QStringLiteral("findWholeWords"));
+    wholeWords->setChecked(m_searchWholeWords);
+    wholeWords->setToolTip(tr("Match complete words or identifiers, not text adjacent to letters, "
+                               "numbers, combining marks or connectors such as underscore."));
+    layout->addWidget(wholeWords);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
     buttons->button(QDialogButtonBox::Ok)->setDefault(true);
     layout->addWidget(buttons);
@@ -964,8 +1019,9 @@ void TextCompareView::promptFind()
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     input->setFocus(Qt::OtherFocusReason);
     input->selectAll();
-    // Only an accepted nonempty query changes the remembered term and mode.
-    if (dialog.exec() == QDialog::Accepted) findText(input->text(), false, matchCase->isChecked());
+    // Only an accepted nonempty query changes the remembered term and modes.
+    if (dialog.exec() == QDialog::Accepted)
+        findTextWithMode(input->text(), false, matchCase->isChecked(), wholeWords->isChecked());
 }
 
 void TextCompareView::promptGoToLine()

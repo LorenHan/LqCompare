@@ -3420,6 +3420,82 @@ private slots:
         QCOMPARE(readFile(otherRight), rightBytes);
     }
 
+    void wholeWordsFindCommandStateIsPerTextView()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto lp=dir.filePath("left.txt"),rp=dir.filePath("right.txt");
+        const auto lp2=dir.filePath("other-left.txt"),rp2=dir.filePath("other-right.txt");
+        const QByteArray lb("left insertion\nfoobar\nfoo\nfoo_bar\nFOO\n");
+        const QByteArray rb("foobar\nfoo\nfoo_bar\nFOO\n");
+        writeFile(lp,lb); writeFile(rp,rb); writeFile(lp2,lb); writeFile(rp2,rb);
+        MainWindow window;
+        window.resize(1300,800); window.show(); window.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&window));
+        auto *area=sessions(window);
+        auto *first=qobject_cast<TextCompareSession *>(window.openComparison("text",lp,rp));
+        QVERIFY(first && area && first->widget());
+        auto *pane=first->widget()->findChild<TextPane *>("rightTextPane");
+        QVERIFY(pane && pane->lineNumbers().contains(-1));
+        QVERIFY(first->goToLine(1,false)); QTRY_VERIFY(pane->hasFocus());
+        const auto row=[](TextPane *p){return p->lineNumbers().value(p->textCursor().blockNumber(),-1);};
+        const auto find=[&](TextPane *p,std::optional<bool> whole,bool accept=true,bool keep=false){
+            return TestSupport::answerFindDialog(QStringLiteral("foo"),accept,[&]{
+                QTest::keySequence(p,QKeySequence::Find);
+            },keep,false,true,whole);
+        };
+        const auto initial=find(pane,true);
+        QVERIFY2(initial.ok(true),qPrintable(initial.diagnostic));
+        // Real global Find on the old app chooses the substring in foobar.
+        QCOMPARE(row(pane),1);
+        QVERIFY(initial.wholeWordsAvailable && !initial.initialWholeWords);
+        TestSupport::settleFindDialogOwner(&window);
+        QVERIFY(QTest::qWaitForWindowActive(&window)); QTRY_VERIFY(pane->hasFocus());
+        auto &commands=CommandRegistry::instance();
+        QVERIFY(commands.find(QStringLiteral("edit.findnext"))->enabled);
+        QTest::keyClick(pane,Qt::Key_F3);
+        QTRY_COMPARE(row(pane),3);
+        QCOMPARE(pane->textCursor().selectedText(),QStringLiteral("FOO"));
+
+        auto *second=qobject_cast<TextCompareSession *>(window.openComparison("text",lp2,rp2));
+        QVERIFY(second && second!=first && second->widget());
+        auto *other=second->widget()->findChild<TextPane *>("rightTextPane");
+        QVERIFY(other && second->goToLine(1,false)); QTRY_VERIFY(other->hasFocus());
+        const auto defaultMode=find(other,std::nullopt);
+        QVERIFY2(defaultMode.ok(true),qPrintable(defaultMode.diagnostic));
+        QVERIFY(defaultMode.wholeWordsAvailable && !defaultMode.initialWholeWords);
+        QCOMPARE(row(other),0); // Independent tab default is still substring.
+        TestSupport::settleFindDialogOwner(&window);
+        QVERIFY(QTest::qWaitForWindowActive(&window)); QTRY_VERIFY(other->hasFocus());
+        QTest::keyClick(other,Qt::Key_F3);
+        QTRY_COMPARE(row(other),1);
+
+        area->setCurrentWidget(first->widget()); pane->setFocus();
+        QTRY_VERIFY(pane->hasFocus());
+        QTest::keyClick(pane,Qt::Key_F3,Qt::ShiftModifier);
+        QTRY_COMPARE(row(pane),1);
+        const auto remembered=find(pane,false,false,true);
+        QVERIFY2(remembered.ok(false),qPrintable(remembered.diagnostic));
+        QVERIFY(remembered.wholeWordsAvailable && remembered.initialWholeWords);
+        TestSupport::settleFindDialogOwner(&window);
+        QVERIFY(QTest::qWaitForWindowActive(&window)); QTRY_VERIFY(pane->hasFocus());
+        QVERIFY(commands.trigger(QStringLiteral("edit.findnext")));
+        QCOMPARE(row(pane),3); // Cancelled edit of mode must not change F3.
+
+        area->setCurrentWidget(second->widget()); other->setFocus();
+        QTRY_VERIFY(other->hasFocus());
+        const auto secondRemembered=find(other,std::nullopt,false,true);
+        QVERIFY2(secondRemembered.ok(false),qPrintable(secondRemembered.diagnostic));
+        QVERIFY(secondRemembered.wholeWordsAvailable && !secondRemembered.initialWholeWords);
+        TestSupport::settleFindDialogOwner(&window);
+        QVERIFY(QTest::qWaitForWindowActive(&window)); QTRY_VERIFY(other->hasFocus());
+        QTest::keyClick(other,Qt::Key_F3);
+        QTRY_COMPARE(row(other),2); // Substring can still select foo_bar.
+        QVERIFY(!first->isDirty() && !second->isDirty());
+        QCOMPARE(readFile(lp),lb); QCOMPARE(readFile(rp),rb);
+        QCOMPARE(readFile(lp2),lb); QCOMPARE(readFile(rp2),rb);
+    }
+
     void mergeRibbonSourceChoicesFollowCurrentBlock_data()
     {
         QTest::addColumn<int>("mode");

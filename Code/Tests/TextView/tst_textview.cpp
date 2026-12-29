@@ -1186,6 +1186,326 @@ private slots:
         QCOMPARE(readFile(rightPath), rightBytes);
     }
 
+    void wholeWordsIdentifierBoundaries_data()
+    {
+        QTest::addColumn<bool>("leftSide");
+        QTest::addColumn<bool>("caseSensitive");
+        QTest::newRow("left-insensitive") << true << false;
+        QTest::newRow("right-insensitive") << false << false;
+        QTest::newRow("left-sensitive") << true << true;
+        QTest::newRow("right-sensitive") << false << true;
+    }
+
+    void wholeWordsIdentifierBoundaries()
+    {
+        QFETCH(bool, leftSide);
+        QFETCH(bool, caseSensitive);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto lp=dir.filePath("left.txt"), rp=dir.filePath("right.txt");
+        const QStringList source{
+            QStringLiteral("foobar _foo foo_bar xfoo foo2"),
+            QStringLiteral("foo\u0301 \u0301foo \U00010400foo foo\U00010400 foo\uff11 foo\u203fbar"),
+            QStringLiteral("prefix (foo) / FOO suffix"),
+            QStringLiteral("foo_bar following"),
+            QStringLiteral(" \u00a0foo; FOO!"),
+            QStringLiteral("tail foo2")
+        };
+        auto peer=source;
+        peer.insert(1,QStringLiteral("peer alignment insertion"));
+        const QByteArray activeBytes=(source.join(QLatin1Char('\n'))+QLatin1Char('\n')).toUtf8();
+        const QByteArray peerBytes=(peer.join(QLatin1Char('\n'))+QLatin1Char('\n')).toUtf8();
+        const QByteArray lb=leftSide?activeBytes:peerBytes, rb=leftSide?peerBytes:activeBytes;
+        writeFile(lp,lb); writeFile(rp,rb);
+        TextCompareSession session(lp,rp);
+        QVERIFY(session.open());
+        session.setReadOnly(true,true);
+        QScopedPointer<QWidget> widget(session.createWidget());
+        widget->resize(1250,700); widget->show(); widget->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        auto *pane=widget->findChild<TextPane *>(leftSide?"leftTextPane":"rightTextPane");
+        QVERIFY(pane && pane->isReadOnly());
+        QVERIFY(pane->lineNumbers().contains(-1));
+        QVERIFY(session.goToLine(1,leftSide));
+        QTRY_VERIFY(pane->hasFocus());
+        const auto line=[&]{return pane->lineNumbers().value(pane->textCursor().blockNumber(),-1);};
+        const auto column=[&]{
+            const int start=pane->textCursor().selectionStart();
+            return start-pane->document()->findBlock(start).position();
+        };
+        const auto findDialog=[&](const QString &text,bool accept,bool sensitive,bool whole,
+                                  bool keepInitial=false,bool initialFocus=false) {
+            return TestSupport::answerFindDialog(text,accept,[&]{
+                QTest::keySequence(pane,QKeySequence::Find);
+            },keepInitial,sensitive,initialFocus,whole);
+        };
+        const quint64 revision=session.dirtyRevision();
+        QSignalSpy comparisons(&session,&TextCompareSession::comparisonChanged);
+        const auto initial=findDialog(QStringLiteral("foo"),true,caseSensitive,true,false,true);
+        QVERIFY2(initial.ok(true),qPrintable(initial.diagnostic));
+        QVERIFY2(initial.inputFocused && initial.logicalInputFocus && initial.inputModalActive,
+                 qPrintable(initial.focusDiagnostic));
+        // On the old implementation actual Ctrl+F finds "foo" in "foobar".
+        // Check the resulting real source selection before checking the new UI.
+        QCOMPARE(line(),2); QCOMPARE(column(),8);
+        QCOMPARE(pane->textCursor().selectedText(),QStringLiteral("foo"));
+        QVERIFY(initial.wholeWordsAvailable && !initial.initialWholeWords);
+        QVERIFY(initial.matchCaseAvailable && !initial.initialMatchCase);
+        TestSupport::settleFindDialogOwner(widget.data());
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        QTRY_VERIFY(pane->hasFocus());
+
+        if (!caseSensitive) {
+            QTest::keyClick(pane,Qt::Key_F3);
+            QTRY_COMPARE(line(),2); QCOMPARE(column(),15);
+            QCOMPARE(pane->textCursor().selectedText(),QStringLiteral("FOO"));
+        }
+        QTest::keyClick(pane,Qt::Key_F3);
+        QTRY_COMPARE(line(),4); QCOMPARE(column(),2);
+        QCOMPARE(pane->textCursor().selectedText(),QStringLiteral("foo"));
+        if (!caseSensitive) {
+            QTest::keyClick(pane,Qt::Key_F3);
+            QTRY_COMPARE(line(),4); QCOMPARE(column(),7);
+            QCOMPARE(pane->textCursor().selectedText(),QStringLiteral("FOO"));
+        }
+        QTest::keyClick(pane,Qt::Key_F3);
+        QTRY_COMPARE(line(),2); QCOMPARE(column(),8);
+        QVERIFY(session.statusText().contains(QStringLiteral("wrapped")));
+        QTest::keyClick(pane,Qt::Key_F3,Qt::ShiftModifier);
+        QTRY_COMPARE(line(),4); QCOMPARE(column(),caseSensitive?2:7);
+        QVERIFY(session.statusText().contains(QStringLiteral("wrapped")));
+
+        const auto selected=pane->textCursor();
+        const auto cancelled=findDialog(QStringLiteral("other"),false,!caseSensitive,false);
+        QVERIFY2(cancelled.ok(false),qPrintable(cancelled.diagnostic));
+        QVERIFY(cancelled.initialWholeWords && cancelled.wholeWordsAvailable);
+        QCOMPARE(cancelled.initialMatchCase,caseSensitive);
+        QCOMPARE(pane->textCursor().position(),selected.position());
+        QCOMPARE(pane->textCursor().anchor(),selected.anchor());
+        TestSupport::settleFindDialogOwner(widget.data());
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        QTRY_VERIFY(pane->hasFocus());
+        QTest::keyClick(pane,Qt::Key_F3);
+        QTRY_COMPARE(line(),2); QCOMPARE(column(),8);
+
+        const auto empty=findDialog(QString(),true,!caseSensitive,false);
+        QVERIFY2(empty.ok(true),qPrintable(empty.diagnostic));
+        QVERIFY(empty.initialWholeWords);
+        QCOMPARE(empty.initialMatchCase,caseSensitive);
+        TestSupport::settleFindDialogOwner(widget.data());
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        QTRY_VERIFY(pane->hasFocus());
+        QTest::keyClick(pane,Qt::Key_F3);
+        QTRY_COMPARE(line(),caseSensitive?4:2); QCOMPARE(column(),caseSensitive?2:15);
+
+        // "oob" exists as a substring inside foobar but has no whole word
+        // match. An accepted miss, and F3 repeating it, retain the actual
+        // selection/caret and current difference instead of jumping.
+        const auto beforeMiss=pane->textCursor();
+        const int difference=session.currentDifference();
+        const auto miss=findDialog(QStringLiteral("oob"),true,caseSensitive,true);
+        QVERIFY2(miss.ok(true),qPrintable(miss.diagnostic));
+        QVERIFY(miss.initialWholeWords);
+        QVERIFY(session.statusText().contains(QStringLiteral("not found")));
+        QCOMPARE(pane->textCursor().anchor(),beforeMiss.anchor());
+        QCOMPARE(pane->textCursor().position(),beforeMiss.position());
+        QCOMPARE(session.currentDifference(),difference);
+        TestSupport::settleFindDialogOwner(widget.data());
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        QTRY_VERIFY(pane->hasFocus());
+        QTest::keyClick(pane,Qt::Key_F3);
+        QTRY_VERIFY(session.statusText().contains(QStringLiteral("not found")));
+        QCOMPARE(pane->textCursor().anchor(),beforeMiss.anchor());
+        QCOMPARE(pane->textCursor().position(),beforeMiss.position());
+        QCOMPARE(session.currentDifference(),difference);
+
+        // The existing three-argument public API retains substring semantics,
+        // even after a whole-word query was remembered by the dialog.
+        QVERIFY(session.goToLine(1,leftSide));
+        QVERIFY(session.findText(QStringLiteral("foo"),false,caseSensitive));
+        QCOMPARE(line(),0); QCOMPARE(column(),0);
+        const auto direct=findDialog(QString(),false,caseSensitive,false,true);
+        QVERIFY2(direct.ok(false),qPrintable(direct.diagnostic));
+        QVERIFY(direct.wholeWordsAvailable && !direct.initialWholeWords);
+        QCOMPARE(session.dirtyRevision(),revision); QCOMPARE(comparisons.count(),0);
+        QVERIFY(!session.isDirty());
+        QCOMPARE(readFile(lp),lb); QCOMPARE(readFile(rp),rb);
+    }
+
+    void wholeWordsChineseText_data()
+    {
+        QTest::addColumn<bool>("leftSide");
+        QTest::newRow("left") << true;
+        QTest::newRow("right") << false;
+    }
+
+    void wholeWordsChineseText()
+    {
+        QFETCH(bool,leftSide);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto lp=dir.filePath("left.txt"),rp=dir.filePath("right.txt");
+        const QStringList lines{
+            QStringLiteral("前测试 测试值"),
+            QStringLiteral("\U00010400测试 测试\u0301"),
+            QStringLiteral("【测试】"),
+            QStringLiteral("测试_码"),
+            QStringLiteral("空格\u00a0测试!"),
+            QStringLiteral("结束")
+        };
+        auto other=lines;
+        other.insert(1,QStringLiteral("仅另一侧插入"));
+        const QByteArray source=(lines.join(QLatin1Char('\n'))+QLatin1Char('\n')).toUtf8();
+        const QByteArray peer=(other.join(QLatin1Char('\n'))+QLatin1Char('\n')).toUtf8();
+        const QByteArray lb=leftSide?source:peer,rb=leftSide?peer:source;
+        writeFile(lp,lb); writeFile(rp,rb);
+        TextCompareSession session(lp,rp); QVERIFY(session.open());
+        QScopedPointer<QWidget> widget(session.createWidget());
+        widget->resize(1250,700); widget->show(); widget->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        auto *pane=widget->findChild<TextPane *>(leftSide?"leftTextPane":"rightTextPane");
+        QVERIFY(pane && pane->lineNumbers().contains(-1));
+        QVERIFY(session.goToLine(1,leftSide)); QTRY_VERIFY(pane->hasFocus());
+        const auto row=[&]{return pane->lineNumbers().value(pane->textCursor().blockNumber(),-1);};
+        const auto col=[&]{const int start=pane->textCursor().selectionStart();
+            return start-pane->document()->findBlock(start).position();};
+        const auto result=TestSupport::answerFindDialog(QStringLiteral("测试"),true,[&]{
+            QTest::keySequence(pane,QKeySequence::Find);
+        },false,false,true,true);
+        QVERIFY2(result.ok(true),qPrintable(result.diagnostic));
+        QCOMPARE(row(),2); QCOMPARE(col(),1);
+        QCOMPARE(pane->textCursor().selectedText(),QStringLiteral("测试"));
+        QVERIFY(result.wholeWordsAvailable&&!result.initialWholeWords);
+        TestSupport::settleFindDialogOwner(widget.data());
+        QVERIFY(QTest::qWaitForWindowActive(widget.data())); QTRY_VERIFY(pane->hasFocus());
+        QTest::keyClick(pane,Qt::Key_F3);
+        QTRY_COMPARE(row(),4); QCOMPARE(col(),3);
+        QTest::keyClick(pane,Qt::Key_F3);
+        QTRY_COMPARE(row(),2); QCOMPARE(col(),1);
+        QTest::keyClick(pane,Qt::Key_F3,Qt::ShiftModifier);
+        QTRY_COMPARE(row(),4); QCOMPARE(col(),3);
+        QVERIFY(!session.isDirty());
+        QCOMPARE(readFile(lp),lb); QCOMPARE(readFile(rp),rb);
+    }
+
+    void wholeWordsUsesOriginalLineSeparators_data()
+    {
+        QTest::addColumn<bool>("paragraph");
+        QTest::addColumn<bool>("leftSide");
+        QTest::newRow("line-separator-left") << false << true;
+        QTest::newRow("paragraph-separator-right") << true << false;
+    }
+
+    void wholeWordsUsesOriginalLineSeparators()
+    {
+        QFETCH(bool,paragraph); QFETCH(bool,leftSide);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto lp=dir.filePath("left.txt"),rp=dir.filePath("right.txt");
+        const QString raw=QStringLiteral("foo")+QChar(paragraph?0x2029:0x2028)+QStringLiteral("bar");
+        const QString literal=QStringLiteral("foo")+QChar(paragraph?0x00b6:0x21b5)+QStringLiteral("bar");
+        const QStringList lines{QStringLiteral("x")+raw,literal,
+            QStringLiteral(" ")+raw+QStringLiteral(" "),raw+QStringLiteral("_"),
+            QStringLiteral("x ")+raw+QStringLiteral("!")};
+        auto other=lines;
+        other.insert(1,QStringLiteral("peer alignment insertion"));
+        const QByteArray source=(lines.join(QLatin1Char('\n'))+QLatin1Char('\n')).toUtf8();
+        const QByteArray peer=(other.join(QLatin1Char('\n'))+QLatin1Char('\n')).toUtf8();
+        const QByteArray lb=leftSide?source:peer,rb=leftSide?peer:source;
+        writeFile(lp,lb); writeFile(rp,rb);
+        TextCompareSession session(lp,rp); QVERIFY(session.open());
+        session.setReadOnly(true,true);
+        QScopedPointer<QWidget> widget(session.createWidget());
+        widget->resize(1250,700); widget->show(); widget->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        auto *pane=widget->findChild<TextPane *>(leftSide?"leftTextPane":"rightTextPane");
+        QVERIFY(pane && pane->lineNumbers().contains(-1));
+        QVERIFY(session.goToLine(1,leftSide)); QTRY_VERIFY(pane->hasFocus());
+        const auto row=[&]{return pane->lineNumbers().value(pane->textCursor().blockNumber(),-1);};
+        const auto col=[&]{const int start=pane->textCursor().selectionStart();
+            return start-pane->document()->findBlock(start).position();};
+        const auto find=[&](const QString &text,bool accept=true,bool keepInitial=false){
+            return TestSupport::answerFindDialog(text,accept,[&]{
+                QTest::keySequence(pane,QKeySequence::Find);
+            },keepInitial,true,false,true);
+        };
+        const auto initial=find(raw);
+        QVERIFY2(initial.ok(true),qPrintable(initial.diagnostic));
+        QCOMPARE(row(),2); QCOMPARE(col(),1);
+        QVERIFY(initial.wholeWordsAvailable && !initial.initialWholeWords);
+        TestSupport::settleFindDialogOwner(widget.data());
+        QVERIFY(QTest::qWaitForWindowActive(widget.data())); QTRY_VERIFY(pane->hasFocus());
+        auto *clipboard=QApplication::clipboard();
+        struct ClipboardRestore { QClipboard *cb; QString original; ~ClipboardRestore(){ cb->setText(original); } };
+        const ClipboardRestore restore{clipboard,clipboard->text()};
+        clipboard->setText(QStringLiteral("raw-word-copy-sentinel"));
+        QTest::keySequence(pane,QKeySequence::Copy);
+        QCOMPARE(clipboard->text(),raw);
+        QTest::keyClick(pane,Qt::Key_F3);
+        QTRY_COMPARE(row(),4); QCOMPARE(col(),2);
+        QTest::keyClick(pane,Qt::Key_F3,Qt::ShiftModifier);
+        QTRY_COMPARE(row(),2); QCOMPARE(col(),1);
+        const auto before=pane->textCursor();
+        const auto prefilled=find(QString(),false,true);
+        QVERIFY2(prefilled.ok(false),qPrintable(prefilled.diagnostic));
+        QVERIFY(prefilled.initialWholeWords);
+        QCOMPARE(prefilled.initialText,raw);
+        QCOMPARE(pane->textCursor().anchor(),before.anchor());
+        QCOMPARE(pane->textCursor().position(),before.position());
+        TestSupport::settleFindDialogOwner(widget.data());
+        QVERIFY(QTest::qWaitForWindowActive(widget.data())); QTRY_VERIFY(pane->hasFocus());
+
+        // Searching the literal visible marker is a different raw query,
+        // although the aligned source view paints both using the same symbol.
+        QVERIFY(session.goToLine(1,leftSide));
+        const auto marker=find(literal);
+        QVERIFY2(marker.ok(true),qPrintable(marker.diagnostic));
+        QCOMPARE(row(),1); QCOMPARE(col(),0);
+        TestSupport::settleFindDialogOwner(widget.data());
+        QVERIFY(QTest::qWaitForWindowActive(widget.data())); QTRY_VERIFY(pane->hasFocus());
+        clipboard->setText(QStringLiteral("literal-word-copy-sentinel"));
+        QTest::keySequence(pane,QKeySequence::Copy);
+        QCOMPARE(clipboard->text(),literal);
+        QTest::keyClick(pane,Qt::Key_F3);
+        QTRY_COMPARE(row(),1); QCOMPARE(col(),0);
+        QVERIFY(session.statusText().contains(QStringLiteral("wrapped")));
+        QVERIFY(!session.isDirty());
+        QCOMPARE(readFile(lp),lb); QCOMPARE(readFile(rp),rb);
+    }
+
+    void wholeWordsDefaultKeepsSubstringNavigation()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto lp=dir.filePath("left.txt"),rp=dir.filePath("right.txt");
+        const QByteArray lb("foobar\nfoo\nfoo_bar\n"),rb("foobar\nfoo\nfoo_bar\nend\n");
+        writeFile(lp,lb); writeFile(rp,rb);
+        TextCompareSession session(lp,rp); QVERIFY(session.open());
+        QScopedPointer<QWidget> widget(session.createWidget());
+        widget->resize(1250,700); widget->show(); widget->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        auto *pane=widget->findChild<TextPane *>("leftTextPane");
+        QVERIFY(pane && session.goToLine(1,true)); QTRY_VERIFY(pane->hasFocus());
+        const auto line=[&]{return pane->lineNumbers().value(pane->textCursor().blockNumber(),-1);};
+        // No request to enable whole words: legacy and new UI both perform
+        // the original substring search from the starting source line.
+        const auto result=TestSupport::answerFindDialog(QStringLiteral("foo"),true,[&]{
+            QTest::keySequence(pane,QKeySequence::Find);
+        },false,false,true);
+        QVERIFY2(result.ok(true),qPrintable(result.diagnostic));
+        QVERIFY(!result.initialWholeWords);
+        QCOMPARE(line(),0);
+        TestSupport::settleFindDialogOwner(widget.data());
+        QVERIFY(QTest::qWaitForWindowActive(widget.data())); QTRY_VERIFY(pane->hasFocus());
+        QTest::keyClick(pane,Qt::Key_F3);
+        QTRY_COMPARE(line(),1);
+        QVERIFY(session.goToLine(1,true));
+        QVERIFY(session.findText(QStringLiteral("foo"),false,false));
+        QCOMPARE(line(),0);
+        QVERIFY(!session.isDirty());
+        QCOMPARE(readFile(lp),lb); QCOMPARE(readFile(rp),rb);
+    }
+
     void repeatFindRetainsCaseModeAndMissPreservesSelection()
     {
         QTemporaryDir directory;

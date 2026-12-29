@@ -76,6 +76,7 @@ public:
 signals:
     void searchAvailabilityChanged();
 private:
+    bool findTextWithMode(const QString &text, bool backward, bool caseSensitive, bool wholeWords);
     void refresh();
     void refreshActions();
     void syncHorizontalScroll(int source);
@@ -124,6 +125,7 @@ private:
     bool m_hasNonbreakingSpace[2] = {};
     QString m_searchText;
     bool m_searchCaseSensitive = false;
+    bool m_searchWholeWords = false;
     QVector<QShortcut *> m_shortcuts;
     QVector<QShortcut *> m_repeatShortcuts;
 };

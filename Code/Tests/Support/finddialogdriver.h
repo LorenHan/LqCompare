@@ -19,6 +19,8 @@ struct FindDialogResult {
     bool accepted = false;
     bool matchCaseAvailable = false;
     bool initialMatchCase = false;
+    bool wholeWordsAvailable = false;
+    bool initialWholeWords = false;
     bool inputFocused = false;
     bool logicalInputFocus = false;
     bool inputModalActive = false;
@@ -35,7 +37,8 @@ struct FindDialogResult {
 // Observe its result, rather than assuming that attempting a click accepted it.
 template<typename Trigger>
 FindDialogResult answerFindDialog(const QString &text, bool accept, Trigger trigger, bool keepInitialText = false,
-                                  std::optional<bool> caseSensitive = std::nullopt, bool requireInitialFocus = false)
+                                  std::optional<bool> caseSensitive = std::nullopt, bool requireInitialFocus = false,
+                                  std::optional<bool> wholeWords = std::nullopt)
 {
     FindDialogResult result;
     QPointer<QDialog> input;
@@ -61,6 +64,7 @@ FindDialogResult answerFindDialog(const QString &text, bool accept, Trigger trig
         }
         if (result.clicked) return;
         auto *matchCase = modal->findChild<QCheckBox *>(QStringLiteral("findMatchCase"));
+        auto *whole = modal->findChild<QCheckBox *>(QStringLiteral("findWholeWords"));
         const auto textValue = [&] { return legacy ? legacy->textValue() : editor->text(); };
         if (!input) {
             input = modal;
@@ -102,18 +106,25 @@ FindDialogResult answerFindDialog(const QString &text, bool accept, Trigger trig
             result.initialText = textValue();
             result.matchCaseAvailable = matchCase && matchCase->isVisible() && matchCase->isEnabled();
             result.initialMatchCase = matchCase && matchCase->isChecked();
+            result.wholeWordsAvailable = whole && whole->isVisible() && whole->isEnabled();
+            result.initialWholeWords = whole && whole->isChecked();
             if (!keepInitialText) {
                 if (legacy) legacy->setTextValue(text);
                 else editor->setText(text);
             }
             if (caseSensitive && result.matchCaseAvailable && matchCase->isChecked() != *caseSensitive)
                 matchCase->click();
+            // Older dialogs are deliberately answered as well; their absent
+            // Whole words control and substring selection are testable reds.
+            if (wholeWords && result.wholeWordsAvailable && whole->isChecked() != *wholeWords)
+                whole->click();
         }
         auto *box = modal->findChild<QDialogButtonBox *>();
         auto *button = box ? box->button(accept ? QDialogButtonBox::Ok : QDialogButtonBox::Cancel) : nullptr;
         if (!button || !button->isVisible() || !button->isEnabled()
             || textValue() != (keepInitialText ? result.initialText : text)
-            || (caseSensitive && result.matchCaseAvailable && matchCase->isChecked() != *caseSensitive))
+            || (caseSensitive && result.matchCaseAvailable && matchCase->isChecked() != *caseSensitive)
+            || (wholeWords && result.wholeWordsAvailable && whole->isChecked() != *wholeWords))
             return;
         result.clicked = true;
         button->click();
