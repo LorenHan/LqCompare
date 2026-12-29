@@ -249,7 +249,9 @@ HexCompareView::HexCompareView(HexCompareSession *session, QWidget *parent) : QW
     query->lineEdit()->setPlaceholderText(tr("Text or hex pairs, e.g. 48 65 6C 6C 6F"));
     searchRow->addWidget(query, 1);
     auto *side = new QComboBox(this); side->setObjectName(QStringLiteral("hexSearchSide"));
-    side->addItems({tr("Left"), tr("Right")}); searchRow->addWidget(side);
+    side->addItems({tr("Left"), tr("Right")});
+    side->setCurrentIndex(session->searchLeftSide() ? 0 : 1);
+    searchRow->addWidget(side);
     auto *findPrevious = new QPushButton(tr("Find previous"), this);
     auto *findNext = new QPushButton(tr("Find next"), this);
     auto *cancel = new QPushButton(tr("Cancel search"), this); cancel->setEnabled(false);
@@ -273,6 +275,10 @@ HexCompareView::HexCompareView(HexCompareSession *session, QWidget *parent) : QW
     searchStatus->setWordWrap(true); layout->addWidget(searchStatus);
     query->setToolTip(tr("Text is encoded as UTF-8. Case-insensitive matching folds ASCII A-Z only. Whole-word boundaries use ASCII letters, digits and underscore. Hex mode requires exact byte pairs; wildcards are not supported."));
     connect(side, QOverload<int>::of(&QComboBox::currentIndexChanged), session, [session](int index) { session->setSearchLeftSide(index == 0); });
+    connect(session, &HexCompareSession::searchLeftSideChanged, side, [side](bool left) {
+        const QSignalBlocker blocker(side);
+        side->setCurrentIndex(left ? 0 : 1);
+    });
     connect(searchKind, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [matchCase, wholeWord](int index) {
         matchCase->setEnabled(index == 0); wholeWord->setEnabled(index == 0);
     });

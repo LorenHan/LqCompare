@@ -9,6 +9,7 @@
 #include <QLineEdit>
 #include <QPushButton>
 #include <QRandomGenerator>
+#include <QScrollBar>
 #include <QTemporaryDir>
 #include <QTimer>
 #include <algorithm>
@@ -425,6 +426,128 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(session.currentOffset(), qint64(1), 1500);
         QCOMPARE(session.searchResult().state, SearchState::Found);
         QVERIFY(!session.searchResult().wrapped);
+    }
+
+    void searchSideFollowsSessionSelection()
+    {
+        Fixture fixture(QByteArray("xHIT"), QByteArray("xxHIT"));
+        HexCompareSession session(fixture.left, fixture.right);
+        QVERIFY(session.open());
+        session.setSearchLeftSide(false);
+        QScopedPointer<QWidget> view(session.createWidget());
+        auto *side = view->findChild<QComboBox *>(QStringLiteral("hexSearchSide"));
+        QVERIFY(side);
+        QCOMPARE(side->currentIndex(), 1);
+        const qint64 offset = session.currentOffset();
+        session.setSearchLeftSide(true);
+        QCOMPARE(side->currentIndex(), 0);
+        side->setCurrentIndex(1);
+        QVERIFY(!session.searchLeftSide());
+        QCOMPARE(session.currentOffset(), offset);
+        QVERIFY(!session.isSearching());
+        QVERIFY(!session.isDirty());
+        QVERIFY(!session.canSave());
+    }
+
+    void searchSideFollowsSuccessfulSearchOptions()
+    {
+        Fixture fixture(QByteArray("xHIT"), QByteArray("xxHIT"));
+        HexCompareSession session(fixture.left, fixture.right);
+        QVERIFY(session.open());
+        QScopedPointer<QWidget> view(session.createWidget());
+        auto *side = view->findChild<QComboBox *>(QStringLiteral("hexSearchSide"));
+        QVERIFY(side);
+        SearchPattern pattern;
+        QString error;
+        QVERIFY(textPattern(QStringLiteral("HIT"), true, false, &pattern, &error));
+        SearchOptions options;
+        options.left = false;
+        QVERIFY2(session.startSearch(pattern, options, &error), qPrintable(error));
+        QVERIFY(!session.searchLeftSide());
+        QCOMPARE(side->currentIndex(), 1);
+        QTRY_COMPARE(session.searchResult().state, SearchState::Found);
+        QCOMPARE(session.currentOffset(), qint64(2));
+        QVERIFY(session.isSearchMatch(false, 2));
+        QVERIFY(!session.isSearchMatch(true, 2));
+        options.left = true;
+        QVERIFY(!session.startSearch(SearchPattern{}, options, &error));
+        QVERIFY(!session.searchLeftSide());
+        QCOMPARE(side->currentIndex(), 1);
+        QCOMPARE(session.currentOffset(), qint64(2));
+        QVERIFY(session.isSearchMatch(false, 2));
+        QVERIFY(!session.isDirty());
+    }
+
+    void paneSearchSideFollowsMouseForButtonsAndRepeat_data()
+    {
+        QTest::addColumn<bool>("left");
+        QTest::newRow("left") << true;
+        QTest::newRow("right") << false;
+    }
+
+    void paneSearchSideFollowsMouseForButtonsAndRepeat()
+    {
+        QFETCH(bool, left);
+        QByteArray a(64, 'x'), b(64, 'x');
+        for (int offset : {2, 10, 26}) a.replace(offset, 3, "HIT");
+        for (int offset : {5, 16, 30}) b.replace(offset, 3, "HIT");
+        Fixture fixture(a, b);
+        HexCompareSession session(fixture.left, fixture.right);
+        QVERIFY(session.open());
+        QScopedPointer<QWidget> view(session.createWidget());
+        view->resize(1400, 650);
+        view->show();
+        view->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(view.data()));
+        auto *side = view->findChild<QComboBox *>(QStringLiteral("hexSearchSide"));
+        auto *query = view->findChild<QComboBox *>(QStringLiteral("hexSearchQuery"));
+        auto *next = view->findChild<QPushButton *>(QStringLiteral("hexFindNext"));
+        auto *previous = view->findChild<QPushButton *>(QStringLiteral("hexFindPrevious"));
+        auto *pane = view->findChild<QAbstractScrollArea *>(left ? QStringLiteral("hexLeftPane") : QStringLiteral("hexRightPane"));
+        QVERIFY(side && query && next && previous && pane);
+        side->setCurrentIndex(left ? 1 : 0);
+        query->setEditText(QStringLiteral("HIT"));
+        QTest::mouseClick(next, Qt::LeftButton);
+        QTRY_COMPARE(session.currentOffset(), qint64(left ? 5 : 2));
+        QCOMPARE(session.searchResult().state, SearchState::Found);
+        QVERIFY(session.isSearchMatch(!left, session.currentOffset()));
+
+        // Click the actual byte cell at offset zero in the opposite pane.
+        pane->horizontalScrollBar()->setValue(0);
+        pane->verticalScrollBar()->setValue(0);
+        const int cw = qMax(1, pane->fontMetrics().horizontalAdvance(QLatin1Char('0')));
+        const QPoint firstByte(11 * cw + cw / 2, (pane->fontMetrics().height() + 6) / 2);
+        QVERIFY(pane->viewport()->rect().contains(firstByte));
+        QTest::mouseClick(pane->viewport(), Qt::LeftButton, Qt::NoModifier, firstByte);
+        QCOMPARE(session.currentOffset(), qint64(0));
+        QCOMPARE(session.searchLeftSide(), left);
+        QCOMPARE(side->currentIndex(), left ? 0 : 1);
+        QVERIFY(!session.isSearching());
+        QVERIFY(session.isSearchMatch(!left, left ? 5 : 2));
+
+        // The F3 shortcut and toolbar search must use the same visible side.
+        const qint64 first = left ? 2 : 5;
+        const qint64 second = left ? 10 : 16;
+        QTest::keyClick(pane, Qt::Key_F3);
+        QTRY_COMPARE(session.currentOffset(), first);
+        QVERIFY(session.isSearchMatch(left, first));
+        QTest::keyClick(pane, Qt::Key_Right);
+        QCOMPARE(session.currentOffset(), first + 1);
+        QTest::mouseClick(next, Qt::LeftButton);
+        QTRY_COMPARE(session.currentOffset(), second);
+        QVERIFY(session.isSearchMatch(left, second));
+        QVERIFY(!session.isSearchMatch(!left, second));
+        QTest::mouseClick(previous, Qt::LeftButton);
+        QTRY_COMPARE(session.currentOffset(), first);
+        QVERIFY(session.isSearchMatch(left, first));
+        QCOMPARE(side->currentIndex(), left ? 0 : 1);
+        QVERIFY(!session.isDirty());
+        QVERIFY(!session.canSave());
+        QFile savedLeft(fixture.left), savedRight(fixture.right);
+        QVERIFY(savedLeft.open(QIODevice::ReadOnly));
+        QVERIFY(savedRight.open(QIODevice::ReadOnly));
+        QCOMPARE(savedLeft.readAll(), a);
+        QCOMPARE(savedRight.readAll(), b);
     }
 
     void randomizedMatchesIndependentOracle()

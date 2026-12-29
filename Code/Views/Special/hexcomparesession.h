@@ -29,7 +29,7 @@ public:
     bool isSearching() const { return m_searchCursor && m_searchResult.state == Hex::SearchState::Running; }
     const Hex::SearchResult &searchResult() const { return m_searchResult; }
     bool searchLeftSide() const { return m_searchOptions.left; }
-    void setSearchLeftSide(bool left) { m_searchOptions.left = left; }
+    void setSearchLeftSide(bool left);
     bool isSearchMatch(bool left, qint64 offset) const;
 public slots:
     void findText();
@@ -51,6 +51,7 @@ signals:
     void bytesPerRowChanged(int bytes);
     void findRequested();
     void searchChanged();
+    void searchLeftSideChanged(bool left);
 protected:
     QWidget *createView(QWidget *parent) override;
     bool doOpen(QString *error) override;

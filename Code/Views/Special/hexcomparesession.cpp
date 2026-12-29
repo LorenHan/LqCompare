@@ -114,6 +114,12 @@ void HexCompareSession::firstByte() { jumpToOffset(qint64(0)); }
 void HexCompareSession::lastByte() { jumpToOffset(m_comparison.extent() - 1); }
 void HexCompareSession::previousByte() { jumpToOffset(m_offset - 1); }
 void HexCompareSession::nextByte() { jumpToOffset(m_offset + 1); }
+void HexCompareSession::setSearchLeftSide(bool left)
+{
+    if (m_searchOptions.left == left) return;
+    m_searchOptions.left = left;
+    emit searchLeftSideChanged(left);
+}
 bool HexCompareSession::startSearch(const Hex::SearchPattern &pattern, const Hex::SearchOptions &options, QString *error)
 {
     if (state() != State::Open || !m_comparison.isLoaded())
@@ -122,12 +128,14 @@ bool HexCompareSession::startSearch(const Hex::SearchPattern &pattern, const Hex
     if (!next->start(&m_comparison, pattern, options, error)) return false;
     cancelSearch();
     m_searchPattern = pattern;
+    const bool sideChanged = m_searchOptions.left != options.left;
     m_searchOptions = options;
     m_matchLeft = options.left;
     m_hasSearch = true;
     m_searchCursor = std::move(next);
     m_searchResult = m_searchCursor->result();
     m_searchTimer.start();
+    if (sideChanged) emit searchLeftSideChanged(m_searchOptions.left);
     setStatusText(tr("Searching %1 snapshot… Cancel is available.").arg(options.left ? tr("left") : tr("right")));
     emit searchChanged();
     return true;
