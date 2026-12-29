@@ -7,6 +7,7 @@
 #include <QTemporaryDir>
 #include <QScopedPointer>
 #include <QScrollBar>
+#include <QStyleOptionSlider>
 #include <QCheckBox>
 #include <QDialog>
 #include <QInputDialog>
@@ -70,6 +71,56 @@ int rowHeightOf(const QPlainTextEdit *pane, int blockNumber)
 {
     const QTextBlock block = pane->document()->findBlockByNumber(blockNumber);
     return qRound(pane->document()->documentLayout()->blockBoundingRect(block).height());
+}
+// Exercise the actual style-provided scrollbar track/line controls rather than
+// sending text-movement keys to a QPlainTextEdit's internal scrollbar.
+bool mouseScrollStep(QScrollBar *bar, bool towardMaximum)
+{
+    if (!bar || !bar->isVisible() || bar->minimum() == bar->maximum()) return false;
+    const int before = bar->value();
+    if (towardMaximum ? before >= bar->maximum() : before <= bar->minimum()) return false;
+    QStyleOptionSlider option;
+    option.initFrom(bar);
+    option.orientation = bar->orientation();
+    option.minimum = bar->minimum();
+    option.maximum = bar->maximum();
+    option.sliderPosition = bar->sliderPosition();
+    option.sliderValue = before;
+    option.singleStep = bar->singleStep();
+    option.pageStep = bar->pageStep();
+    option.upsideDown = bar->invertedAppearance();
+    auto control = towardMaximum ? QStyle::SC_ScrollBarAddPage : QStyle::SC_ScrollBarSubPage;
+    QRect target = bar->style()->subControlRect(QStyle::CC_ScrollBar, &option, control, bar);
+    if (target.isEmpty() && bar->singleStep() > 0) {
+        control = towardMaximum ? QStyle::SC_ScrollBarAddLine : QStyle::SC_ScrollBarSubLine;
+        target = bar->style()->subControlRect(QStyle::CC_ScrollBar, &option, control, bar);
+    }
+    const QPoint pos = target.center();
+    if (target.isEmpty() || !bar->rect().contains(pos) ||
+        bar->style()->hitTestComplexControl(QStyle::CC_ScrollBar, &option, pos, bar) != control) {
+        qWarning() << "scroll gesture has no actual track/line target" << bar->orientation()
+                   << "value" << before << "range" << bar->minimum() << bar->maximum()
+                   << "target" << target << "bar" << bar->rect()
+                   << "page/line steps" << bar->pageStep() << bar->singleStep();
+        return false;
+    }
+    QTest::mouseClick(bar, Qt::LeftButton, Qt::NoModifier, pos);
+    QCoreApplication::processEvents();
+    qInfo() << "actual scrollbar gesture" << bar->orientation() << "toward max" << towardMaximum
+            << "value" << before << "->" << bar->value() << "maximum" << bar->maximum()
+            << "target" << target;
+    return towardMaximum ? bar->value() > before : bar->value() < before;
+}
+
+bool mouseScrollToEdge(QScrollBar *bar, bool towardMaximum)
+{
+    const int target = towardMaximum ? bar->maximum() : bar->minimum();
+    for (int i = 0; i < 100 && bar->value() != target; ++i) {
+        // These are deliberate consecutive user scroll actions, not retries:
+        // any non-moving gesture fails immediately.
+        if (!mouseScrollStep(bar, towardMaximum)) return false;
+    }
+    return bar->value() == target;
 }
 }
 class TextViewTests : public QObject {
@@ -1354,6 +1405,342 @@ private slots:
         QCOMPARE(left->textCursor().position(), oldPosition);
         QCOMPARE(left->textCursor().selectedText(), QStringLiteral("anchor two"));
         QCOMPARE(session.currentDifference(), oldDifference);
+    }
+
+    void horizontalScrollLinkUsesActivePaneAndRealScrollbars_data()
+    {
+        QTest::addColumn<bool>("leftActive");
+        QTest::newRow("left-active") << true;
+        QTest::newRow("right-active") << false;
+    }
+
+    void horizontalScrollLinkUsesActivePaneAndRealScrollbars()
+    {
+        QFETCH(bool, leftActive);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto lp = directory.filePath("left.txt"), rp = directory.filePath("right.txt");
+        const QString prefix = QStringLiteral("\t A\u00a0B\u2028C ");
+        QStringList leftRows, rightRows;
+        for (int i = 0; i < 80; ++i) {
+            const QString row = prefix + QString::number(i) + QString(220, QLatin1Char('x'));
+            leftRows.append(row);
+            rightRows.append(i == 35 ? row + QStringLiteral(" changed") : row);
+        }
+        const QByteArray lb = (leftRows.join(QLatin1Char('\n')) + QLatin1Char('\n')).toUtf8();
+        const QByteArray rb = (rightRows.join(QLatin1Char('\n')) + QLatin1Char('\n')).toUtf8();
+        writeFile(lp, lb); writeFile(rp, rb);
+        TextCompareSession session(lp, rp);
+        QVERIFY(session.open());
+        QScopedPointer<QWidget> widget(session.createWidget());
+        widget->resize(1280, 680);
+        widget->show(); widget->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        auto *left = widget->findChild<TextPane *>("leftTextPane");
+        auto *right = widget->findChild<TextPane *>("rightTextPane");
+        auto *link = widget->findChild<QCheckBox *>("syncHorizontalScroll");
+        QVERIFY(left && right);
+        QScrollBar *lh = left->horizontalScrollBar(), *rh = right->horizontalScrollBar();
+        QScrollBar *lv = left->verticalScrollBar(), *rv = right->verticalScrollBar();
+        QVERIFY(lh->maximum() > 300 && rh->maximum() > 300);
+        QVERIFY(lv->maximum() > 10 && rv->maximum() > 10);
+        for (auto *pane : {left, right}) {
+            const auto row = pane->lineNumbers().indexOf(35);
+            QVERIFY(row >= 0);
+            QTextCursor selected(pane->document()->findBlockByNumber(row));
+            const int start = selected.position();
+            selected.setPosition(start + prefix.size());
+            selected.setPosition(start, QTextCursor::KeepAnchor);
+            pane->setTextCursor(selected);
+        }
+        const auto lc = left->textCursor(), rc = right->textCursor();
+        const auto lr = left->document()->toRawText(), rr = right->document()->toRawText();
+        const auto count = session.differenceCount(), current = session.currentDifference();
+        QCOMPARE(count, 1);
+        const quint64 revision = session.dirtyRevision();
+        QSignalSpy comparisons(&session, &TextCompareSession::comparisonChanged);
+        lh->setValue(70); rh->setValue(160);
+        lv->setValue(12);
+        QCOMPARE(lv->value(), rv->value());
+
+        const int peerIndependent = rh->value(), beforeLeft = lh->value();
+        // Real scrollbar track/line click: preserve the original independent
+        // behavior until the user explicitly links the panes.
+        QVERIFY(mouseScrollStep(lh, true));
+        QTRY_VERIFY(lh->value() > beforeLeft);
+        QCOMPARE(rh->value(), peerIndependent);
+        QVERIFY2(link && link->isVisible(), "No discoverable horizontal scroll link control");
+        QVERIFY(!link->isChecked());
+
+        auto *active = leftActive ? left : right;
+        auto *activeH = leftActive ? lh : rh;
+        auto *peerH = leftActive ? rh : lh;
+        active->setFocus();
+        QTRY_VERIFY(active->hasFocus());
+        // Focus can expose the caret; capture actual legal offsets immediately
+        // before the checkbox action rather than assuming fixed pixel positions.
+        lh->setValue(70); rh->setValue(160);
+        const int authoritative = activeH->value();
+        QVERIFY(activeH->value() != peerH->value());
+        QTest::mouseClick(link, Qt::LeftButton);
+        QTRY_VERIFY(link->isChecked());
+        QCOMPARE(activeH->value(), authoritative);
+        QTRY_COMPARE(peerH->value(), authoritative);
+
+        const int previous = lh->value();
+        QVERIFY(mouseScrollStep(lh, true));
+        QTRY_VERIFY(lh->value() > previous);
+        QTRY_COMPARE(rh->value(), lh->value());
+        const int reverse = rh->value();
+        QVERIFY(mouseScrollStep(rh, false));
+        QTRY_VERIFY(rh->value() < reverse);
+        QTRY_COMPARE(lh->value(), rh->value());
+
+        // Vertical linkage is intentionally independent of the new option.
+        // The original Qt 5 text-control page action can update its own vertical
+        // scrollbar without emitting valueChanged (verified on exact 3209019).
+        // Characterize that unchanged native behavior separately from the
+        // existing signal-driven link; the horizontal feature must alter neither.
+        const int oldVertical = lv->value(), oldPeerVertical = rv->value();
+        QSignalSpy leftVerticalActions(lv, &QScrollBar::actionTriggered);
+        QSignalSpy leftVerticalValues(lv, &QScrollBar::valueChanged);
+        QVERIFY(mouseScrollStep(lv, true));
+        QTRY_VERIFY(lv->value() > oldVertical);
+        QVERIFY(leftVerticalActions.count() > 0);
+        if (leftVerticalValues.isEmpty())
+            QCOMPARE(rv->value(), oldPeerVertical);
+        else
+            QCOMPARE(rv->value(), qBound(rv->minimum(), leftVerticalValues.last().first().toInt(), rv->maximum()));
+        qInfo() << "existing vertical track behavior while linked horizontally"
+                << lv->value() << rv->value() << "value signals" << leftVerticalValues.count();
+        // Explicitly exercise the existing valueChanged synchronization route too.
+        const int leftSignalValue = lv->value() - 1;
+        QVERIFY(leftSignalValue >= lv->minimum() && leftSignalValue != rv->value());
+        leftVerticalValues.clear();
+        lv->setValue(leftSignalValue);
+        QCOMPARE(lv->value(), leftSignalValue);
+        QVERIFY(!leftVerticalValues.isEmpty());
+        QCOMPARE(rv->value(), leftSignalValue);
+        const int oldHorizontal = lh->value();
+        QTest::mouseClick(link, Qt::LeftButton);
+        QTRY_VERIFY(!link->isChecked());
+        QCOMPARE(lh->value(), oldHorizontal);
+        QCOMPARE(rh->value(), oldHorizontal);
+        QVERIFY(mouseScrollStep(rh, true));
+        QTRY_VERIFY(rh->value() > oldHorizontal);
+        QCOMPARE(lh->value(), oldHorizontal);
+        const int oldRightVertical = rv->value(), oldLeftVertical = lv->value();
+        QSignalSpy rightVerticalActions(rv, &QScrollBar::actionTriggered);
+        QSignalSpy rightVerticalValues(rv, &QScrollBar::valueChanged);
+        QVERIFY(mouseScrollStep(rv, false));
+        QTRY_VERIFY(rv->value() < oldRightVertical);
+        QVERIFY(rightVerticalActions.count() > 0);
+        if (rightVerticalValues.isEmpty())
+            QCOMPARE(lv->value(), oldLeftVertical);
+        else
+            QCOMPARE(lv->value(), qBound(lv->minimum(), rightVerticalValues.last().first().toInt(), lv->maximum()));
+        qInfo() << "existing vertical track behavior while unlinked horizontally"
+                << rv->value() << lv->value() << "value signals" << rightVerticalValues.count();
+        const int rightSignalValue = rv->value() + 1;
+        QVERIFY(rightSignalValue <= rv->maximum() && rightSignalValue != lv->value());
+        rightVerticalValues.clear();
+        rv->setValue(rightSignalValue);
+        QCOMPARE(rv->value(), rightSignalValue);
+        QVERIFY(!rightVerticalValues.isEmpty());
+        QCOMPARE(lv->value(), rightSignalValue);
+
+        QCOMPARE(left->textCursor().position(), lc.position());
+        QCOMPARE(left->textCursor().anchor(), lc.anchor());
+        QCOMPARE(right->textCursor().position(), rc.position());
+        QCOMPARE(right->textCursor().anchor(), rc.anchor());
+        QCOMPARE(left->document()->toRawText(), lr);
+        QCOMPARE(right->document()->toRawText(), rr);
+        QCOMPARE(session.currentDifference(), current);
+        QCOMPARE(session.differenceCount(), count);
+        QCOMPARE(session.dirtyRevision(), revision);
+        QCOMPARE(comparisons.count(), 0);
+        QVERIFY(!session.isDirty());
+
+        active->setFocus();
+        QTRY_VERIFY(active->hasFocus());
+        auto *clipboard = QApplication::clipboard();
+        const QString oldClipboard = clipboard->text();
+        clipboard->setText(QStringLiteral("link-copy-sentinel"));
+        QTest::keySequence(active, QKeySequence::Copy);
+        const QString copied = clipboard->text();
+        clipboard->setText(oldClipboard);
+        QCOMPARE(copied, prefix);
+        QCOMPARE(session.leftDocument().bytes(), lb);
+        QCOMPARE(session.rightDocument().bytes(), rb);
+        QCOMPARE(readFile(lp), lb);
+        QCOMPARE(readFile(rp), rb);
+    }
+
+    void horizontalScrollLinkClampsWithoutFeedback_data()
+    {
+        QTest::addColumn<bool>("longLeft");
+        QTest::addColumn<bool>("noPeerRange");
+        QTest::newRow("left-longer") << true << false;
+        QTest::newRow("right-longer") << false << false;
+        QTest::newRow("short-peer-no-range") << true << true;
+    }
+
+    void horizontalScrollLinkClampsWithoutFeedback()
+    {
+        QFETCH(bool, longLeft);
+        QFETCH(bool, noPeerRange);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto lp = directory.filePath("left.txt"), rp = directory.filePath("right.txt");
+        const QByteArray longer = QByteArray("anchor\n") + QByteArray(650, 'x') + "\ntail\n";
+        const QByteArray shorter = QByteArray("anchor\n") + QByteArray(noPeerRange ? 5 : 230, 'x') + "\ntail\n";
+        const QByteArray lb = longLeft ? longer : shorter;
+        const QByteArray rb = longLeft ? shorter : longer;
+        writeFile(lp, lb); writeFile(rp, rb);
+        TextCompareSession session(lp, rp);
+        QVERIFY(session.open());
+        QScopedPointer<QWidget> widget(session.createWidget());
+        widget->resize(1280, 680);
+        widget->show(); widget->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        auto *longPane = widget->findChild<TextPane *>(longLeft ? "leftTextPane" : "rightTextPane");
+        auto *shortPane = widget->findChild<TextPane *>(longLeft ? "rightTextPane" : "leftTextPane");
+        auto *link = widget->findChild<QCheckBox *>("syncHorizontalScroll");
+        QVERIFY(longPane && shortPane);
+        auto *source = longPane->horizontalScrollBar(), *peer = shortPane->horizontalScrollBar();
+        QVERIFY(source->maximum() > peer->maximum() + 100);
+        if (noPeerRange) QCOMPARE(peer->maximum(), 0);
+        else QVERIFY(peer->maximum() > 10);
+        longPane->setFocus();
+        QTRY_VERIFY(longPane->hasFocus());
+        // Start beyond the shorter pane's range but with actual track room
+        // remaining for a genuine scrollbar gesture toward the maximum.
+        const int room = qMax(40, qMin(source->pageStep(),
+                                       (source->maximum() - peer->maximum()) / 2));
+        source->setValue(source->maximum() - room);
+        QVERIFY(source->value() > peer->maximum());
+        peer->setValue(0);
+        const int expected = source->value();
+        QVERIFY2(link && link->isVisible(), "No discoverable horizontal scroll link control");
+        QTest::mouseClick(link, Qt::LeftButton);
+        QTRY_VERIFY(link->isChecked());
+        QCOMPARE(source->value(), expected);
+        QTRY_COMPARE(peer->value(), peer->maximum());
+
+        // When the short scrollbar clamps, it must not feed its reduced value
+        // back into the source pane; repeat real user scrolling in both directions.
+        QVERIFY(mouseScrollToEdge(source, true));
+        QTRY_COMPARE(source->value(), source->maximum());
+        QCOMPARE(peer->value(), peer->maximum());
+        const int max = source->value();
+        QVERIFY(mouseScrollStep(source, false));
+        QTRY_VERIFY(source->value() < max);
+        QVERIFY(source->value() > peer->maximum());
+        QCOMPARE(peer->value(), peer->maximum());
+        if (!noPeerRange) {
+            QVERIFY(mouseScrollToEdge(peer, false));
+            QTRY_COMPARE(peer->value(), 0);
+            QTRY_COMPARE(source->value(), 0);
+            QVERIFY(mouseScrollToEdge(source, true));
+            QTRY_COMPARE(source->value(), source->maximum());
+            QCOMPARE(peer->value(), peer->maximum());
+        }
+        const int retained = source->value();
+        const int peerRetained = peer->value();
+        QTest::mouseClick(link, Qt::LeftButton);
+        QTRY_VERIFY(!link->isChecked());
+        QCOMPARE(source->value(), retained);
+        QCOMPARE(peer->value(), peerRetained);
+        QVERIFY(mouseScrollToEdge(source, false));
+        QTRY_COMPARE(source->value(), 0);
+        QCOMPARE(peer->value(), peerRetained);
+        QVERIFY(!session.isDirty());
+        QCOMPARE(session.leftDocument().bytes(), lb);
+        QCOMPARE(session.rightDocument().bytes(), rb);
+        QCOMPARE(readFile(lp), lb);
+        QCOMPARE(readFile(rp), rb);
+    }
+
+    void horizontalScrollLinkSurvivesDisplayAndRecompare()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto lp = directory.filePath("left.txt"), rp = directory.filePath("right.txt");
+        const QByteArray lb = QByteArray("\t title ") + QByteArray(650, 'x') + "\nanchor\n";
+        const QByteArray rb = QByteArray("\t title ") + QByteArray(180, 'x') + "\nanchor\n";
+        writeFile(lp, lb); writeFile(rp, rb);
+        TextCompareSession session(lp, rp);
+        QVERIFY(session.open());
+        QScopedPointer<QWidget> widget(session.createWidget());
+        widget->resize(1280, 680);
+        widget->show(); widget->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        auto *left = widget->findChild<TextPane *>("leftTextPane");
+        auto *right = widget->findChild<TextPane *>("rightTextPane");
+        auto *link = widget->findChild<QCheckBox *>("syncHorizontalScroll");
+        auto *whitespace = widget->findChild<QCheckBox *>("showWhitespace");
+        auto *ignoreCase = widget->findChild<QCheckBox *>("ignoreCase");
+        QVERIFY(left && right && whitespace && ignoreCase);
+        auto *lh = left->horizontalScrollBar(), *rh = right->horizontalScrollBar();
+        QVERIFY(lh->maximum() > rh->maximum() + 100 && rh->maximum() > 0);
+        left->setFocus();
+        QTRY_VERIFY(left->hasFocus());
+        QTextCursor selected(left->document()->firstBlock());
+        selected.setPosition(selected.position() + 6, QTextCursor::KeepAnchor);
+        left->setTextCursor(selected);
+        const auto cursor = left->textCursor();
+        const int current = session.currentDifference(), count = session.differenceCount();
+        const quint64 revision = session.dirtyRevision();
+        lh->setValue(lh->maximum() - 30);
+        rh->setValue(0);
+        const int wanted = lh->value();
+        QVERIFY2(link && link->isVisible(), "No discoverable horizontal scroll link control");
+        QTest::mouseClick(link, Qt::LeftButton);
+        QTRY_VERIFY(link->isChecked());
+        QCOMPARE(lh->value(), wanted);
+        QCOMPARE(rh->value(), rh->maximum());
+
+        QSignalSpy comparisons(&session, &TextCompareSession::comparisonChanged);
+        for (bool enabled : {true, false}) {
+            QTest::mouseClick(whitespace, Qt::LeftButton);
+            QTRY_COMPARE(whitespace->isChecked(), enabled);
+            QCOMPARE(lh->value(), qMin(wanted, lh->maximum()));
+            QCOMPARE(rh->value(), rh->maximum());
+            QCOMPARE(left->textCursor().position(), cursor.position());
+            QCOMPARE(left->textCursor().anchor(), cursor.anchor());
+            QCOMPARE(session.currentDifference(), current);
+            QCOMPARE(session.differenceCount(), count);
+            QCOMPARE(session.dirtyRevision(), revision);
+            QCOMPARE(comparisons.count(), 0);
+        }
+        QTest::mouseClick(ignoreCase, Qt::LeftButton);
+        QTRY_VERIFY(ignoreCase->isChecked());
+        QCOMPARE(comparisons.count(), 1);
+        QCOMPARE(lh->value(), qMin(wanted, lh->maximum()));
+        QCOMPARE(rh->value(), rh->maximum());
+        QCOMPARE(left->textCursor().position(), cursor.position());
+        QCOMPARE(left->textCursor().anchor(), cursor.anchor());
+        QCOMPARE(session.currentDifference(), current);
+        QCOMPARE(session.differenceCount(), count);
+        QVERIFY(session.reload());
+        QCoreApplication::processEvents();
+        QVERIFY(link->isChecked());
+        QCOMPARE(lh->value(), qMin(wanted, lh->maximum()));
+        QCOMPARE(rh->value(), rh->maximum());
+        const int before = lh->value();
+        QVERIFY(mouseScrollToEdge(lh, false));
+        QTRY_COMPARE(lh->value(), 0);
+        QVERIFY(before > 0);
+        QTRY_COMPARE(rh->value(), 0);
+        QVERIFY(!session.isDirty());
+        QCOMPARE(readFile(lp), lb); QCOMPARE(readFile(rp), rb);
+
+        TextCompareSession another(lp, rp);
+        QVERIFY(another.open());
+        QScopedPointer<QWidget> second(another.createWidget());
+        auto *otherLink = second->findChild<QCheckBox *>("syncHorizontalScroll");
+        QVERIFY(otherLink && !otherLink->isChecked());
+        QVERIFY(link->isChecked()); // tab/view-local, not global settings
     }
 
     void readOnlyKeyboardCaretChoosesDifference_data()

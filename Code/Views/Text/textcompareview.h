@@ -78,6 +78,7 @@ signals:
 private:
     void refresh();
     void refreshActions();
+    void syncHorizontalScroll(int source);
     void highlight();
     void locate(int difference);
     void save(bool left, bool saveAs);
@@ -115,6 +116,9 @@ private:
     QPushButton *m_undo = nullptr;
     QPushButton *m_redo = nullptr;
     bool m_scrolling = false;
+    bool m_linkHorizontalScroll = false;
+    bool m_linkingHorizontalScroll = false;
+    int m_horizontalScrollSource = 0;
     bool m_selectingText = false;
     int m_activeSide = 0;
     bool m_hasNonbreakingSpace[2] = {};

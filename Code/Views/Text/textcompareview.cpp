@@ -243,6 +243,10 @@ TextCompareView::TextCompareView(TextCompareSession *session, QWidget *parent)
     showWhitespace->setObjectName(QStringLiteral("showWhitespace"));
     showWhitespace->setToolTip(tr("Show spaces and tabs in both panes without changing the comparison or file contents."));
     toolbar->addWidget(showWhitespace);
+    auto *linkHorizontal = new QCheckBox(tr("Link horizontal scroll"), this);
+    linkHorizontal->setObjectName(QStringLiteral("syncHorizontalScroll"));
+    linkHorizontal->setToolTip(tr("Scroll both text panes horizontally together. Turn off to scroll them independently."));
+    toolbar->addWidget(linkHorizontal);
     layout->addLayout(toolbar);
 
     auto *rules = new QHBoxLayout;
@@ -313,12 +317,22 @@ TextCompareView::TextCompareView(TextCompareSession *session, QWidget *parent)
     splitter->setStretchFactor(0, 1);
     splitter->setStretchFactor(1, 1);
     layout->addWidget(splitter, 1);
+    connect(linkHorizontal, &QCheckBox::toggled, this, [this](bool enabled) {
+        m_linkHorizontalScroll = enabled;
+        if (enabled) {
+            // The last focused text pane, not the checkbox, determines the
+            // initial position when the user explicitly links independent panes.
+            m_horizontalScrollSource = m_activeSide;
+            syncHorizontalScroll(m_horizontalScrollSource);
+        }
+    });
     connect(showWhitespace, &QCheckBox::toggled, this, [this](bool visible) {
         const int vertical[] = {m_panes[0]->verticalScrollBar()->value(), m_panes[1]->verticalScrollBar()->value()};
         const int horizontal[] = {m_panes[0]->horizontalScrollBar()->value(), m_panes[1]->horizontalScrollBar()->value()};
         // This is only a display option. Preserve the existing layout flags,
         // cursor selections, and the two scroll positions during relayout.
         const QScopedValueRollback<bool> scrolling(m_scrolling, true);
+        const QScopedValueRollback<bool> horizontalLayout(m_linkingHorizontalScroll, true);
         for (TextPane *pane : m_panes) {
             auto option = pane->document()->defaultTextOption();
             auto flags = option.flags();
@@ -354,7 +368,33 @@ TextCompareView::TextCompareView(TextCompareSession *session, QWidget *parent)
             m_panes[1 - side]->verticalScrollBar()->setValue(value);
             m_scrolling = false;
         });
-        connect(m_panes[side], &QPlainTextEdit::cursorPositionChanged, this, [this, updateNavigationAnchor] {
+        auto *horizontal = m_panes[side]->horizontalScrollBar();
+        connect(horizontal, &QScrollBar::actionTriggered, this, [this, side, horizontal](int action) {
+            if (!m_linkHorizontalScroll || m_linkingHorizontalScroll
+                || action == QAbstractSlider::SliderNoAction
+                || horizontal->minimum() == horizontal->maximum()) return;
+            // A real scrollbar action can make either pane authoritative.
+            // Qt may publish actionTriggered before the new value, or after
+            // its own text-control handler has already applied the position.
+            m_horizontalScrollSource = side;
+            if (horizontal->value() == horizontal->sliderPosition())
+                syncHorizontalScroll(side);
+        });
+        connect(horizontal, &QScrollBar::valueChanged, this, [this, side](int) {
+            if (!m_linkHorizontalScroll || m_linkingHorizontalScroll
+                || side != m_horizontalScrollSource) return;
+            // Late range/layout changes on the shorter peer are not new user
+            // gestures. Only the established source may drive the link.
+            syncHorizontalScroll(side);
+        });
+        connect(m_panes[side], &QPlainTextEdit::cursorPositionChanged, this, [this, side, updateNavigationAnchor] {
+            // Actual caret movement in the active pane may expose a new
+            // horizontal region even without a scrollbar action. Neither
+            // focus alone nor the peer's programmatic layout is a new source.
+            if (m_linkHorizontalScroll && !m_linkingHorizontalScroll && side == m_activeSide) {
+                m_horizontalScrollSource = side;
+                syncHorizontalScroll(side);
+            }
             const int row = updateNavigationAnchor();
             const auto &result = m_session->comparison();
             if (row < 0 || row >= result.rows.size()) return;
@@ -502,8 +542,20 @@ QWidget *TextCompareView::makeSide(bool left)
     return widget;
 }
 
+void TextCompareView::syncHorizontalScroll(int source)
+{
+    const QScopedValueRollback<bool> linking(m_linkingHorizontalScroll, true);
+    // The peer clamps to its own legal range. Suppress its synchronous reverse
+    // callback so that the source retains its full range.
+    m_panes[1 - source]->horizontalScrollBar()->setValue(m_panes[source]->horizontalScrollBar()->value());
+}
+
 void TextCompareView::refresh()
 {
+    // Rebuilding documents can temporarily reset ranges and scrollbar values.
+    // Preserve both pane offsets while laying out, then intentionally restore
+    // the link from the last real source's current legal position.
+    const QScopedValueRollback<bool> horizontalLayout(m_linkingHorizontalScroll, true);
     const QSignalBlocker b1(m_ignoreCase), b2(m_ignoreEol), b3(m_ignoreFinal), b4(m_whitespace),
         b5(m_alignSimilar), b6(m_similarity), b7(m_bomPolicy);
     const auto options = m_session->comparisonOptions();
@@ -609,6 +661,8 @@ void TextCompareView::refresh()
         if (!document.warning().isEmpty()) metadata += tr(" • %1").arg(document.warning());
         m_metadata[side]->setText(metadata);
     }
+    if (m_linkHorizontalScroll)
+        syncHorizontalScroll(m_horizontalScrollSource);
     highlight();
     refreshActions();
     m_summary->setText(m_session->statusText());
@@ -679,11 +733,16 @@ void TextCompareView::locate(int difference)
     const int first = m_session->differenceFirstBlock(difference);
     if (first < 0 || first >= result.blocks.size()) return;
     const int row = result.blocks[first].firstRow;
+    // Explicit difference navigation positions both cursors. Its internal
+    // scrollbar changes must not turn either peer into a new scroll source.
+    const QScopedValueRollback<bool> horizontalNavigation(m_linkingHorizontalScroll, true);
     for (TextPane *pane : m_panes) {
         const QSignalBlocker blocker(pane);
         pane->setTextCursor(QTextCursor(pane->document()->findBlockByNumber(row)));
         pane->centerCursor();
     }
+    if (m_linkHorizontalScroll)
+        syncHorizontalScroll(m_horizontalScrollSource);
     highlight();
 }
 
