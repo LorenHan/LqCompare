@@ -428,16 +428,28 @@ TableCompareView::TableCompareView(TableCompareSession *session, QWidget *parent
         connect(m_models[side], &QAbstractItemModel::modelReset,
                 this, [this, side] { updateCopyActions(side); });
         updateCopyActions(side);
-        connect(m_tables[side], &QTableView::clicked, this, [this, side](const QModelIndex &index) {
+        const auto selectFromGrid = [this, side](const QModelIndex &index) {
+            if (m_selectionOrigin >= 0 || !index.isValid()) return;
             const int resultRow = m_models[side]->resultRow(index.row());
             const int difference = m_session->comparison().differences.indexOf(resultRow);
-            if (difference >= 0) {
-                // The grid already applied mouse selection (including Shift/Ctrl).
-                // Synchronize navigation in the other pane without clearing this selection.
-                const QScopedValueRollback<int> origin(m_selectionOrigin, side);
-                m_session->selectDifference(difference);
-            }
-        });
+            if (difference < 0) return;
+            auto *other = m_tables[1 - side];
+            const auto otherIndex = other->currentIndex();
+            const auto otherRows = other->selectionModel()->selectedRows();
+            // A click may follow currentRowChanged for the very same navigation.
+            // Keep repeated clicks useful if the other grid moved away, but do not
+            // publish a second navigation when it is already aligned.
+            if (difference == m_session->currentDifference()
+                && m_models[1 - side]->resultRow(otherIndex.row()) == resultRow
+                && otherRows.size() == 1 && otherRows.first().row() == otherIndex.row())
+                return;
+            // Preserve the originating grid's mouse/keyboard selection (Shift/Ctrl).
+            const QScopedValueRollback<int> origin(m_selectionOrigin, side);
+            m_session->selectDifference(difference);
+        };
+        connect(m_tables[side]->selectionModel(), &QItemSelectionModel::currentRowChanged,
+                this, selectFromGrid);
+        connect(m_tables[side], &QTableView::clicked, this, selectFromGrid);
     }
     for (int side = 0; side < 2; ++side) {
         connect(m_tables[side]->verticalScrollBar(), &QScrollBar::valueChanged,
@@ -486,6 +498,8 @@ void TableCompareView::refreshGrid()
         for (int column = 0; column < row.cells.size(); ++column)
             if (differs(row.cells[column])) differentColumns[column] = true;
     for (int side = 0; side < 2; ++side) {
+        // Reset/filter-driven current indexes are not user navigation.
+        const QScopedValueRollback<int> refreshing(m_selectionOrigin, side);
         m_models[side]->refresh(m_differencesOnly->isChecked());
         for (int column = 0; column < result.columns.size(); ++column) {
             m_tables[side]->setColumnHidden(column, m_differenceColumns->isChecked() && !differentColumns[column]);
@@ -581,6 +595,9 @@ void TableCompareView::selectDifference(int index)
         }
         const auto cell = model->index(row, column);
         if (!cell.isValid()) continue;
+        // Selection synchronization also changes the current row; don't feed it
+        // back into the session's navigation signal.
+        const QScopedValueRollback<int> synchronizing(m_selectionOrigin, side);
         table->selectionModel()->setCurrentIndex(cell,
             QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
         table->scrollTo(cell);

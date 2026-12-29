@@ -48,6 +48,7 @@
 #include <QStyleFactory>
 #include <QStyleHints>
 #include <QTabBar>
+#include <QTableView>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTimer>
@@ -2812,6 +2813,57 @@ private slots:
         QCOMPARE(activated.count(), 1); QCOMPARE(ambiguous.count(), 0);
         QTest::keyClick(pane, Qt::Key_F7);
         QTRY_COMPARE_WITH_TIMEOUT(text->currentDifference(), 0, 1000);
+    }
+
+    void tableDifferenceShortcutsFollowKeyboardSelection_data()
+    {
+        QTest::addColumn<bool>("leftSide");
+        QTest::newRow("left") << true;
+        QTest::newRow("right") << false;
+    }
+
+    void tableDifferenceShortcutsFollowKeyboardSelection()
+    {
+        QFETCH(bool, leftSide);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath("left.csv");
+        const auto rightPath = directory.filePath("right.csv");
+        const QByteArray leftBytes("id,value\n1,left1\n2,left2\n3,left3\n");
+        const QByteArray rightBytes("id,value\n1,right1\n2,right2\n3,right3\n");
+        writeFile(leftPath, leftBytes);
+        writeFile(rightPath, rightBytes);
+        MainWindow window;
+        window.resize(1280, 800);
+        window.show();
+        window.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&window));
+        QVERIFY(window.openPaths({leftPath, rightPath}, QStringLiteral("table")));
+        auto *session = qobject_cast<TableCompareSession *>(sessions(window)->currentSession());
+        QVERIFY(session && session->widget());
+        auto *active = session->widget()->findChild<QTableView *>(leftSide ? "leftTable" : "rightTable");
+        auto *other = session->widget()->findChild<QTableView *>(leftSide ? "rightTable" : "leftTable");
+        QVERIFY(active && other);
+        active->setFocus();
+        QTRY_VERIFY(active->hasFocus());
+        QCOMPARE(session->comparison().differences.size(), 3);
+        QCOMPARE(session->currentDifference(), 0);
+        QTest::keyClick(active, Qt::Key_Down);
+        QCOMPARE(active->currentIndex().row(), 1);
+        QCOMPARE(session->currentDifference(), 1);
+        QCOMPARE(other->currentIndex().row(), 1);
+        // F8/F7 must navigate relative to the keyboard-selected difference.
+        QTest::keyClick(active, Qt::Key_F8);
+        QTRY_COMPARE_WITH_TIMEOUT(session->currentDifference(), 2, 1000);
+        QCOMPARE(active->currentIndex().row(), 2);
+        QCOMPARE(other->currentIndex().row(), 2);
+        QTest::keyClick(active, Qt::Key_F7);
+        QTRY_COMPARE_WITH_TIMEOUT(session->currentDifference(), 1, 1000);
+        QCOMPARE(active->currentIndex().row(), 1);
+        QCOMPARE(other->currentIndex().row(), 1);
+        QVERIFY(!session->isDirty() && !session->canSave());
+        QCOMPARE(readFile(leftPath), leftBytes);
+        QCOMPARE(readFile(rightPath), rightBytes);
     }
 
     void repeatFindCommandsFollowCurrentTextSession()

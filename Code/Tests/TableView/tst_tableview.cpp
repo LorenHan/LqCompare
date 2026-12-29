@@ -827,6 +827,108 @@ private slots:
         QCOMPARE(right->selectionModel()->selectedRows().first().row(), 1);
     }
 
+    void gridKeyboardSelectionTracksDifference_data()
+    {
+        QTest::addColumn<bool>("leftSide");
+        QTest::addColumn<bool>("filterRows");
+        QTest::newRow("left-all") << true << false;
+        QTest::newRow("right-all") << false << false;
+        QTest::newRow("left-filtered") << true << true;
+        QTest::newRow("right-filtered") << false << true;
+    }
+
+    void gridKeyboardSelectionTracksDifference()
+    {
+        QFETCH(bool, leftSide);
+        QFETCH(bool, filterRows);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath("left.csv");
+        const auto rightPath = directory.filePath("right.csv");
+        const QByteArray leftBytes = "id,value\n1,left1\n2,equal\n3,left3\n4,equal\n5,left5\n";
+        const QByteArray rightBytes = "value,id\nright1,1\nequal,2\nright3,3\nequal,4\nright5,5\n";
+        writeFile(leftPath, leftBytes);
+        writeFile(rightPath, rightBytes);
+        TableCompareSession session(leftPath, rightPath);
+        QVERIFY(session.open());
+        auto options = session.comparisonOptions();
+        options.columnMode = Table::ColumnMappingMode::AutoName;
+        options.alignment = Table::RowAlignment::Position;
+        QVERIFY(session.setComparisonOptions(options));
+        QCOMPARE(session.comparison().differences, QVector<int>({0, 2, 4}));
+        QScopedPointer<QWidget> widget(session.createWidget());
+        auto *active = widget->findChild<QTableView *>(leftSide ? "leftTable" : "rightTable");
+        auto *other = widget->findChild<QTableView *>(leftSide ? "rightTable" : "leftTable");
+        auto *next = button(widget.data(), "Next difference");
+        auto *previous = button(widget.data(), "Previous difference");
+        QVERIFY(active && other && next && previous);
+        widget->resize(1100, 720);
+        widget->show();
+        widget->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        widget->findChild<QCheckBox *>("differenceOnly")->setChecked(filterRows);
+        active->setFocus();
+        QTRY_VERIFY(active->hasFocus());
+        QCOMPARE(active->currentIndex().row(), 0);
+        QCOMPARE(other->currentIndex().row(), 0);
+        QCOMPARE(session.currentDifference(), 0);
+        QVERIFY(!previous->isEnabled());
+        QSignalSpy changed(&session, &TableCompareSession::currentDifferenceChanged);
+
+        // Navigate and extend a row selection using the keyboard, not a mouse click.
+        QTest::keyClick(active, Qt::Key_Down, Qt::ShiftModifier);
+        QCOMPARE(active->currentIndex().row(), 1);
+        if (!filterRows) {
+            // Keep the existing last-difference state while on an equal row.
+            QCOMPARE(session.currentDifference(), 0);
+            QCOMPARE(other->currentIndex().row(), 0);
+            QCOMPARE(changed.count(), 0);
+            QTest::keyClick(active, Qt::Key_Down, Qt::ShiftModifier);
+        }
+        const int middle = filterRows ? 1 : 2;
+        const int last = filterRows ? 2 : 4;
+        QCOMPARE(active->currentIndex().row(), middle);
+        QCOMPARE(session.currentDifference(), 1);
+        QCOMPARE(other->currentIndex().row(), middle);
+        QCOMPARE(changed.count(), 1);
+        QCOMPARE(active->selectionModel()->selectedRows().size(), middle + 1);
+        QCOMPARE(other->selectionModel()->selectedRows().size(), 1);
+        QVERIFY(previous->isEnabled() && next->isEnabled());
+        QTest::keySequence(active, QKeySequence::Copy);
+        QString expected = leftSide ? QStringLiteral("1\tleft1\n") : QStringLiteral("1\tright1\n");
+        if (!filterRows) expected += QStringLiteral("2\tequal\n");
+        expected += leftSide ? QStringLiteral("3\tleft3") : QStringLiteral("3\tright3");
+        QCOMPARE(QApplication::clipboard()->text(), expected);
+
+        // Explicit difference navigation still selects just one row in each pane.
+        next->click();
+        QCOMPARE(session.currentDifference(), 2);
+        QCOMPARE(active->currentIndex().row(), last);
+        QCOMPARE(other->currentIndex().row(), last);
+        QCOMPARE(active->selectionModel()->selectedRows().size(), 1);
+        QCOMPARE(changed.count(), 2);
+        QVERIFY(!next->isEnabled());
+        active->setFocus();
+        QTest::keyClick(active, Qt::Key_Up);
+        if (!filterRows) {
+            QCOMPARE(session.currentDifference(), 2);
+            QTest::keyClick(active, Qt::Key_Up);
+        }
+        QCOMPARE(session.currentDifference(), 1);
+        QCOMPARE(other->currentIndex().row(), middle);
+        QCOMPARE(changed.count(), 3);
+
+        // A normal mouse click also updates once, without duplicate signals.
+        QTest::mouseClick(active->viewport(), Qt::LeftButton, Qt::NoModifier,
+                          active->visualRect(active->model()->index(0, 0)).center());
+        QCOMPARE(session.currentDifference(), 0);
+        QCOMPARE(other->currentIndex().row(), 0);
+        QCOMPARE(changed.count(), 4);
+        QVERIFY(!session.isDirty() && !session.canSave());
+        QCOMPARE(readFile(leftPath), leftBytes);
+        QCOMPARE(readFile(rightPath), rightBytes);
+    }
+
     void gridCopyRowsPreservesSourceTextAndMappedColumns_data()
     {
         QTest::addColumn<bool>("left");
