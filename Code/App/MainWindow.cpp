@@ -160,8 +160,9 @@ void MainWindow::updateCommandState()
     auto *text = qobject_cast<TextCompareSession *>(session);
     auto *merge = qobject_cast<TextMergeSession *>(session);
     auto *folder = qobject_cast<FolderCompareSession *>(session);
+    auto *table = qobject_cast<TableCompareSession *>(session);
     const bool ready = session && session->state() == CompareSession::State::Open;
-    const bool navigable = text || merge || folder || qobject_cast<HexCompareSession *>(session) || qobject_cast<TableCompareSession *>(session);
+    const bool navigable = text || merge || folder || qobject_cast<HexCompareSession *>(session) || table;
     registry.setCurrentSessionType(session ? session->typeId() : QString());
     for (const auto &id : {"file.reload", "session.save", "session.close"})
         registry.setEnabled(QString::fromLatin1(id), session != nullptr, tr("Open a comparison first."));
@@ -186,7 +187,11 @@ void MainWindow::updateCommandState()
                             tr("Select a difference that supports this source choice."));
     }
     registry.setEnabled(QStringLiteral("merge.save"), merge && merge->canSave());
-    for (const auto &id : {"report.file", "report.clipboard"}) registry.setEnabled(QString::fromLatin1(id), ready && (text || (folder && folder->canExportReport())));
+    const bool standardReport = ready && (text || (folder && folder->canExportReport()));
+    const bool tableClipboardReport = ready && table && table->comparison().ok()
+        && (!table->leftPath().isEmpty() || !table->rightPath().isEmpty());
+    registry.setEnabled(QStringLiteral("report.file"), standardReport);
+    registry.setEnabled(QStringLiteral("report.clipboard"), standardReport || tableClipboardReport);
     registry.setEnabled(QStringLiteral("patch.generate"), ready && text);
     // VCS-001 第 3 条：没有 git 时版本控制命令全部置灰并说明原因。
     //
@@ -435,7 +440,7 @@ void MainWindow::registerCommands()
          icon("ribbon_shortcuts.svg"), {}, [this] { QSettings settings; ShortcutSettingsDialog dialog(settings, CommandRegistry::instance(), this); dialog.exec(); }});
     add({"report.file", "RPT-002", "报表导出", tr("To File"), tr("Export the current comparison as HTML or text."),
          icon("ribbon_report.svg"), {}, [this] { exportReport(); }});
-    add({"report.clipboard", "RPT-002", "报表导出", tr("To Clipboard"), tr("Copy a text comparison report to the clipboard."),
+    add({"report.clipboard", "RPT-002", "报表导出", tr("To Clipboard"), tr("Copy a text or folder report, or a table difference CSV (text:JSON fields)."),
          icon("ribbon_copy.svg"), {}, [this] { exportReport(true); }});
     add({"patch.generate", "PAT-001", "补丁", tr("Generate Patch"), tr("Export a unified patch from the original file bytes."),
          icon("ribbon_report.svg"), {}, [this] { exportPatch(); }});
@@ -743,8 +748,10 @@ CompareSession *MainWindow::openDocument(const SessionDocument &document, const 
         hex->useWindowDifferenceShortcuts();
         hex->setPaths(left, right);
     } else if (auto *picture = qobject_cast<PictureCompareSession *>(session)) picture->setPaths(left, right);
-    else if (auto *table = qobject_cast<TableCompareSession *>(session)) table->setPaths(left, right);
-    else if (auto *archive = qobject_cast<ArchiveCompareSession *>(session)) archive->setPaths(left, right);
+    else if (auto *table = qobject_cast<TableCompareSession *>(session)) {
+        table->setPaths(left, right);
+        connect(table, &TableCompareSession::comparisonChanged, this, &MainWindow::updateCommandState);
+    } else if (auto *archive = qobject_cast<ArchiveCompareSession *>(session)) archive->setPaths(left, right);
     else if (auto *version = qobject_cast<VersionCompareSession *>(session)) version->setPaths(left, right);
     else if (auto *media = qobject_cast<MediaCompareSession *>(session)) media->setPaths(left, right);
     else if (auto *registry = qobject_cast<RegistryCompareSession *>(session)) registry->setPaths(left, right);
@@ -1203,6 +1210,26 @@ void MainWindow::exportReport(bool clipboard)
     auto *session=m_sessions->currentSession();
     if (!session || session->state() != CompareSession::State::Open) {
         showError(tr("Open a valid comparison before exporting a report.")); return;
+    }
+    if (auto *table = qobject_cast<TableCompareSession *>(session)) {
+        // This table report is clipboard-only; no new file-writing path.
+        if (!clipboard) return;
+        if (!table->comparison().ok()
+            || (table->leftPath().isEmpty() && table->rightPath().isEmpty())) {
+            showError(tr("Open a valid table comparison before exporting a report."));
+            return;
+        }
+        QString csv, error;
+        if (!Table::differenceReportCsv(table->leftDocument(), table->rightDocument(),
+                                        table->comparison(), &csv, &error)) {
+            showError(error);
+            return;
+        }
+        QApplication::clipboard()->setText(csv);
+        statusBar()->showMessage(tr("Table difference CSV copied (%1 changed rows). "
+                                    "Text fields are text: followed by a JSON string.")
+                                 .arg(table->comparison().differences.size()), 10000);
+        return;
     }
     Report::Model model;
     if (auto *text=qobject_cast<TextCompareSession *>(session))

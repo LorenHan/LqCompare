@@ -73,6 +73,19 @@ Result compare(const Document &left, const Document &right,
                const CompareOptions &options = {});
 QString rowStatusLabel(RowStatus status);
 
+// Read-only CSV of every semantic table difference in aligned row/mapping
+// order. User-origin header/value fields are text: followed by one JSON
+// string literal, inside standard CSV quoting. An absent cell is empty with
+// cell_present=0; a present empty string is text:"" with cell_present=1.
+// The bounded buffer replaces output only on success. File sources are never
+// changed. The optional smaller budget also permits checking capacity without
+// allocating a large data set.
+constexpr qint64 MaximumDifferenceClipboardCharacters = 16 * 1024 * 1024;
+bool differenceReportCsv(const Document &left, const Document &right,
+                         const Result &result, QString *output,
+                         QString *error = nullptr,
+                         qint64 maximumCharacters = MaximumDifferenceClipboardCharacters);
+
 } // namespace LqCompare::Table
 
 #endif

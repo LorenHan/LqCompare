@@ -677,6 +677,232 @@ Result compare(const Document &left, const Document &right, const CompareOptions
     return result;
 }
 
+namespace {
+
+class DifferenceCsvWriter
+{
+public:
+    explicit DifferenceCsvWriter(qint64 maximumCharacters)
+        : m_limit(qBound<qint64>(0, maximumCharacters, MaximumDifferenceClipboardCharacters))
+    {}
+
+    bool append(QLatin1String value)
+    {
+        if (value.size() > remaining()) return false;
+        m_csv.append(value);
+        return true;
+    }
+
+    bool append(const QString &value)
+    {
+        if (value.size() > remaining()) return false;
+        m_csv.append(value);
+        return true;
+    }
+
+    bool append(QChar value)
+    {
+        if (!remaining()) return false;
+        m_csv.append(value);
+        return true;
+    }
+
+    bool comma() { return append(QLatin1Char(',')); }
+
+    bool indexField(int index)
+    {
+        return index < 0 || append(QString::number(qint64(index) + 1));
+    }
+
+    bool presentField(bool present)
+    {
+        return append(QLatin1Char(present ? '1' : '0'));
+    }
+
+    bool headerField(const Document &document, int column)
+    {
+        if (column < 0) return true;
+        if (column < document.headers.size())
+            return textField(document.headers.at(column));
+        return textField(QStringLiteral("Column %1").arg(column + 1));
+    }
+
+    bool textField(const QString &value)
+    {
+        // The opening/closing CSV quotes, text: prefix, and doubled JSON
+        // string quotes require at least eleven extra characters. Check the
+        // lower bound before touching a potentially very long source field.
+        if (qint64(value.size()) + 11 > remaining()
+            || !append(QLatin1String("\"text:\"\""))) return false;
+        // Stream a JSON string directly into the quoted CSV field. Each
+        // appended fragment is checked against the final-character budget;
+        // there is no separate JSON/CSV copy of a large field or report.
+        for (const QChar c : value) {
+            switch (c.unicode()) {
+            case '"':
+                if (!append(QLatin1Char('\\')) || !append(QLatin1String("\"\""))) return false;
+                break;
+            case '\\':
+                if (!append(QLatin1String("\\\\"))) return false;
+                break;
+            case '\b':
+                if (!append(QLatin1String("\\b"))) return false;
+                break;
+            case '\f':
+                if (!append(QLatin1String("\\f"))) return false;
+                break;
+            case '\n':
+                if (!append(QLatin1String("\\n"))) return false;
+                break;
+            case '\r':
+                if (!append(QLatin1String("\\r"))) return false;
+                break;
+            case '\t':
+                if (!append(QLatin1String("\\t"))) return false;
+                break;
+            default:
+                // Keep actual record boundaries unambiguous. Escape UTF-16
+                // surrogates as JSON code units so supplementary characters
+                // remain reversible through the JSON decoder.
+                if (c.unicode() < 0x20 || c.unicode() == 0x2028 || c.unicode() == 0x2029
+                    || c.isHighSurrogate() || c.isLowSurrogate()) {
+                    if (!hexEscape(c.unicode())) return false;
+                } else if (!append(c)) return false;
+                break;
+            }
+        }
+        return append(QLatin1String("\"\"\""));
+    }
+
+    QString take() { return std::move(m_csv); }
+
+private:
+    qint64 remaining() const { return m_limit - m_csv.size(); }
+
+    bool hexEscape(ushort value)
+    {
+        static const char digits[] = "0123456789abcdef";
+        return append(QLatin1String("\\u"))
+            && append(QLatin1Char(digits[(value >> 12) & 15]))
+            && append(QLatin1Char(digits[(value >> 8) & 15]))
+            && append(QLatin1Char(digits[(value >> 4) & 15]))
+            && append(QLatin1Char(digits[value & 15]));
+    }
+
+    QString m_csv;
+    qint64 m_limit;
+};
+
+QLatin1String reportRowStatus(RowStatus status)
+{
+    switch (status) {
+    case RowStatus::Different: return QLatin1String("changed");
+    case RowStatus::LeftOnly: return QLatin1String("left_only");
+    case RowStatus::RightOnly: return QLatin1String("right_only");
+    case RowStatus::Equal: return QLatin1String("equal");
+    }
+    return QLatin1String("");
+}
+
+// Empty for cells that do not represent a semantic difference.
+QLatin1String reportCellStatus(CellStatus status)
+{
+    switch (status) {
+    case CellStatus::Different: return QLatin1String("different");
+    case CellStatus::LeftOnly: return QLatin1String("left_only");
+    case CellStatus::RightOnly: return QLatin1String("right_only");
+    default: return QLatin1String("");
+    }
+}
+
+} // namespace
+
+bool differenceReportCsv(const Document &left, const Document &right,
+                         const Result &result, QString *output, QString *error,
+                         qint64 maximumCharacters)
+{
+    const auto fail = [error](const QString &reason) {
+        if (error) *error = reason;
+        return false;
+    };
+    const auto sizeFailure = [&]() {
+        return fail(QStringLiteral("Table difference report exceeds the clipboard size limit."));
+    };
+    const auto invalidResult = [&]() {
+        return fail(QStringLiteral("Table difference report requires a valid comparison."));
+    };
+    if (!output || !result.ok()) return invalidResult();
+    const int leftColumns = left.columnCount(), rightColumns = right.columnCount();
+    for (const auto &column : result.columns)
+        if (column.left < -1 || column.left >= leftColumns
+            || column.right < -1 || column.right >= rightColumns
+            || (column.left < 0 && column.right < 0))
+            return invalidResult();
+
+    DifferenceCsvWriter writer(maximumCharacters);
+    if (!writer.append(QLatin1String(
+            "record_kind,row_status,cell_status,left_record_1based,right_record_1based,"
+            "left_column_1based,right_column_1based,left_header_text_json,right_header_text_json,"
+            "left_cell_present,right_cell_present,left_value_text_json,right_value_text_json,duplicate_key\r\n")))
+        return sizeFailure();
+    const auto writeRecord = [&](const Row &row, const ColumnRule *mapping,
+                                 QLatin1String cellStatus, bool leftPresent, bool rightPresent) {
+        const int lc = mapping ? mapping->left : -1;
+        const int rc = mapping ? mapping->right : -1;
+        return writer.append(mapping ? QLatin1String("cell,") : QLatin1String("row,"))
+            && writer.append(reportRowStatus(row.status)) && writer.comma()
+            && writer.append(cellStatus) && writer.comma()
+            && writer.indexField(row.left) && writer.comma()
+            && writer.indexField(row.right) && writer.comma()
+            && writer.indexField(lc) && writer.comma()
+            && writer.indexField(rc) && writer.comma()
+            && writer.headerField(left, lc) && writer.comma()
+            && writer.headerField(right, rc) && writer.comma()
+            && writer.presentField(leftPresent) && writer.comma()
+            && writer.presentField(rightPresent) && writer.comma()
+            && (!leftPresent || writer.textField(left.rows.at(row.left).at(lc))) && writer.comma()
+            && (!rightPresent || writer.textField(right.rows.at(row.right).at(rc))) && writer.comma()
+            && writer.append(row.duplicateKey ? QLatin1String("true") : QLatin1String("false"))
+            && writer.append(QLatin1String("\r\n"));
+    };
+
+    for (const auto &row : result.rows) {
+        if (row.left < -1 || row.left >= left.rows.size()
+            || row.right < -1 || row.right >= right.rows.size()
+            || (row.left < 0 && row.right < 0)
+            || row.cells.size() != result.columns.size()
+            || reportRowStatus(row.status).isEmpty())
+            return invalidResult();
+        if (row.status == RowStatus::Equal) continue;
+        bool emittedCell = false;
+        for (int c = 0; c < row.cells.size(); ++c) {
+            const auto status = row.cells.at(c);
+            const auto token = reportCellStatus(status);
+            if (token.isEmpty()) continue;
+            const auto &column = result.columns.at(c);
+            if (!participates(column)) return invalidResult();
+            const bool lp = hasCell(left, row.left, column.left);
+            const bool rp = hasCell(right, row.right, column.right);
+            if ((status == CellStatus::Different && !(lp && rp))
+                || (status == CellStatus::LeftOnly && (!lp || rp))
+                || (status == CellStatus::RightOnly && (lp || !rp)))
+                return invalidResult();
+            if (!writeRecord(row, &column, token, lp, rp)) return sizeFailure();
+            emittedCell = true;
+        }
+        if (!emittedCell) {
+            // A one-sided row can have only Display/Ignore columns (or no
+            // present participating cells). Keep explicit evidence of it.
+            if (row.status != RowStatus::LeftOnly && row.status != RowStatus::RightOnly)
+                return invalidResult();
+            if (!writeRecord(row, nullptr, QLatin1String(""), false, false)) return sizeFailure();
+        }
+    }
+    *output = writer.take();
+    if (error) error->clear();
+    return true;
+}
+
 QString rowStatusLabel(RowStatus status)
 {
     switch (status) {

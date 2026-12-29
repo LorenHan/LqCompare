@@ -28,6 +28,8 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QTranslator>
+#include <QItemSelectionModel>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
@@ -44,7 +46,9 @@
 #include <QPushButton>
 #include <QSettings>
 #include <QScreen>
+#include <QScrollBar>
 #include <QShortcut>
+#include <QStatusBar>
 #include <QSignalSpy>
 #include <QStandardPaths>
 #include <QStyleFactory>
@@ -2947,6 +2951,292 @@ private slots:
         QVERIFY(!session->isDirty() && !session->canSave());
         QCOMPARE(readFile(leftPath), leftBytes);
         QCOMPARE(readFile(rightPath), rightBytes);
+    }
+
+    void tableDifferenceClipboardReport_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::newRow("mapped-raw-semantic-differences") << 0;
+        QTest::newRow("equal-header-only") << 1;
+        QTest::newRow("left-row-only") << 2;
+        QTest::newRow("right-row-only") << 3;
+        QTest::newRow("repair-invalid-column-mapping") << 4;
+    }
+
+    void tableDifferenceClipboardReport()
+    {
+        QFETCH(int, mode);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath("left.csv"), rightPath = directory.filePath("right.csv");
+        QByteArray leftBytes, rightBytes;
+        Table::CompareOptions options;
+        options.columnMode = Table::ColumnMappingMode::Explicit;
+        options.alignment = Table::RowAlignment::Position;
+        using Role = Table::ColumnRole;
+        if (mode == 0) {
+            leftBytes = QStringLiteral(
+                "id,Label,Measured,Ignore,=memo,Optional\r\n"
+                "A,\"left, \"\"quoted\"\"\r\nline\t\u03b2\",10.00,old,=1+2,\r\n"
+                "B,steady,20,ignore-left,@literal\r\n"
+                "L,left only,30,same,+north,\u2205\r\n"
+                "K,dup same,40,same,text:literal,\r\n"
+                "K,dup changed,41,same,text:-text,\r\n").toUtf8();
+            rightBytes = QByteArray(
+                "Measured,id,=memo,Label,Ignore,Optional\r\n"
+                "40,K,text:literal,dup same,same,\r\n"
+                "10.04,A,-note,\"right, \"\"quoted\"\"\",new\r\n"
+                "20,B,@literal,steady,ignore-right,\r\n"
+                "41,K,-other,dup changed right,same,\r\n"
+                "35,R,+east,right only,same,\r\n");
+            options.alignment = Table::RowAlignment::Key;
+            options.columns = {{0,1,Role::Key}, {1,3,Role::Compare},
+                               {2,0,Role::Compare,true,0.1}, {3,4,Role::Ignore},
+                               {4,2,Role::Compare}, {5,5,Role::Compare}};
+        } else if (mode == 1) {
+            leftBytes = rightBytes = QByteArray("id,value\r\nA,same\r\n");
+            options.columns = {{0,0,Role::Compare}, {1,1,Role::Compare}};
+        } else if (mode == 2 || mode == 3) {
+            leftBytes = QByteArray("id,display\r\n");
+            rightBytes = leftBytes;
+            (mode == 2 ? leftBytes : rightBytes) += "only,visible data\r\n";
+            // A one-sided table is legal even without participating columns.
+            // Its orphan row must not disappear simply because no cell has
+            // a semantic comparison status.
+            options.columns = {{0,0,Role::Ignore}, {1,1,Role::Display}};
+        } else {
+            leftBytes = "left_label\r\nleft\r\n";
+            rightBytes = "right_label\r\nright\r\n";
+            options.columns = {{0,0,Role::Compare}};
+        }
+        writeFile(leftPath,leftBytes);
+        writeFile(rightPath,rightBytes);
+        MainWindow window;
+        window.resize(1320, 820);
+        window.show(); window.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&window));
+        QVERIFY(window.openPaths({leftPath,rightPath}, QStringLiteral("table")));
+        auto *session = qobject_cast<TableCompareSession *>(sessions(window)->currentSession());
+        QVERIFY(session && session->widget());
+        QCOMPARE(session->state(),CompareSession::State::Open);
+        auto &commands = CommandRegistry::instance();
+        const QString clipboardId = QStringLiteral("report.clipboard");
+        const QString fileId = QStringLiteral("report.file");
+        QVERIFY(commands.find(clipboardId) && commands.find(fileId));
+        if (mode == 4) {
+            QVERIFY(!session->comparison().ok());
+            QVERIFY(!commands.find(clipboardId)->enabled);
+            QVERIFY(!commands.trigger(clipboardId));
+        }
+        QString error;
+        QVERIFY2(session->setComparisonOptions(options,&error),qPrintable(error));
+        QVERIFY(session->comparison().ok());
+        // The old app has no report path for any ready table session.
+        QTRY_VERIFY(commands.find(clipboardId)->enabled);
+        // This feature must not silently expose a file-writing path.
+        QVERIFY(!commands.find(fileId)->enabled);
+        auto *left = session->widget()->findChild<QTableView *>("leftTable");
+        auto *right = session->widget()->findChild<QTableView *>("rightTable");
+        auto *rowsOnly = session->widget()->findChild<QCheckBox *>("differenceOnly");
+        auto *colsOnly = session->widget()->findChild<QCheckBox *>("differenceColumnsOnly");
+        QVERIFY(left && right && rowsOnly && colsOnly);
+        if (mode == 0) {
+            QCOMPARE(session->comparison().statistics.equalRows,1);
+            QCOMPARE(session->comparison().statistics.differentRows,3);
+            QCOMPARE(session->comparison().statistics.leftOnlyRows,1);
+            QCOMPARE(session->comparison().statistics.rightOnlyRows,1);
+            QTest::mouseClick(rowsOnly,Qt::LeftButton,Qt::NoModifier,QPoint(6,rowsOnly->height()/2));
+            QTest::mouseClick(colsOnly,Qt::LeftButton,Qt::NoModifier,QPoint(6,colsOnly->height()/2));
+            QTRY_VERIFY(rowsOnly->isChecked() && colsOnly->isChecked());
+            QCOMPARE(left->model()->rowCount(),5);
+            QVERIFY(left->isColumnHidden(3)); // Ignore is not a difference column.
+            session->firstDifference();
+            left->setFocus();
+            QTRY_VERIFY(left->hasFocus());
+            QTest::keyClick(left,Qt::Key_Down);
+            QCOMPARE(left->selectionModel()->selectedRows().size(),1);
+            QVERIFY(session->currentDifference()==1);
+        }
+        const QModelIndex lCurrent=left->currentIndex(), rCurrent=right->currentIndex();
+        const auto lSelection=left->selectionModel()->selectedIndexes();
+        const auto rSelection=right->selectionModel()->selectedIndexes();
+        const QVector<int> scrolls={left->horizontalScrollBar()->value(),left->verticalScrollBar()->value(),
+                                    right->horizontalScrollBar()->value(),right->verticalScrollBar()->value()};
+        const int difference=session->currentDifference();
+        const quint64 revision=session->dirtyRevision();
+        const bool rowsFiltered=rowsOnly->isChecked(), colsFiltered=colsOnly->isChecked();
+        const auto originalLeft=session->leftDocument().rows;
+        const auto originalRight=session->rightDocument().rows;
+        QSignalSpy navigation(session,&TableCompareSession::currentDifferenceChanged);
+        QSignalSpy comparisons(session,&TableCompareSession::comparisonChanged);
+        QSignalSpy dirty(session,&CompareSession::dirtyChanged);
+
+        auto *cb=QApplication::clipboard();
+        struct ClipboardRestore { QClipboard *cb; QString original; ~ClipboardRestore(){ cb->setText(original); } };
+        const ClipboardRestore restore{cb,cb->text()};
+        cb->setText(QStringLiteral("table-report-before-copy"));
+        QVERIFY(commands.trigger(clipboardId));
+        const QString csv=cb->text();
+        QVERIFY(csv!=QStringLiteral("table-report-before-copy"));
+        QVERIFY(csv.endsWith(QStringLiteral("\r\n")));
+        QVERIFY(window.statusBar()->currentMessage().contains(QStringLiteral("CSV")));
+        QVERIFY(window.statusBar()->currentMessage().contains(QStringLiteral("text:")));
+        Table::Document parsed;
+        Table::ParseOptions parse; parse.delimiter=QStringLiteral(",");
+        QVERIFY2(Table::Document::parse(csv.toUtf8(),&parsed,&error,parse),qPrintable(error));
+        const QStringList header=QStringLiteral(
+            "record_kind,row_status,cell_status,left_record_1based,right_record_1based,"
+            "left_column_1based,right_column_1based,left_header_text_json,right_header_text_json,"
+            "left_cell_present,right_cell_present,left_value_text_json,right_value_text_json,duplicate_key"
+        ).split(QLatin1Char(','));
+        QCOMPARE(parsed.headers,header);
+        QCOMPARE(csv.count(QLatin1Char('\n')),parsed.rows.size()+1);
+
+        // Decode the documented transport representation, not the comparison
+        // implementation. Always require text: plus a valid JSON string for
+        // present arbitrary text, including an intentionally empty source.
+        QVector<QStringList> actual;
+        for (auto record : parsed.rows) {
+            QCOMPARE(record.size(),header.size());
+            for (const int c : {7,8,11,12}) {
+                const bool present = c == 7 ? !record.at(5).isEmpty()
+                    : c == 8 ? !record.at(6).isEmpty()
+                    : c == 11 ? record.at(9)==QStringLiteral("1")
+                              : record.at(10)==QStringLiteral("1");
+                if (!present) {
+                    QVERIFY(record.at(c).isEmpty());
+                    continue;
+                }
+                QVERIFY(record.at(c).startsWith(QStringLiteral("text:")));
+                QJsonParseError jsonError;
+                const QByteArray json = "[" + record.at(c).mid(5).toUtf8() + "]";
+                const auto decoded=QJsonDocument::fromJson(json,&jsonError);
+                QCOMPARE(jsonError.error,QJsonParseError::NoError);
+                QVERIFY(decoded.isArray() && decoded.array().size()==1 && decoded.array().first().isString());
+                record[c]=decoded.array().first().toString();
+            }
+            actual.append(record);
+        }
+        const auto number=[](int n){return n>0?QString::number(n):QString();};
+        const auto cell=[&](const QString &rowStatus,const QString &cellStatus,
+                           int lr,int rr,int lc,int rc,const QString &lh,const QString &rh,
+                           bool lp,bool rp,const QString &lv,const QString &rv,bool duplicate=false){
+            return QStringList{QStringLiteral("cell"),rowStatus,cellStatus,
+                number(lr),number(rr),number(lc),number(rc),lh,rh,
+                lp?QStringLiteral("1"):QStringLiteral("0"),rp?QStringLiteral("1"):QStringLiteral("0"),
+                lv,rv,duplicate?QStringLiteral("true"):QStringLiteral("false")};
+        };
+        QVector<QStringList> expected;
+        const QString changed=QStringLiteral("changed"), diff=QStringLiteral("different");
+        const QString leftOnly=QStringLiteral("left_only"), rightOnly=QStringLiteral("right_only");
+        if (mode == 0) {
+            expected << cell(changed,diff,1,2,2,4,"Label","Label",true,true,
+                             QStringLiteral("left, \"quoted\"\r\nline\t\u03b2"),"right, \"quoted\"")
+                     << cell(changed,diff,1,2,5,3,"=memo","=memo",true,true,"=1+2","-note")
+                     << cell(changed,leftOnly,1,2,6,6,"Optional","Optional",true,false,"","")
+                     << cell(changed,rightOnly,2,3,6,6,"Optional","Optional",false,true,"","")
+                     << cell(leftOnly,leftOnly,3,0,1,2,"id","id",true,false,"L","")
+                     << cell(leftOnly,leftOnly,3,0,2,4,"Label","Label",true,false,"left only","")
+                     << cell(leftOnly,leftOnly,3,0,3,1,"Measured","Measured",true,false,"30","")
+                     << cell(leftOnly,leftOnly,3,0,5,3,"=memo","=memo",true,false,"+north","")
+                     << cell(leftOnly,leftOnly,3,0,6,6,"Optional","Optional",true,false,QStringLiteral("\u2205"),"")
+                     << cell(changed,diff,5,4,2,4,"Label","Label",true,true,"dup changed","dup changed right",true)
+                     << cell(changed,diff,5,4,5,3,"=memo","=memo",true,true,"text:-text","-other",true)
+                     << cell(rightOnly,rightOnly,0,5,1,2,"id","id",false,true,"","R")
+                     << cell(rightOnly,rightOnly,0,5,2,4,"Label","Label",false,true,"","right only")
+                     << cell(rightOnly,rightOnly,0,5,3,1,"Measured","Measured",false,true,"","35")
+                     << cell(rightOnly,rightOnly,0,5,5,3,"=memo","=memo",false,true,"","+east")
+                     << cell(rightOnly,rightOnly,0,5,6,6,"Optional","Optional",false,true,"","");
+        } else if (mode == 2 || mode == 3) {
+            expected << QStringList{QStringLiteral("row"),mode==2?leftOnly:rightOnly,QString(),
+                number(mode==2?1:0),number(mode==3?1:0),QString(),QString(),QString(),QString(),
+                QStringLiteral("0"),QStringLiteral("0"),QString(),QString(),QStringLiteral("false")};
+        } else if (mode == 4) {
+            expected << cell(changed,diff,1,1,1,1,"left_label","right_label",true,true,"left","right");
+        }
+        QCOMPARE(actual,expected);
+        QCOMPARE(left->currentIndex(),lCurrent); QCOMPARE(right->currentIndex(),rCurrent);
+        QCOMPARE(left->selectionModel()->selectedIndexes(),lSelection);
+        QCOMPARE(right->selectionModel()->selectedIndexes(),rSelection);
+        QCOMPARE((QVector<int>{left->horizontalScrollBar()->value(),left->verticalScrollBar()->value(),
+                               right->horizontalScrollBar()->value(),right->verticalScrollBar()->value()}),scrolls);
+        QCOMPARE(rowsOnly->isChecked(),rowsFiltered); QCOMPARE(colsOnly->isChecked(),colsFiltered);
+        QCOMPARE(session->currentDifference(),difference); QCOMPARE(session->dirtyRevision(),revision);
+        QCOMPARE(session->leftDocument().rows,originalLeft); QCOMPARE(session->rightDocument().rows,originalRight);
+        QCOMPARE(navigation.count(),0); QCOMPARE(comparisons.count(),0); QCOMPARE(dirty.count(),0);
+        QVERIFY(!session->isDirty() && !session->canSave());
+        QCOMPARE(readFile(leftPath),leftBytes); QCOMPARE(readFile(rightPath),rightBytes);
+    }
+
+    void tableClipboardReportBudgetPreservesPreviousClipboard()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath=directory.filePath("left.csv"),rightPath=directory.filePath("right.csv");
+        // Modest source inputs: one very descriptive source column name is
+        // repeated in the report for each of many normal differing records.
+        // Position alignment is linear; no huge comparison/file allocation.
+        const QByteArray label(2048,'H');
+        QByteArray lb=label+"\r\n", rb=lb;
+        for (int i=0;i<4200;++i) {
+            lb+="left "+QByteArray::number(i)+"\r\n";
+            rb+="right "+QByteArray::number(i)+"\r\n";
+        }
+        writeFile(leftPath,lb); writeFile(rightPath,rb);
+        SessionDocument definition;
+        definition.typeId=QStringLiteral("table");
+        definition.leftPath=leftPath; definition.rightPath=rightPath;
+        definition.settings.insert(QStringLiteral("table.alignment"),int(Table::RowAlignment::Position));
+        const QString path=directory.filePath("bounded.lqsession");
+        QString error;
+        QVERIFY2(definition.save(path,&error),qPrintable(error));
+        MainWindow window;
+        QVERIFY(window.openSessionFile(path));
+        auto *table=qobject_cast<TableCompareSession *>(sessions(window)->currentSession());
+        QVERIFY(table && table->comparison().ok());
+        QCOMPARE(table->comparison().statistics.differentRows,4200);
+        auto &commands=CommandRegistry::instance();
+        const QString id=QStringLiteral("report.clipboard");
+        QVERIFY(commands.find(id));
+        QTRY_VERIFY(commands.find(id)->enabled);
+        auto *cb=QApplication::clipboard();
+        struct ClipboardRestore { QClipboard *cb; QString original; ~ClipboardRestore(){ cb->setText(original); } };
+        const ClipboardRestore restore{cb,cb->text()};
+        const QString sentinel=QStringLiteral("keep entire previous clipboard");
+        cb->setText(sentinel);
+        QVERIFY(commands.trigger(id));
+        QCOMPARE(cb->text(),sentinel);
+        const QString status=window.statusBar()->currentMessage();
+        QVERIFY2(status.contains(QStringLiteral("clipboard"),Qt::CaseInsensitive)
+                 && status.contains(QStringLiteral("limit"),Qt::CaseInsensitive),qPrintable(status));
+        QVERIFY(!table->isDirty());
+        QCOMPARE(readFile(leftPath),lb); QCOMPARE(readFile(rightPath),rb);
+    }
+
+    void clipboardReportOtherContextsRemainUnchanged()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto lp=directory.filePath("left.txt"),rp=directory.filePath("right.txt");
+        writeFile(lp,"old value\n"); writeFile(rp,"new value\n");
+        MainWindow window;
+        auto &commands=CommandRegistry::instance();
+        const QString id=QStringLiteral("report.clipboard");
+        QVERIFY(commands.find(id) && !commands.find(id)->enabled);
+        auto *cb=QApplication::clipboard();
+        struct ClipboardRestore { QClipboard *cb; QString original; ~ClipboardRestore(){ cb->setText(original); } };
+        const ClipboardRestore restore{cb,cb->text()};
+        QVERIFY(window.openComparison(QStringLiteral("text"),lp,rp));
+        QTRY_VERIFY(commands.find(id)->enabled);
+        QVERIFY(commands.trigger(id));
+        const QString text=cb->text();
+        QVERIFY(text.contains(QStringLiteral("old value"))&&text.contains(QStringLiteral("new value")));
+        QVERIFY(!text.startsWith(QStringLiteral("record_kind,")));
+        QVERIFY(window.openComparison(QStringLiteral("hex"),lp,rp));
+        QTRY_VERIFY(!commands.find(id)->enabled);
+        QVERIFY(!commands.trigger(id));
+        QCOMPARE(cb->text(),text);
+        QCOMPARE(readFile(lp),QByteArray("old value\n")); QCOMPARE(readFile(rp),QByteArray("new value\n"));
     }
 
     void findCommandPrefillsSelection_data()

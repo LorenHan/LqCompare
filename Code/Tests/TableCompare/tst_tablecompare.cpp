@@ -1,4 +1,6 @@
 #include <QtTest>
+#include <QJsonArray>
+#include <QJsonDocument>
 
 #include "tablecompare.h"
 
@@ -107,6 +109,9 @@ private slots:
     void exactMatchesDoNotConsumeFuzzyTraversal();
     void longNumericContentWork();
     void resultCellBound();
+    void differenceClipboardCsvTransport();
+    void differenceClipboardCsvEmptyAndRowOnly();
+    void differenceClipboardCsvBoundIsAtomic();
 };
 
 void TableCompareTests::autoNameMapping()
@@ -525,6 +530,129 @@ void TableCompareTests::resultCellBound()
     QVERIFY(!result.ok());
     QVERIFY(result.error.contains(QStringLiteral("result-cell limit")));
     QVERIFY(result.rows.isEmpty());
+}
+
+void TableCompareTests::differenceClipboardCsvTransport()
+{
+    Document left, right;
+    QString error;
+    ParseOptions parse; parse.delimiter=QStringLiteral(",");
+    const QByteArray lb=QStringLiteral("id,=label,optional,number,ignored\r\n"
+        "A,\"literal @, \"\"quoted\"\"\r\nnext\t\u03b2\",,1.00,old\r\n"
+        "B,text:raw,,2.00,old\r\n").toUtf8();
+    const QByteArray rb=QByteArray("number,id,ignored,=label,optional\r\n"
+        "1.04,A,new,@literal\r\n"
+        "2.00,B,new,=1+1,\r\n");
+    QVERIFY2(Document::parse(lb,&left,&error,parse),qPrintable(error));
+    QVERIFY2(Document::parse(rb,&right,&error,parse),qPrintable(error));
+    const auto opts=explicitRules({{0,1,ColumnRole::Key},{1,3,ColumnRole::Compare},
+        {2,4,ColumnRole::Compare},{3,0,ColumnRole::Compare,true,0.1},
+        {4,2,ColumnRole::Ignore}},RowAlignment::Key);
+    const auto result=compare(left,right,opts);
+    QVERIFY2(result.ok(),qPrintable(result.error));
+    QCOMPARE(result.statistics.differentCells,3);
+    QString csv="sentinel";
+    error="previous error";
+    QVERIFY2(differenceReportCsv(left,right,result,&csv,&error),qPrintable(error));
+    QVERIFY(error.isEmpty());
+    QVERIFY(csv.endsWith(QStringLiteral("\r\n")));
+    Document report;
+    QVERIFY2(Document::parse(csv.toUtf8(),&report,&error,parse),qPrintable(error));
+    QCOMPARE(report.headers,QStringLiteral("record_kind,row_status,cell_status,left_record_1based,right_record_1based,"
+        "left_column_1based,right_column_1based,left_header_text_json,right_header_text_json,left_cell_present,"
+        "right_cell_present,left_value_text_json,right_value_text_json,duplicate_key").split(QLatin1Char(',')));
+    QCOMPARE(report.rows.size(),3);
+    QCOMPARE(csv.count(QLatin1Char('\n')),4);
+    const auto decode=[](const QString &field,QString *value){
+        if(!field.startsWith(QStringLiteral("text:"))) return false;
+        QJsonParseError error;
+        const auto decoded=QJsonDocument::fromJson("["+field.mid(5).toUtf8()+"]",&error);
+        if(error.error!=QJsonParseError::NoError||!decoded.isArray()||decoded.array().size()!=1
+            ||!decoded.array().at(0).isString()) return false;
+        *value=decoded.array().at(0).toString();
+        return true;
+    };
+    const auto first=report.rows.at(0);
+    QCOMPARE(first.size(),14);
+    QCOMPARE(first.mid(0,7),QStringList({"cell","changed","different","1","1","2","4"}));
+    QString decoded;
+    QVERIFY(decode(first.at(7),&decoded)); QCOMPARE(decoded,QStringLiteral("=label"));
+    QVERIFY(decode(first.at(8),&decoded)); QCOMPARE(decoded,QStringLiteral("=label"));
+    QCOMPARE(first.mid(9,2),QStringList({"1","1"}));
+    QVERIFY(decode(first.at(11),&decoded));
+    QCOMPARE(decoded,QStringLiteral("literal @, \"quoted\"\r\nnext\t\u03b2"));
+    QVERIFY(decode(first.at(12),&decoded)); QCOMPARE(decoded,QStringLiteral("@literal"));
+    QCOMPARE(first.at(13),QStringLiteral("false"));
+
+    const auto blank=report.rows.at(1);
+    QCOMPARE(blank.mid(0,7),QStringList({"cell","changed","left_only","1","1","3","5"}));
+    QCOMPARE(blank.mid(9,2),QStringList({"1","0"}));
+    QCOMPARE(blank.at(11),QStringLiteral("text:\"\""));
+    QVERIFY(blank.at(12).isEmpty());
+    const auto second=report.rows.at(2);
+    QCOMPARE(second.mid(0,7),QStringList({"cell","changed","different","2","2","2","4"}));
+    QVERIFY(decode(second.at(11),&decoded)); QCOMPARE(decoded,QStringLiteral("text:raw"));
+    QVERIFY(decode(second.at(12),&decoded)); QCOMPARE(decoded,QStringLiteral("=1+1"));
+    // Header/value transport decodes identically even when source text is a
+    // formula-looking ordinary literal. No spreadsheet is run by this test.
+}
+
+void TableCompareTests::differenceClipboardCsvEmptyAndRowOnly()
+{
+    const auto same=table({"Column"},{{"value"}});
+    const auto equal=compare(same,same);
+    QVERIFY(equal.ok());
+    QString csv;
+    QString error;
+    QVERIFY2(differenceReportCsv(same,same,equal,&csv,&error),qPrintable(error));
+    Document report;
+    ParseOptions parse; parse.delimiter=QStringLiteral(",");
+    QVERIFY2(Document::parse(csv.toUtf8(),&report,&error,parse),qPrintable(error));
+    QCOMPARE(report.headers.size(),14);
+    QVERIFY(report.rows.isEmpty());
+    QCOMPARE(csv.count(QLatin1Char('\n')),1);
+
+    const auto empty=table({"Column"},{});
+    const auto opts=explicitRules({{0,0,ColumnRole::Display}});
+    for (bool leftOnly : {true,false}) {
+        const auto &l=leftOnly?same:empty;
+        const auto &r=leftOnly?empty:same;
+        const auto result=compare(l,r,opts);
+        QVERIFY2(result.ok(),qPrintable(result.error));
+        QVERIFY2(differenceReportCsv(l,r,result,&csv,&error),qPrintable(error));
+        QVERIFY2(Document::parse(csv.toUtf8(),&report,&error,parse),qPrintable(error));
+        QCOMPARE(report.rows.size(),1);
+        QCOMPARE(report.rows.first(),QStringList({"row",leftOnly?"left_only":"right_only","",
+              leftOnly?"1":"",leftOnly?"":"1","","","","","0","0","","","false"}));
+    }
+}
+
+void TableCompareTests::differenceClipboardCsvBoundIsAtomic()
+{
+    const auto left=table({"Field"},{{"old, value"}});
+    const auto right=table({"Field"},{{"new value"}});
+    const auto result=compare(left,right,explicitRules({{0,0,ColumnRole::Compare}}));
+    QVERIFY(result.ok());
+    QString full,error;
+    QVERIFY2(differenceReportCsv(left,right,result,&full,&error),qPrintable(error));
+    const QString sentinel=QStringLiteral("prior complete output");
+    QString output=sentinel;
+    QVERIFY(!differenceReportCsv(left,right,result,&output,&error,qint64(full.size())-1));
+    QVERIFY(error.contains(QStringLiteral("limit"),Qt::CaseInsensitive));
+    QCOMPARE(output,sentinel);
+    QVERIFY2(differenceReportCsv(left,right,result,&output,&error,full.size()),qPrintable(error));
+    QCOMPARE(output,full);
+    QVERIFY(error.isEmpty());
+
+    output=sentinel;
+    QVERIFY(!differenceReportCsv(left,right,result,&output,&error,0));
+    QCOMPARE(output,sentinel);
+    QVERIFY(!error.isEmpty());
+    const auto bad=compare(left,right,explicitRules({{0,0,ColumnRole::Ignore}}));
+    QVERIFY(!bad.ok());
+    QVERIFY(!differenceReportCsv(left,right,bad,&output,&error));
+    QCOMPARE(output,sentinel);
+    QVERIFY(!error.isEmpty());
 }
 
 QTEST_GUILESS_MAIN(TableCompareTests)
