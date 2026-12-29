@@ -197,6 +197,7 @@ bool CompareSession::save(QString *error)
         return false;
     }
 
+    const quint64 approvedRevision = dirtyRevision();
     QString subclassReason;
     if (!doSave(&subclassReason)) {
         // 失败**不清脏标记**：内容确实还是没被保存，把标记清掉等于告诉用户
@@ -209,7 +210,16 @@ bool CompareSession::save(QString *error)
         return false;
     }
 
-    setDirty(false);
+    // doSave may publish a committed result to synchronous observers. An edit
+    // made from such a callback is NOT part of the revision just saved.
+    if (dirtyRevision() == approvedRevision) setDirty(false);
+    // Even the clean-state notification can synchronously produce another edit.
+    if (isDirty()) {
+        const QString message = tr("The requested revision was saved, but newer changes are still unsaved. Save again to keep them.");
+        if (error) *error = message;
+        reportError(message);
+        return false;
+    }
     if (error) {
         error->clear();
     }

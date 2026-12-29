@@ -197,8 +197,8 @@ void TextCompareSession::refreshComparisonState(bool contentMayHaveChanged)
 {
     // 只改保存状态时复用现有比较结果，不会隐式选中另一处差异。
     const bool dirty = m_left.isModified() || m_right.isModified();
-    // Pure comparison-rule refreshes do not edit either document. They
-    // must not invalidate close approval for unchanged dirty content.
+    // Pure rule or save-state refreshes do not introduce unsaved edits.
+    // Do not invalidate the approval revision of unchanged dirty content.
     if (contentMayHaveChanged || dirty != isDirty()) setDirty(dirty);
     emit comparisonChanged();
     updateStatus();
@@ -315,7 +315,7 @@ bool TextCompareSession::saveSide(bool left, QString *error)
     Text::Document &document = left ? m_left : m_right;
     if (!document.isModified()) { if (error) error->clear(); return true; }
     if (!document.save(error)) return false;
-    refreshComparisonState();
+    refreshComparisonState(false);
     return true;
 }
 
@@ -331,30 +331,41 @@ bool TextCompareSession::saveSideAs(bool left, const QString &path, bool overwri
     if (left) m_leftPath = document.path(); else m_rightPath = document.path();
     updateTitle();
     emit pathsChanged();
-    refreshComparisonState();
+    refreshComparisonState(false);
     return true;
 }
 
 bool TextCompareSession::doSave(QString *error)
 {
-    if ((m_leftReadOnly && m_left.isModified()) || (m_rightReadOnly && m_right.isModified()))
+    const bool saveLeft = m_left.isModified();
+    const bool saveRight = m_right.isModified();
+    if ((m_leftReadOnly && saveLeft) || (m_rightReadOnly && saveRight))
         return reject(error, tr("A modified side is read-only and cannot be saved."));
     // Preflight every changed side before the first write, so a known conflict
     // cannot produce a partially saved comparison.
-    if (m_left.isModified() && !m_left.checkUnchangedOnDisk(error)) return false;
-    if (m_right.isModified() && !m_right.checkUnchangedOnDisk(error)) return false;
-    if (m_left.isModified() && m_right.isModified()
-        && (m_left.refersToPath(m_right.path()) || m_right.refersToPath(m_left.path())))
+    if (saveLeft && !m_left.checkUnchangedOnDisk(error)) return false;
+    if (saveRight && !m_right.checkUnchangedOnDisk(error)) return false;
+    if (saveLeft && saveRight && (m_left.refersToPath(m_right.path()) || m_right.refersToPath(m_left.path())))
         return reject(error, tr("Both sides refer to the same file. Save one side to a different file first."));
     QString conversion;
-    if (m_left.isModified()) { m_left.bytes(&conversion); if (!conversion.isEmpty()) return reject(error, conversion); }
-    if (m_right.isModified()) { m_right.bytes(&conversion); if (!conversion.isEmpty()) return reject(error, conversion); }
-    const bool savedLeft = m_left.isModified();
-    if (savedLeft && !saveSide(true, error)) return false;
-    if (m_right.isModified() && !saveSide(false, error)) {
-        if (error && savedLeft) *error = tr("The left side was saved, but the right side was not: %1").arg(*error);
+    if (saveLeft) { m_left.bytes(&conversion); if (!conversion.isEmpty()) return reject(error, conversion); }
+    if (saveRight) { m_right.bytes(&conversion); if (!conversion.isEmpty()) return reject(error, conversion); }
+
+    // Document writes are synchronous and do not emit session signals. Save
+    // only the originally approved sides before notifying any observers;
+    // a notification between the writes could edit even an initially clean
+    // right side and otherwise authorize that new content by accident.
+    if (saveLeft && !m_left.save(error)) return false;
+    if (saveRight && !m_right.save(error)) {
+        if (saveLeft) {
+            if (error) *error = tr("The left side was saved, but the right side was not: %1").arg(*error);
+            // The committed left side is real even when the right write
+            // fails; publish the partial state without swallowing the error.
+            refreshComparisonState(false);
+        }
         return false;
     }
+    refreshComparisonState(false);
     return true;
 }
 

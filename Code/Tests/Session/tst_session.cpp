@@ -407,6 +407,53 @@ void TstSession::saveClearsDirtyOnSuccess()
     QCOMPARE(dirtySignals.last(), false);
 }
 
+void TstSession::saveDoesNotClearNewDirtyRevision()
+{
+    class EditingProbe : public ProbeSession {
+    public:
+        bool newEdit = true;
+    protected:
+        bool doSave(QString *error) override
+        {
+            const bool saved = ProbeSession::doSave(error);
+            if (saved && newEdit) setDirty(true);
+            return saved;
+        }
+    } probe;
+    QVERIFY(probe.open());
+    probe.setDirty(true);
+    QString error;
+    QVERIFY(!probe.save(&error));
+    QVERIFY(probe.isDirty() && probe.canSave());
+    QVERIFY(!error.isEmpty());
+    QCOMPARE(probe.saveCalls, 1);
+    probe.newEdit = false;
+    QVERIFY(probe.save(&error));
+    QVERIFY(!probe.isDirty() && error.isEmpty());
+    QCOMPARE(probe.saveCalls, 2);
+}
+
+void TstSession::saveDetectsEditOnFinalDirtySignal()
+{
+    ProbeSession probe;
+    QVERIFY(probe.open());
+    probe.setDirty(true);
+    bool edited = false;
+    connect(&probe, &CompareSession::dirtyChanged, this, [&](bool dirty) {
+        if (!dirty && !edited) {
+            edited = true;
+            probe.setDirty(true);
+        }
+    });
+    QString error;
+    QVERIFY(!probe.save(&error));
+    QVERIFY(edited && probe.isDirty() && probe.canSave());
+    QVERIFY(!error.isEmpty());
+    QCOMPARE(probe.saveCalls, 1);
+    QVERIFY(probe.save(&error));
+    QVERIFY(!probe.isDirty() && error.isEmpty());
+}
+
 void TstSession::saveFailureKeepsTheDirtyFlag()
 {
     ProbeSession probe;

@@ -942,6 +942,196 @@ private slots:
         QVERIFY(!QFileInfo::exists(request.output));
     }
 
+    void saveOnlyCommitsAuthorizedRevision_data()
+    {
+        QTest::addColumn<int>("scenario");
+        QTest::newRow("normal-left") << 0;
+        QTest::newRow("normal-both") << 1;
+        QTest::newRow("benign-rule-refresh") << 2;
+        QTest::newRow("left-new-edit-after-commit") << 3;
+        QTest::newRow("right-new-edit-after-commit") << 4;
+        QTest::newRow("both-left-new-edit") << 5;
+        QTest::newRow("both-right-new-edit") << 6;
+        QTest::newRow("new-right-during-left-save") << 7;
+        QTest::newRow("modified-right-during-left-save") << 8;
+        QTest::newRow("merge-edit-on-saved-status") << 9;
+        QTest::newRow("merge-edit-on-final-clean-signal") << 10;
+        QTest::newRow("partial-right-write-failure") << 11;
+        QTest::newRow("save-one-side-while-other-dirty") << 12;
+    }
+
+    void saveOnlyCommitsAuthorizedRevision()
+    {
+        QFETCH(int, scenario);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto left = directory.filePath(QStringLiteral("left.txt"));
+        const auto right = directory.filePath(QStringLiteral("right.txt"));
+        const auto base = directory.filePath(QStringLiteral("base.txt"));
+        const auto output = directory.filePath(QStringLiteral("output.txt"));
+        const QByteArray originalLeft("old left\n"), originalRight("old right\n"), originalBase("old base\n");
+        const QByteArray approvedLeft("approved left\n"), approvedRight("approved right\n");
+        const QByteArray approvedMerge("approved merged\n"), latest("new unapproved edit\n");
+        writeFile(left, originalLeft);
+        writeFile(right, originalRight);
+        writeFile(base, originalBase);
+
+        const bool merge = scenario == 9 || scenario == 10;
+        const bool rightOnly = scenario == 4;
+        const bool both = scenario == 1 || scenario == 2 || scenario == 5 || scenario == 6
+                       || scenario == 8 || scenario == 11 || scenario == 12;
+        const bool mutation = scenario >= 3 && scenario <= 10;
+        const bool targetLeft = scenario == 3 || scenario == 5;
+        MainWindow window;
+        window.show();
+        auto *area = sessions(window);
+        Cli::Request request;
+        request.sessionType = merge ? QStringLiteral("text-merge") : QStringLiteral("text");
+        request.left = left;
+        request.right = right;
+        if (merge) { request.base = base; request.output = output; }
+        QVERIFY(window.openRequest(request));
+        QPointer<CompareSession> session = area->currentSession();
+        QVERIFY(session);
+        auto *text = qobject_cast<TextCompareSession *>(session.data());
+        auto *merged = qobject_cast<TextMergeSession *>(session.data());
+        if (merge) {
+            QVERIFY(merged && merged->unresolvedCount() == 1);
+            QVERIFY(merged->resolveCurrent(Merge::Resolution::Left));
+            QVERIFY(merged->setOutputText(QString::fromUtf8(approvedMerge)));
+        } else {
+            QVERIFY(text);
+            if (!rightOnly) QVERIFY(text->setText(true, QString::fromUtf8(approvedLeft)));
+            if (both || rightOnly) QVERIFY(text->setText(false, QString::fromUtf8(approvedRight)));
+        }
+        QVERIFY(session->isDirty() && session->canSave());
+
+        bool observerRan = false, editAccepted = false;
+        QSignalSpy errors(session.data(), &CompareSession::errorReported);
+        if (merge) {
+            const auto editAfterCommit = [&] {
+                if (observerRan || readFile(output) != approvedMerge) return;
+                observerRan = true;
+                editAccepted = merged->setOutputText(QString::fromUtf8(latest));
+            };
+            if (scenario == 9)
+                QObject::connect(merged, &CompareSession::statusTextChanged, &window, editAfterCommit);
+            else
+                QObject::connect(merged, &CompareSession::dirtyChanged, &window, [=](bool dirty) {
+                    if (!dirty) editAfterCommit();
+                });
+        } else if (mutation || scenario == 2) {
+            QObject::connect(text, &TextCompareSession::comparisonChanged, &window, [&] {
+                if (observerRan) return;
+                const bool afterRight = rightOnly || scenario == 6;
+                if (afterRight) {
+                    if (readFile(right) != approvedRight || text->rightDocument().isModified()) return;
+                } else if (readFile(left) != approvedLeft || text->leftDocument().isModified()) return;
+                observerRan = true;
+                if (scenario == 2) {
+                    auto options = text->comparisonOptions();
+                    options.ignoreCase = !options.ignoreCase;
+                    text->setComparisonOptions(options);
+                    editAccepted = true;
+                } else {
+                    editAccepted = text->setText(targetLeft, QString::fromUtf8(latest));
+                }
+            });
+        }
+
+        // Force a real post-preflight failure when possible: unchanged,
+        // readable right source, but atomic replacement is not writable.
+        struct PermissionRestore {
+            QString path;
+            QFileDevice::Permissions original;
+            ~PermissionRestore() { if (!path.isEmpty()) QFile::setPermissions(path, original); }
+        } permissions;
+        if (scenario == 11) {
+            permissions.path = right;
+            permissions.original = QFile::permissions(right);
+            const auto writable = QFileDevice::WriteOwner | QFileDevice::WriteUser
+                | QFileDevice::WriteGroup | QFileDevice::WriteOther;
+            if (!QFile::setPermissions(right, permissions.original & ~writable)
+                || QFileInfo(right).isWritable())
+                QSKIP("The test filesystem does not enforce a read-only right source.");
+            QString error;
+            QVERIFY2(text->rightDocument().checkUnchangedOnDisk(&error), qPrintable(error));
+        }
+
+        const quint64 revision = session->dirtyRevision();
+        if (scenario == 12) QVERIFY(text->saveSide(true));
+        else QVERIFY(CommandRegistry::instance().trigger(QStringLiteral("file.save")));
+        if (scenario == 11) {
+            QVERIFY(QFile::setPermissions(right, permissions.original));
+            permissions.path.clear();
+        }
+
+        // The first operation must never write the observer's newer data.
+        QCOMPARE(readFile(base), originalBase);
+        if (merge) {
+            QCOMPARE(readFile(left), originalLeft);
+            QCOMPARE(readFile(right), originalRight);
+            QCOMPARE(readFile(output), approvedMerge);
+        } else {
+            QCOMPARE(readFile(left), rightOnly ? originalLeft : approvedLeft);
+            // The authorized right edit is committed in a two-sided save
+            // before any post-write notification may change its live buffer.
+            QCOMPARE(readFile(right), (both && scenario != 11 && scenario != 12) || rightOnly
+                ? approvedRight : originalRight);
+            QVERIFY(!QFileInfo::exists(output));
+        }
+        const bool pending = mutation || scenario == 11 || scenario == 12;
+        if (mutation) {
+            QVERIFY(observerRan && editAccepted);
+            QVERIFY(session->isDirty() && session->canSave());
+            if (merge) QCOMPARE(merged->outputText(), QString::fromUtf8(latest));
+            else {
+                const auto &document = targetLeft ? text->leftDocument() : text->rightDocument();
+                QVERIFY(document.isModified());
+                QCOMPARE(document.normalizedText(), QString::fromUtf8(latest));
+            }
+            QCOMPARE(errors.count(), 1); // approved data saved; new data still needs explicit Save
+        } else if (scenario == 11) {
+            QVERIFY(session->isDirty() && text->rightDocument().isModified());
+            QVERIFY(!text->leftDocument().isModified());
+            QCOMPARE(errors.count(), 1);
+        } else if (scenario == 12) {
+            QVERIFY(session->isDirty() && text->rightDocument().isModified());
+            QVERIFY(!text->leftDocument().isModified());
+            QCOMPARE(session->dirtyRevision(), revision);
+            QCOMPARE(errors.count(), 0);
+        } else {
+            QVERIFY(!session->isDirty() && !session->canSave());
+            QCOMPARE(errors.count(), 0);
+            if (scenario == 2) QVERIFY(observerRan && editAccepted);
+        }
+
+        int closePrompts = 0;
+        area->setClosePrompt([&](CompareSession *) {
+            ++closePrompts;
+            return SessionArea::CloseChoice::Cancel;
+        });
+        QCOMPARE(window.close(), !pending);
+        QCOMPARE(closePrompts, pending ? 1 : 0);
+        if (pending) {
+            QVERIFY(session && session->isDirty() && area->sessionCount() == 1);
+            // A second, explicit user Save is allowed to write the new revision.
+            const int oldErrors = errors.count();
+            QVERIFY(CommandRegistry::instance().trigger(QStringLiteral("file.save")));
+            QCOMPARE(errors.count(), oldErrors);
+            QVERIFY(!session->isDirty());
+            if (merge) QCOMPARE(readFile(output), latest);
+            else {
+                QCOMPARE(readFile(left), mutation && targetLeft ? latest : (rightOnly ? originalLeft : approvedLeft));
+                QCOMPARE(readFile(right), mutation && !targetLeft ? latest
+                    : (both || rightOnly ? approvedRight : originalRight));
+            }
+            QCOMPARE(closePrompts, 1);
+            QVERIFY(window.close());
+            QCOMPARE(closePrompts, 1);
+        }
+    }
+
     void homeAvailabilityAndQuickAccessAreReal()
     {
         MainWindow window;

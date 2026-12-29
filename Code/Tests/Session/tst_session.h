@@ -45,6 +45,8 @@ private slots:
     void saveRefusesWhenSessionIsNotOpen();
     void saveRefusesWhenNothingChanged();
     void saveClearsDirtyOnSuccess();
+    void saveDoesNotClearNewDirtyRevision();
+    void saveDetectsEditOnFinalDirtySignal();
     void saveFailureKeepsTheDirtyFlag();
     void canSaveCanBeOverriddenByTheSessionType();
     void closeIsIdempotent();
