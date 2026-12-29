@@ -20,6 +20,7 @@
 
 #include <QAction>
 #include <QApplication>
+#include <QCheckBox>
 #include <QClipboard>
 #include <QDir>
 #include <QDialogButtonBox>
@@ -51,6 +52,7 @@
 #include <QTableView>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QTextOption>
 #include <QTimer>
 #include <QWindow>
 
@@ -2991,6 +2993,67 @@ private slots:
         QVERIFY(!session->isDirty());
         QCOMPARE(readFile(leftPath), leftBytes);
         QCOMPARE(readFile(rightPath), rightBytes);
+    }
+
+    void textWhitespaceVisibilityIsPerView()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath("left.txt"), rightPath = directory.filePath("right.txt");
+        const auto otherLeft = directory.filePath("other-left.txt"), otherRight = directory.filePath("other-right.txt");
+        const QByteArray leftBytes("\tleft value\nanchor\n"), rightBytes("    right value\nanchor\n");
+        writeFile(leftPath, leftBytes);
+        writeFile(rightPath, rightBytes);
+        writeFile(otherLeft, leftBytes);
+        writeFile(otherRight, rightBytes);
+        MainWindow window;
+        window.resize(1280, 800);
+        window.show();
+        window.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&window));
+        auto *area = sessions(window);
+        auto *first = qobject_cast<TextCompareSession *>(window.openComparison("text", leftPath, rightPath));
+        QVERIFY(first && area && first->widget());
+        first->setReadOnly(true, true);
+        const auto control = [](TextCompareSession *session) {
+            return session->widget()->findChild<QCheckBox *>(QStringLiteral("showWhitespace"));
+        };
+        const auto showMarks = [](TextCompareSession *session) {
+            const auto *left = session->widget()->findChild<TextPane *>("leftTextPane");
+            const auto *right = session->widget()->findChild<TextPane *>("rightTextPane");
+            return left && right
+                && left->document()->defaultTextOption().flags().testFlag(QTextOption::ShowTabsAndSpaces)
+                && right->document()->defaultTextOption().flags().testFlag(QTextOption::ShowTabsAndSpaces);
+        };
+        auto *firstToggle = control(first);
+        QVERIFY(firstToggle && firstToggle->isEnabled() && !firstToggle->isChecked());
+        QVERIFY(!showMarks(first));
+        const int differenceCount = first->differenceCount();
+        const auto revision = first->dirtyRevision();
+        QTest::mouseClick(firstToggle, Qt::LeftButton);
+        QTRY_VERIFY(firstToggle->isChecked());
+        QVERIFY(showMarks(first));
+
+        auto *second = qobject_cast<TextCompareSession *>(window.openComparison("text", otherLeft, otherRight));
+        QVERIFY(second && second != first);
+        auto *secondToggle = control(second);
+        QVERIFY(secondToggle && !secondToggle->isChecked());
+        QVERIFY(!showMarks(second));
+        area->setCurrentWidget(first->widget());
+        QTRY_VERIFY(firstToggle->isVisible());
+        QVERIFY(firstToggle->isChecked());
+        QVERIFY(showMarks(first));
+        QCOMPARE(first->differenceCount(), differenceCount);
+        QCOMPARE(first->dirtyRevision(), revision);
+        QVERIFY(CommandRegistry::instance().trigger(QStringLiteral("file.reload")));
+        QVERIFY(firstToggle->isChecked());
+        QVERIFY(showMarks(first));
+        QVERIFY(!secondToggle->isChecked() && !showMarks(second));
+        QVERIFY(!first->isDirty() && !second->isDirty());
+        QCOMPARE(readFile(leftPath), leftBytes);
+        QCOMPARE(readFile(rightPath), rightBytes);
+        QCOMPARE(readFile(otherLeft), leftBytes);
+        QCOMPARE(readFile(otherRight), rightBytes);
     }
 
     void findCommandMatchCaseIsPerTextSession()

@@ -18,12 +18,14 @@
 #include <QMimeData>
 #include <QPainter>
 #include <QPushButton>
+#include <QScopedValueRollback>
 #include <QScrollBar>
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
 #include <QTextBlock>
+#include <QTextOption>
 #include <QVBoxLayout>
 
 namespace LqCompare {
@@ -234,6 +236,10 @@ TextCompareView::TextCompareView(TextCompareSession *session, QWidget *parent)
     auto *findButton = command(tr("Find…"), QStringLiteral("findText"), [session] { session->findText(); });
     findButton->setToolTip(tr("Find text in the active file. Default shortcuts: F3 for the next match, Shift+F3 for the previous match."));
     toolbar->addStretch();
+    auto *showWhitespace = new QCheckBox(tr("Show whitespace"), this);
+    showWhitespace->setObjectName(QStringLiteral("showWhitespace"));
+    showWhitespace->setToolTip(tr("Show spaces and tabs in both panes without changing the comparison or file contents."));
+    toolbar->addWidget(showWhitespace);
     layout->addLayout(toolbar);
 
     auto *rules = new QHBoxLayout;
@@ -304,6 +310,25 @@ TextCompareView::TextCompareView(TextCompareSession *session, QWidget *parent)
     splitter->setStretchFactor(0, 1);
     splitter->setStretchFactor(1, 1);
     layout->addWidget(splitter, 1);
+    connect(showWhitespace, &QCheckBox::toggled, this, [this](bool visible) {
+        const int vertical[] = {m_panes[0]->verticalScrollBar()->value(), m_panes[1]->verticalScrollBar()->value()};
+        const int horizontal[] = {m_panes[0]->horizontalScrollBar()->value(), m_panes[1]->horizontalScrollBar()->value()};
+        // This is only a display option. Preserve the existing layout flags,
+        // cursor selections, and the two scroll positions during relayout.
+        const QScopedValueRollback<bool> scrolling(m_scrolling, true);
+        for (TextPane *pane : m_panes) {
+            auto option = pane->document()->defaultTextOption();
+            auto flags = option.flags();
+            flags.setFlag(QTextOption::ShowTabsAndSpaces, visible);
+            option.setFlags(flags);
+            pane->document()->setDefaultTextOption(option);
+            pane->viewport()->update();
+        }
+        for (int side = 0; side < 2; ++side) {
+            m_panes[side]->verticalScrollBar()->setValue(vertical[side]);
+            m_panes[side]->horizontalScrollBar()->setValue(horizontal[side]);
+        }
+    });
     m_summary = new QLabel(this);
     m_summary->setWordWrap(true);
     m_summary->setObjectName(QStringLiteral("textComparisonSummary"));

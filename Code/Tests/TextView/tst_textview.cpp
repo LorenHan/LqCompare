@@ -1,5 +1,6 @@
 #include <QtTest>
 #include <QFile>
+#include <QImage>
 #include "../Support/savefilepickerdriver.h"
 #include "../Support/finddialogdriver.h"
 #include <QClipboard>
@@ -22,6 +23,7 @@
 #include <QElapsedTimer>
 #include <QAbstractTextDocumentLayout>
 #include <QTextBlock>
+#include <QTextOption>
 #include "textcomparesession.h"
 #include "mergeoutput.h"
 #include "textcompareview.h"
@@ -837,6 +839,201 @@ private slots:
         QVERIFY(!session.isDirty());
         QCOMPARE(readFile(leftPath), leftBytes);
         QCOMPARE(readFile(rightPath), rightBytes);
+    }
+
+    void showWhitespaceDisplaysBothTextPanes()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath("left.txt"), rightPath = directory.filePath("right.txt");
+        const QByteArray leftBytes("\tvalue\nstable\n"), rightBytes("    value\nstable\n");
+        writeFile(leftPath, leftBytes);
+        writeFile(rightPath, rightBytes);
+        TextCompareSession session(leftPath, rightPath);
+        QVERIFY(session.open());
+        QScopedPointer<QWidget> widget(session.createWidget());
+        auto *left = widget->findChild<TextPane *>("leftTextPane");
+        auto *right = widget->findChild<TextPane *>("rightTextPane");
+        QVERIFY(left && right);
+        widget->resize(1250, 700);
+        widget->show();
+        widget->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        auto *toggle = widget->findChild<QCheckBox *>(QStringLiteral("showWhitespace"));
+        QVERIFY(toggle && toggle->isVisible() && toggle->isEnabled());
+        QVERIFY(!toggle->isChecked());
+        QVERIFY(session.differenceCount() > 0);
+        QVERIFY(session.goToLine(2, true));
+        QVERIFY(session.goToLine(2, false));
+        toggle->setFocus();
+        QCoreApplication::processEvents();
+
+        const auto flagsLeft = left->document()->defaultTextOption().flags();
+        const auto flagsRight = right->document()->defaultTextOption().flags();
+        QVERIFY(!flagsLeft.testFlag(QTextOption::ShowTabsAndSpaces));
+        QVERIFY(!flagsRight.testFlag(QTextOption::ShowTabsAndSpaces));
+        const auto indentation = [](TextPane *pane, int chars) {
+            const auto row = pane->lineNumbers().indexOf(0);
+            const auto block = pane->document()->findBlockByNumber(row);
+            if (row < 0 || !block.isValid()) return QRect();
+            QTextCursor first(block), end(block);
+            end.setPosition(block.position() + chars);
+            const QRect from = pane->cursorRect(first), to = pane->cursorRect(end);
+            return QRect(from.left(), from.top(), to.left() - from.left(), from.height());
+        };
+        const QRect leftIndent = indentation(left, 1), rightIndent = indentation(right, 4);
+        QVERIFY(leftIndent.isValid() && left->viewport()->rect().contains(leftIndent));
+        QVERIFY(rightIndent.isValid() && right->viewport()->rect().contains(rightIndent));
+        const QImage beforeLeft = left->viewport()->grab(leftIndent).toImage();
+        const QImage beforeRight = right->viewport()->grab(rightIndent).toImage();
+        QVERIFY(!beforeLeft.isNull() && !beforeRight.isNull());
+
+        QTest::mouseClick(toggle, Qt::LeftButton);
+        QTRY_VERIFY(toggle->isChecked());
+        QCoreApplication::processEvents();
+        QCOMPARE(left->document()->defaultTextOption().flags(), flagsLeft | QTextOption::ShowTabsAndSpaces);
+        QCOMPARE(right->document()->defaultTextOption().flags(), flagsRight | QTextOption::ShowTabsAndSpaces);
+        QCOMPARE(indentation(left, 1), leftIndent);
+        QCOMPARE(indentation(right, 4), rightIndent);
+        // Inspect the actual rendered indentation, not merely a setting bit.
+        const QImage shownLeft = left->viewport()->grab(leftIndent).toImage();
+        const QImage shownRight = right->viewport()->grab(rightIndent).toImage();
+        QCOMPARE(shownLeft.size(), beforeLeft.size());
+        QCOMPARE(shownRight.size(), beforeRight.size());
+        QVERIFY(shownLeft != beforeLeft);
+        QVERIFY(shownRight != beforeRight);
+
+        QTest::mouseClick(toggle, Qt::LeftButton);
+        QTRY_VERIFY(!toggle->isChecked());
+        QCoreApplication::processEvents();
+        QCOMPARE(left->document()->defaultTextOption().flags(), flagsLeft);
+        QCOMPARE(right->document()->defaultTextOption().flags(), flagsRight);
+        QCOMPARE(left->viewport()->grab(leftIndent).toImage(), beforeLeft);
+        QCOMPARE(right->viewport()->grab(rightIndent).toImage(), beforeRight);
+        QVERIFY(!session.isDirty());
+        QCOMPARE(readFile(leftPath), leftBytes);
+        QCOMPARE(readFile(rightPath), rightBytes);
+    }
+
+    void showWhitespacePreservesSelectionsScrollAndExactSource()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath("left.txt"), rightPath = directory.filePath("right.txt");
+        const QString prefix = QStringLiteral("\t A\u00a0B\u2028C ");
+        const QString tail(200, QLatin1Char('x'));
+        QStringList leftRows, rightRows;
+        for (int i = 0; i < 120; ++i) {
+            const QString row = prefix + QString::number(i) + tail;
+            leftRows.append(row);
+            rightRows.append(i == 49 ? row + QStringLiteral("right") : row);
+        }
+        const QByteArray leftBytes = (leftRows.join(QLatin1Char('\n')) + QLatin1Char('\n')).toUtf8();
+        const QByteArray rightBytes = (rightRows.join(QLatin1Char('\n')) + QLatin1Char('\n')).toUtf8();
+        writeFile(leftPath, leftBytes);
+        writeFile(rightPath, rightBytes);
+        TextCompareSession session(leftPath, rightPath);
+        QVERIFY(session.open());
+        QScopedPointer<QWidget> widget(session.createWidget());
+        auto *left = widget->findChild<TextPane *>("leftTextPane");
+        auto *right = widget->findChild<TextPane *>("rightTextPane");
+        auto *toggle = widget->findChild<QCheckBox *>(QStringLiteral("showWhitespace"));
+        widget->resize(1250, 700);
+        widget->show();
+        widget->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        QVERIFY(left && right && toggle && toggle->isVisible());
+        QVERIFY(!toggle->isChecked());
+        for (TextPane *pane : {left, right}) {
+            const auto row = pane->lineNumbers().indexOf(49);
+            QVERIFY(row >= 0);
+            const auto block = pane->document()->findBlockByNumber(row);
+            QVERIFY(block.isValid());
+            QTextCursor cursor(block);
+            cursor.setPosition(block.position() + prefix.size());
+            cursor.setPosition(block.position(), QTextCursor::KeepAnchor);
+            pane->setTextCursor(cursor);
+            QVERIFY(pane->horizontalScrollBar()->maximum() > 30);
+            QVERIFY(pane->verticalScrollBar()->maximum() > 15);
+        }
+        left->verticalScrollBar()->setValue(15);
+        left->horizontalScrollBar()->setValue(30);
+        right->horizontalScrollBar()->setValue(40);
+        toggle->setFocus();
+        QCoreApplication::processEvents();
+
+        const auto leftCursor = left->textCursor(), rightCursor = right->textCursor();
+        const auto leftRaw = left->document()->toRawText(), rightRaw = right->document()->toRawText();
+        const auto leftNumbers = left->lineNumbers(), rightNumbers = right->lineNumbers();
+        const auto leftColors = rowColours(left), rightColors = rowColours(right);
+        const auto leftVertical = left->verticalScrollBar()->value(), rightVertical = right->verticalScrollBar()->value();
+        const auto leftHorizontal = left->horizontalScrollBar()->value(), rightHorizontal = right->horizontalScrollBar()->value();
+        QVERIFY(leftVertical > 0 && rightVertical > 0 && leftHorizontal > 0 && rightHorizontal > 0);
+        const int count = session.differenceCount(), current = session.currentDifference();
+        const quint64 revision = session.dirtyRevision();
+        QSignalSpy comparisons(&session, &TextCompareSession::comparisonChanged);
+        for (bool enabled : {true, false, true}) {
+            QTest::mouseClick(toggle, Qt::LeftButton);
+            QTRY_COMPARE(toggle->isChecked(), enabled);
+            QCoreApplication::processEvents();
+            QCOMPARE(left->document()->defaultTextOption().flags().testFlag(QTextOption::ShowTabsAndSpaces), enabled);
+            QCOMPARE(right->document()->defaultTextOption().flags().testFlag(QTextOption::ShowTabsAndSpaces), enabled);
+            QCOMPARE(left->textCursor().position(), leftCursor.position());
+            QCOMPARE(left->textCursor().anchor(), leftCursor.anchor());
+            QCOMPARE(right->textCursor().position(), rightCursor.position());
+            QCOMPARE(right->textCursor().anchor(), rightCursor.anchor());
+            QCOMPARE(left->verticalScrollBar()->value(), leftVertical);
+            QCOMPARE(right->verticalScrollBar()->value(), rightVertical);
+            QCOMPARE(left->horizontalScrollBar()->value(), leftHorizontal);
+            QCOMPARE(right->horizontalScrollBar()->value(), rightHorizontal);
+            QCOMPARE(left->lineNumbers(), leftNumbers);
+            QCOMPARE(right->lineNumbers(), rightNumbers);
+            QCOMPARE(left->document()->toRawText(), leftRaw);
+            QCOMPARE(right->document()->toRawText(), rightRaw);
+            QCOMPARE(rowColours(left), leftColors);
+            QCOMPARE(rowColours(right), rightColors);
+            QCOMPARE(session.currentDifference(), current);
+            QCOMPARE(session.differenceCount(), count);
+            QCOMPARE(session.dirtyRevision(), revision);
+            QCOMPARE(comparisons.count(), 0);
+            QVERIFY(!session.isDirty());
+        }
+        // Copy from the actual view while native marks are visible. The tab,
+        // NBSP, and Unicode line separator must stay original characters.
+        left->setFocus();
+        QTRY_VERIFY(left->hasFocus());
+        QTest::keySequence(left, QKeySequence::Copy);
+        QCOMPARE(QApplication::clipboard()->text(), prefix);
+        right->setFocus();
+        QTRY_VERIFY(right->hasFocus());
+        QTest::keySequence(right, QKeySequence::Copy);
+        QCOMPARE(QApplication::clipboard()->text(), prefix);
+
+        // Ordinary buffered edit + real Save control writes the original
+        // characters, and changing/reloading data keeps this view's option.
+        const QString edited = QStringLiteral("\t edited  value\n");
+        QVERIFY(session.setText(false, edited));
+        QVERIFY(session.isDirty() && toggle->isChecked());
+        const auto dirtyRevision = session.dirtyRevision();
+        QSignalSpy whileDirty(&session, &TextCompareSession::comparisonChanged);
+        QTest::mouseClick(toggle, Qt::LeftButton);
+        QTRY_VERIFY(!toggle->isChecked());
+        QTest::mouseClick(toggle, Qt::LeftButton);
+        QTRY_VERIFY(toggle->isChecked());
+        QCOMPARE(session.dirtyRevision(), dirtyRevision);
+        QCOMPARE(whileDirty.count(), 0);
+        auto *save = widget->findChild<QPushButton *>(QStringLiteral("saveRight"));
+        QVERIFY(save && save->isEnabled());
+        save->click();
+        QVERIFY(!session.isDirty());
+        QCOMPARE(readFile(rightPath), edited.toUtf8());
+        QCOMPARE(readFile(leftPath), leftBytes);
+        QVERIFY(session.reload());
+        QVERIFY(toggle->isChecked());
+        QVERIFY(left->document()->defaultTextOption().flags().testFlag(QTextOption::ShowTabsAndSpaces));
+        QVERIFY(right->document()->defaultTextOption().flags().testFlag(QTextOption::ShowTabsAndSpaces));
+        QCOMPARE(readFile(leftPath), leftBytes);
+        QCOMPARE(readFile(rightPath), edited.toUtf8());
     }
 
     void findDialogMatchCaseControlsRepeatNavigation_data()
