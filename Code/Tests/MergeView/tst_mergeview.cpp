@@ -63,6 +63,8 @@ private slots:
     void zeroWidthConflictAndMissingFinalNewline();
     void eolAndEncodingArePreserved();
     void externalChangeAndInputProtection();
+    void outputSelectionKeepsConfirmedDestinationSnapshot_data();
+    void outputSelectionKeepsConfirmedDestinationSnapshot();
     void reselectingMergeOutputThroughParentAliasKeepsProtection();
     void reloadDoesNotAcceptExternalOutputChange();
     void failedReloadPreservesResult();
@@ -259,6 +261,63 @@ void MergeViewTests::eolAndEncodingArePreserved()
     TextMergeSession s(f.base,f.left,f.right,f.output); QVERIFY(s.open()); QCOMPARE(s.unresolvedCount(),0);
     QVERIFY(s.save()); QCOMPARE(readFile(f.output),QByteArray::fromHex("efbbbf")+"A\r\nB\n");
 }
+void MergeViewTests::outputSelectionKeepsConfirmedDestinationSnapshot_data()
+{
+    QTest::addColumn<int>("scenario");
+    QTest::newRow("confirmed-unchanged") << 0;
+    QTest::newRow("changed-after-confirmation") << 1;
+    QTest::newRow("deleted-after-confirmation") << 2;
+    QTest::newRow("replaced-with-same-bytes") << 3;
+    QTest::newRow("absent-then-created") << 4;
+    QTest::newRow("mismatched-path") << 5;
+    QTest::newRow("confirmed-absent") << 6;
+}
+void MergeViewTests::outputSelectionKeepsConfirmedDestinationSnapshot()
+{
+    QFETCH(int, scenario);
+    Fixture f;
+    QVERIFY(f.write("base\n", "left\n", "right\n"));
+    const QString target = f.directory.filePath(QStringLiteral("target.txt"));
+    const QString backup = f.directory.filePath(QStringLiteral("backup.txt"));
+    const QString different = f.directory.filePath(QStringLiteral("different.txt"));
+    if (scenario != 4 && scenario != 6) QVERIFY(writeFile(target, "existing\n"));
+    TextMergeSession session(f.base, f.left, f.right, f.output);
+    QVERIFY(session.open());
+    QVERIFY(session.resolveCurrent(Resolution::Left));
+    QVERIFY(session.isDirty());
+    Merge::OutputFile approval;
+    QString error;
+    QVERIFY2(approval.setPath(target, {}, &error), qPrintable(error));
+    if (scenario == 1 || scenario == 4) QVERIFY(writeFile(target, "external data\n"));
+    if (scenario == 2) QVERIFY(QFile::remove(target));
+    if (scenario == 3) {
+        QVERIFY(QFile::rename(target, backup));
+        QVERIFY(writeFile(target, "existing\n"));
+    }
+    const bool allowed = scenario == 0 || scenario == 6;
+    QCOMPARE(session.setOutputPath(scenario == 5 ? different : target, true, &error, &approval), allowed);
+    if (allowed) {
+        QCOMPARE(session.outputPath(), target);
+        QVERIFY2(session.save(&error), qPrintable(error));
+        QCOMPARE(readFile(target), QByteArray("left\n"));
+        QVERIFY(!session.isDirty());
+    } else {
+        QVERIFY(!error.isEmpty());
+        QCOMPARE(session.outputPath(), f.output);
+        QVERIFY(session.isDirty());
+        QCOMPARE(session.outputText(), QStringLiteral("left\n"));
+        if (scenario == 2) QVERIFY(!QFileInfo::exists(target));
+        else QCOMPARE(readFile(target), (scenario == 1 || scenario == 4)
+            ? QByteArray("external data\n") : QByteArray("existing\n"));
+        if (scenario == 3) QCOMPARE(readFile(backup), QByteArray("existing\n"));
+    }
+    QCOMPARE(readFile(f.base), QByteArray("base\n"));
+    QCOMPARE(readFile(f.left), QByteArray("left\n"));
+    QCOMPARE(readFile(f.right), QByteArray("right\n"));
+    QVERIFY(!QFileInfo::exists(f.output));
+    QVERIFY(!QFileInfo::exists(different));
+}
+
 void MergeViewTests::externalChangeAndInputProtection()
 {
     Fixture f; QVERIFY(f.write("b\n","L\n","b\n")); QVERIFY(writeFile(f.output,"old\n"));

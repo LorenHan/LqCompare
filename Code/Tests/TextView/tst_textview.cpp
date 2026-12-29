@@ -21,6 +21,7 @@
 #include <QAbstractTextDocumentLayout>
 #include <QTextBlock>
 #include "textcomparesession.h"
+#include "mergeoutput.h"
 #include "textcompareview.h"
 
 using namespace LqCompare;
@@ -378,6 +379,63 @@ private slots:
         QCOMPARE(session.leftDocument().normalizedText(), QStringLiteral("Hello\n"));
         QCOMPARE(session.sessionSettings()->value("text.ignoreCase").toBool(), true);
     }
+    void saveAsCarriesDestinationSnapshotIntoWriter_data()
+    {
+        QTest::addColumn<int>("scenario");
+        QTest::newRow("confirmed-unchanged") << 0;
+        QTest::newRow("changed-after-confirmation") << 1;
+        QTest::newRow("deleted-after-confirmation") << 2;
+        QTest::newRow("replaced-with-same-bytes") << 3;
+        QTest::newRow("absent-then-created") << 4;
+        QTest::newRow("mismatched-path") << 5;
+        QTest::newRow("confirmed-absent") << 6;
+    }
+    void saveAsCarriesDestinationSnapshotIntoWriter()
+    {
+        QFETCH(int, scenario);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto left = directory.filePath("left.txt"), right = directory.filePath("right.txt");
+        const auto target = directory.filePath("target.txt"), backup = directory.filePath("backup.txt");
+        const auto different = directory.filePath("different.txt");
+        writeFile(left, "left source\n");
+        writeFile(right, "right source\n");
+        if (scenario != 4 && scenario != 6) writeFile(target, "existing\n");
+        TextCompareSession session(left, right);
+        QVERIFY(session.open());
+        QVERIFY(session.setText(false, QStringLiteral("approved content\n")));
+
+        Merge::OutputFile approval;
+        QString error;
+        QVERIFY2(approval.setPath(target, {}, &error), qPrintable(error));
+        if (scenario == 1 || scenario == 4) writeFile(target, "external data\n");
+        if (scenario == 2) QVERIFY(QFile::remove(target));
+        if (scenario == 3) {
+            QVERIFY(QFile::rename(target, backup));
+            writeFile(target, "existing\n");
+        }
+
+        const bool allowed = scenario == 0 || scenario == 6;
+        QCOMPARE(session.saveSideAs(false, scenario == 5 ? different : target, true, &error, &approval), allowed);
+        QCOMPARE(readFile(left), QByteArray("left source\n"));
+        QCOMPARE(readFile(right), QByteArray("right source\n"));
+        QVERIFY(!QFileInfo::exists(different));
+        if (allowed) {
+            QCOMPARE(readFile(target), QByteArray("approved content\n"));
+            QCOMPARE(session.rightPath(), target);
+            QVERIFY(!session.isDirty());
+        } else {
+            QVERIFY(!error.isEmpty());
+            QCOMPARE(session.rightPath(), right);
+            QVERIFY(session.isDirty());
+            QCOMPARE(session.rightDocument().normalizedText(), QStringLiteral("approved content\n"));
+            if (scenario == 2) QVERIFY(!QFileInfo::exists(target));
+            else QCOMPARE(readFile(target), (scenario == 1 || scenario == 4)
+                ? QByteArray("external data\n") : QByteArray("existing\n"));
+            if (scenario == 3) QCOMPARE(readFile(backup), QByteArray("existing\n"));
+        }
+    }
+
     void saveAsProtectsOtherSide()
     {
         QTemporaryDir directory;

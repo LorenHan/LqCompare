@@ -265,6 +265,23 @@ bool OutputFile::setPath(const QString &path, const QStringList &inputPaths, QSt
 }
 
 QString OutputFile::path() const { return m_path; }
+QString OutputFile::resolvedPath() const
+{
+    return m_path.isEmpty() || m_canonicalParent.isEmpty() ? QString()
+        : QDir(m_canonicalParent).filePath(QFileInfo(m_path).fileName());
+}
+bool OutputFile::matchesPath(const QString &path) const
+{
+    return !m_path.isEmpty() && !path.isEmpty() && samePath(m_path, absolutePath(path));
+}
+bool OutputFile::sameDestinationSnapshot(const OutputFile &other) const
+{
+    // The input protections can differ (the merge session adds its inputs)
+    // but its destination must be the same revision the user approved.
+    return matchesPath(other.m_path) && samePath(m_canonicalParent, other.m_canonicalParent)
+        && !m_parentIdentity.isEmpty() && m_parentIdentity == other.m_parentIdentity
+        && m_exists == other.m_exists && m_identity == other.m_identity && m_digest == other.m_digest;
+}
 bool OutputFile::hasSaved() const { return m_hasSaved; }
 
 bool OutputFile::checkUnchanged(QString *error) const
@@ -290,7 +307,7 @@ bool OutputFile::save(const QByteArray &bytes, QString *error)
     if (!checkUnchanged(error)) return false;
     // Use the previously resolved directory so a retargeted parent symlink is
     // never followed by QSaveFile. The public path is still rechecked below.
-    QSaveFile file(QDir(m_canonicalParent).filePath(QFileInfo(m_path).fileName()));
+    QSaveFile file(resolvedPath());
     file.setDirectWriteFallback(false);
     if (!file.open(QIODevice::WriteOnly))
         return fail(error, QStringLiteral("Cannot open merge output %1: %2").arg(m_path, file.errorString()));

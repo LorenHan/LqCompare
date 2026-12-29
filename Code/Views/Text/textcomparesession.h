@@ -50,7 +50,8 @@ public:
     void setComparisonOptions(const Text::CompareOptions &options);
     bool setText(bool left, const QString &text, QString *error = nullptr);
     bool saveSide(bool left, QString *error = nullptr);
-    bool saveSideAs(bool left, const QString &path, bool overwrite, QString *error = nullptr);
+    bool saveSideAs(bool left, const QString &path, bool overwrite, QString *error = nullptr,
+                    const Merge::OutputFile *approval = nullptr);
     bool setEncoding(bool left, const QByteArray &codec, QString *error = nullptr);
     void setLineEnding(bool left, Text::Eol eol);
 

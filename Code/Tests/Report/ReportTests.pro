@@ -6,8 +6,7 @@ CONFIG -= app_bundle
 TARGET = tst_report
 include(../../Services/Text/text.pri)
 include(../../Services/Report/report.pri)
-# Link the same destination guard as the application (services.pri includes Merge).
-SOURCES += ../../Services/Merge/mergeoutput.cpp
+# Text's standalone output guard is also used by report export.
 SOURCES += tst_report.cpp ../../Services/Files/pathname.cpp
 DISTFILES += fixtures/text-left.txt fixtures/text-right.txt
 DESTDIR = $$OUT_PWD/bin

@@ -319,7 +319,8 @@ bool TextCompareSession::saveSide(bool left, QString *error)
     return true;
 }
 
-bool TextCompareSession::saveSideAs(bool left, const QString &path, bool overwrite, QString *error)
+bool TextCompareSession::saveSideAs(bool left, const QString &path, bool overwrite, QString *error,
+                                    const Merge::OutputFile *approval)
 {
     if (state() != State::Open) return reject(error, tr("This session is not open."));
     if (isSideReadOnly(left)) return reject(error, tr("This side is read-only and cannot be saved."));
@@ -327,7 +328,7 @@ bool TextCompareSession::saveSideAs(bool left, const QString &path, bool overwri
     const Text::Document &other = left ? m_right : m_left;
     if (other.refersToPath(path))
         return reject(error, tr("Save As cannot overwrite the other side of this comparison. Copy the difference into that side and save it instead."));
-    if (!document.saveAs(path, overwrite, error)) return false;
+    if (!document.saveAs(path, overwrite, error, approval)) return false;
     if (left) m_leftPath = document.path(); else m_rightPath = document.path();
     updateTitle();
     emit pathsChanged();

@@ -5,6 +5,7 @@
 #include "logging.h"
 #include "ribbonlayout.h"
 #include "sessionarea.h"
+#include "confirmedsavepath.h"
 #include "comparesession.h"
 #include "textcomparesession.h"
 #include "foldercomparesession.h"
@@ -249,25 +250,33 @@ void MainWindow::registerCommands()
     add({"file.saveas", "UI-007", "界面", tr("Save As"), tr("Save the active session to a new file."),
          icon("ribbon_saveas.svg"), QKeySequence::SaveAs,
          [this]() {
-             auto *session = m_sessions->currentSession();
-             if (auto *text = qobject_cast<TextCompareSession *>(session)) {
+             const QPointer<CompareSession> session(m_sessions->currentSession());
+             if (const QPointer<TextCompareSession> text(qobject_cast<TextCompareSession *>(session.data())); text) {
                  QStringList sides;
                  if (!text->isSideReadOnly(true)) sides.append(tr("Left"));
                  if (!text->isSideReadOnly(false)) sides.append(tr("Right"));
                  if (sides.isEmpty()) return;
                  bool accepted=false;
                  const auto side=QInputDialog::getItem(this,tr("Save As"),tr("Which side?"),sides,sides.size()-1,false,&accepted);
-                 if (!accepted) return;
+                 if (!accepted || !text) return;
                  const bool left=side==tr("Left");
-                 const auto path=QFileDialog::getSaveFileName(this,tr("Save As"),left?text->leftPath():text->rightPath());
-                 if (path.isEmpty()) return;
+                 Merge::OutputFile approval;
                  QString error;
-                 if (!text->saveSideAs(left,path,true,&error)) showError(error);
-             } else if (auto *merge=qobject_cast<TextMergeSession *>(session)) {
-                 const auto path=QFileDialog::getSaveFileName(this,tr("Save Merged As"),merge->outputPath());
-                 if (path.isEmpty()) return;
+                 if (!chooseConfirmedSavePath(this, tr("Save As"), left?text->leftPath():text->rightPath(), &approval, &error)) {
+                     if (!error.isEmpty()) showError(error);
+                     return;
+                 }
+                 if (text && !text->saveSideAs(left,approval.path(),true,&error,&approval)) showError(error);
+             } else if (const QPointer<TextMergeSession> merge(qobject_cast<TextMergeSession *>(session.data())); merge) {
+                 Merge::OutputFile approval;
                  QString error;
-                 if (!merge->setOutputPath(path,true,&error) || !merge->save(&error)) showError(error);
+                 if (!chooseConfirmedSavePath(this, tr("Save Merged As"), merge->outputPath(), &approval, &error)) {
+                     if (!error.isEmpty()) showError(error);
+                     return;
+                 }
+                 if (!merge) return;
+                 if (!merge->setOutputPath(approval.path(),true,&error,&approval)) { showError(error); return; }
+                 if (merge && !merge->save(&error)) showError(error);
              }
          }});
 
@@ -841,19 +850,23 @@ void MainWindow::saveSessionDefinition(bool choosePath)
 
 void MainWindow::saveCurrent()
 {
-    auto *session = m_sessions->currentSession();
+    const QPointer<CompareSession> session(m_sessions->currentSession());
     if (!session) return;
-    if (!session->canSave() && !qobject_cast<TextMergeSession *>(session)) return;
-    if (auto *merge=qobject_cast<TextMergeSession *>(session)) {
+    if (!session->canSave() && !qobject_cast<TextMergeSession *>(session.data())) return;
+    if (const QPointer<TextMergeSession> merge(qobject_cast<TextMergeSession *>(session.data())); merge) {
         if (merge->outputPath().isEmpty()) {
-            const auto path=QFileDialog::getSaveFileName(this,tr("Save Merged Output"));
-            if (path.isEmpty()) return;
+            Merge::OutputFile approval;
             QString error;
-            if (!merge->setOutputPath(path,true,&error)) { showError(error); return; }
+            if (!chooseConfirmedSavePath(this, tr("Save Merged Output"), {}, &approval, &error)) {
+                if (!error.isEmpty()) showError(error);
+                return;
+            }
+            if (!merge) return;
+            if (!merge->setOutputPath(approval.path(),true,&error,&approval)) { showError(error); return; }
         }
     }
     QString error;
-    if (!session->save(&error)) showError(error);
+    if (session && !session->save(&error)) showError(error);
 }
 
 void MainWindow::reloadCurrent()

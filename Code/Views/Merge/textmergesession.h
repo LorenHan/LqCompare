@@ -47,7 +47,8 @@ public:
     void setUseLocalShortcuts(bool enabled);
     bool usesLocalShortcuts() const { return m_useLocalShortcuts; }
 
-    bool setOutputPath(const QString &path, bool overwrite = false, QString *error = nullptr);
+    bool setOutputPath(const QString &path, bool overwrite = false, QString *error = nullptr,
+                       const Merge::OutputFile *approval = nullptr);
     bool setOutputText(const QString &text, QString *error = nullptr);
     bool resolveBlock(int block, Merge::Resolution choice, QString *error = nullptr);
     bool resolveCurrent(Merge::Resolution choice, QString *error = nullptr);

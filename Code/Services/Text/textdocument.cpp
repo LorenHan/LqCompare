@@ -1,6 +1,7 @@
 #include "textdocument.h"
 #include "textdiff.h"
 #include "compareconclusion.h"
+#include "mergeoutput.h"
 
 #include <QDir>
 #include <QFile>
@@ -508,22 +509,30 @@ bool Document::refersToPath(const QString &path) const
     return !identity.isEmpty() && (identity == m_originalIdentity || identity == fileIdentity(m_path));
 }
 
-bool Document::write(const QString &path, QString *error, bool protectOriginal)
+bool Document::write(const QString &path, QString *error, bool protectOriginal,
+                     const Merge::OutputFile *approval)
 {
     if (!canEdit()) return fail(error, warning());
+    if (approval && !approval->checkUnchanged(error)) return false;
     QString conversionError;
     const QByteArray content = bytes(&conversionError);
     if (!conversionError.isEmpty()) return fail(error, conversionError);
-    QSaveFile file(path);
+    // Use the approved real directory for Save As; verify the public path
+    // and its parent again just before committing the atomic replacement.
+    const QString writePath = approval ? approval->resolvedPath() : path;
+    QSaveFile file(writePath);
     file.setDirectWriteFallback(false);
     if (!file.open(QIODevice::WriteOnly)) return fail(error, file.errorString());
-    if (file.write(content) != content.size()) return fail(error, file.errorString());
+    if (file.write(content) != content.size() || (approval && !file.flush()))
+        return fail(error, file.errorString());
     const auto identity = fileIdentity(file);
     if (identity.isEmpty()) return fail(error, QStringLiteral("Cannot inspect the output file identity."));
     // Recheck after preparing the atomic replacement. This is not an OS-level
     // compare-and-swap, but avoids overwriting changes during serialization.
     if (protectOriginal && (!checkSnapshot(m_path, m_originalIdentity, m_originalBytes, error)
                             || !checkSnapshot(path, m_originalIdentity, m_originalBytes, error))) return false;
+    if (approval && !approval->checkUnchanged(error)) return false;
+    // The last check and QSaveFile's rename are separate OS operations, not CAS.
     if (!file.commit()) return fail(error, file.errorString());
     // Preserve and comparison metadata refer to the last successful save.
     // Use the encoder policy, not a prefix scan: U+FEFF can be content.
@@ -531,7 +540,7 @@ bool Document::write(const QString &path, QString *error, bool protectOriginal)
     m_originalBytes = content;
     m_path = QFileInfo(path).absoluteFilePath();
     m_originalIdentity = identity;
-    m_originalCanonicalPath = QFileInfo(path).canonicalFilePath();
+    m_originalCanonicalPath = QFileInfo(writePath).canonicalFilePath();
     if (error) error->clear();
     return true;
 }
@@ -542,20 +551,33 @@ bool Document::save(QString *error)
     return write(m_path, error, true);
 }
 
-bool Document::saveAs(const QString &path, bool overwrite, QString *error)
+bool Document::saveAs(const QString &path, bool overwrite, QString *error,
+                      const Merge::OutputFile *approval)
 {
     if (path.isEmpty()) return fail(error, QStringLiteral("No output file was selected."));
     const QFileInfo target(path);
     if (target.isSymLink()) return fail(error, QStringLiteral("Choose a regular file, not a symbolic link."));
-    if (refersToPath(path)) {
+    Merge::OutputFile captured;
+    if (!approval) {
+        if (target.exists() && !overwrite && !refersToPath(path))
+            return fail(error, QStringLiteral("The destination already exists. Confirm overwrite first."));
+        if (!captured.setPath(path, {}, error)) return false;
+        approval = &captured;
+    }
+    if (!approval->matchesPath(path))
+        return fail(error, QStringLiteral("The save destination does not match the confirmed path."));
+    if (!approval->checkUnchanged(error)) return false;
+    const QString selected = approval->path();
+    if (refersToPath(selected)) {
         // Save As to a real path may recover a document opened through a
         // symlink, but neither an alias nor overwrite=true acknowledges edits.
         if (!checkSnapshot(m_path, m_originalIdentity, m_originalBytes, error)
-            || !checkSnapshot(path, m_originalIdentity, m_originalBytes, error)) return false;
-        return write(path, error, true);
+            || !checkSnapshot(selected, m_originalIdentity, m_originalBytes, error)) return false;
+        return write(selected, error, true, approval);
     }
-    if (target.exists() && !overwrite) return fail(error, QStringLiteral("The destination already exists. Confirm overwrite first."));
-    return write(path, error);
+    if (approval->existsAtSnapshot() && !overwrite)
+        return fail(error, QStringLiteral("The destination already exists. Confirm overwrite first."));
+    return write(selected, error, false, approval);
 }
 
 } }

@@ -5,6 +5,7 @@
 #include <QString>
 #include <QVector>
 
+namespace LqCompare { namespace Merge { class OutputFile; } }
 namespace LqCompare { namespace Text {
 
 enum class Eol { None, LF, CRLF, CR };
@@ -104,10 +105,14 @@ public:
     bool refersToPath(const QString &path) const;
     bool save(QString *error = nullptr);
     // Existing unrelated destinations require an explicit overwrite choice.
-    bool saveAs(const QString &path, bool overwrite, QString *error = nullptr);
+    // If provided, approval holds the destination state observed before the
+    // overwrite confirmation; otherwise snapshot at this call's boundary.
+    bool saveAs(const QString &path, bool overwrite, QString *error = nullptr,
+                const Merge::OutputFile *approval = nullptr);
 
 private:
-    bool write(const QString &path, QString *error, bool protectOriginal = false);
+    bool write(const QString &path, QString *error, bool protectOriginal = false,
+               const Merge::OutputFile *approval = nullptr);
     /// 按 `static_cast<int>(Eol)` 把行尾次数统计到 `counts[0..3]`。
     /// `eolDescription()` / `preferredEol()` / `hasMixedEndings()` 共用它，
     /// 免得三处各写一遍循环、其中一处哪天忘了把 `None` 排除掉。

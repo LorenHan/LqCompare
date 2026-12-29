@@ -136,10 +136,15 @@ bool TextMergeSession::doSave(QString *error)
     return true;
 }
 
-bool TextMergeSession::setOutputPath(const QString &path, bool overwrite, QString *error)
+bool TextMergeSession::setOutputPath(const QString &path, bool overwrite, QString *error,
+                                     const Merge::OutputFile *approval)
 {
     if (state() != State::Open) return reject(error, tr("Open the merge before choosing an output file."));
     if (path.isEmpty()) return reject(error, tr("Choose an output file."));
+    if (approval) {
+        if (!approval->matchesPath(path)) return reject(error, tr("The output does not match the confirmed path."));
+        if (!approval->checkUnchanged(error)) return false;
+    }
     // Selecting the current path must not acknowledge an unnoticed external edit.
     const QFileInfo selected(path);
     const auto samePath = [](const QString &a, const QString &b) {
@@ -158,7 +163,13 @@ bool TextMergeSession::setOutputPath(const QString &path, bool overwrite, QStrin
     }
     if (QFileInfo::exists(path) && !overwrite)
         return reject(error, tr("The output already exists. Confirm overwrite or choose a new file."));
-    if (!m_file.setPath(path, {m_basePath, m_leftPath, m_rightPath}, error)) return false;
+    Merge::OutputFile selectedOutput;
+    if (!selectedOutput.setPath(path, {m_basePath, m_leftPath, m_rightPath}, error)) return false;
+    if (approval && !selectedOutput.sameDestinationSnapshot(*approval))
+        return reject(error, tr("The destination changed after overwrite confirmation. Choose the output again."));
+    if (selectedOutput.existsAtSnapshot() && !overwrite)
+        return reject(error, tr("The output already exists. Confirm overwrite or choose a new file."));
+    m_file = selectedOutput;
     setDirty(true);
     updateStatus();
     emit outputPathChanged();

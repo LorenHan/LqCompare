@@ -30,6 +30,7 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QKeyEvent>
+#include <QInputDialog>
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPainter>
@@ -1309,6 +1310,184 @@ private slots:
         if (saveEdit || discardEdit) QVERIFY(observerEdited);
         if (detached) QCOMPARE(area->indexOf(original->widget()), -1);
         else QVERIFY(area->indexOf(original->widget()) > 0);
+    }
+
+    void saveAsOverwriteAuthorizesOnlyObservedDestination_data()
+    {
+        QTest::addColumn<int>("entry");
+        QTest::addColumn<int>("scenario");
+        const QStringList entries{QStringLiteral("main-text-as"), QStringLiteral("main-merge-as"),
+            QStringLiteral("local-text-as"), QStringLiteral("local-merge-as"),
+            QStringLiteral("main-merge-empty-save"), QStringLiteral("local-merge-empty-save")};
+        const QStringList states{QStringLiteral("absent"), QStringLiteral("unchanged-overwrite"),
+            QStringLiteral("changed-same-size-time"), QStringLiteral("deleted"),
+            QStringLiteral("same-bytes-replaced"), QStringLiteral("cancel-overwrite")};
+        for (int entry = 0; entry < entries.size(); ++entry)
+            for (int scenario = 0; scenario < states.size(); ++scenario)
+                QTest::newRow((entries.at(entry) + QLatin1Char('-') + states.at(scenario)).toUtf8().constData())
+                    << entry << scenario;
+    }
+
+    void saveAsOverwriteAuthorizesOnlyObservedDestination()
+    {
+        QFETCH(int, entry);
+        QFETCH(int, scenario);
+        // Drive the real Qt picker and overwrite dialog on every platform.
+        struct RestoreDialogs {
+            bool old = QCoreApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+            ~RestoreDialogs() { QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs, old); }
+        } restoreDialogs;
+        QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto left = directory.filePath(QStringLiteral("left.txt"));
+        const auto right = directory.filePath(QStringLiteral("right.txt"));
+        const auto base = directory.filePath(QStringLiteral("base.txt"));
+        const auto oldOutput = directory.filePath(QStringLiteral("previous-output.txt"));
+        const auto destination = directory.filePath(QStringLiteral("chosen-output.txt"));
+        const auto backup = directory.filePath(QStringLiteral("original-destination-backup.txt"));
+        const QByteArray originalLeft("left source\n"), originalRight("right source\n"), originalBase("base source\n");
+        const QByteArray approved("reviewed output bytes\n");
+        const QByteArray previous("target initial\n"), changed("target changed\n");
+        QCOMPARE(previous.size(), changed.size());
+        writeFile(left, originalLeft);
+        writeFile(right, originalRight);
+        writeFile(base, originalBase);
+        if (scenario != 0) writeFile(destination, previous);
+
+        const bool merge = entry == 1 || entry == 3 || entry == 4 || entry == 5;
+        const bool emptyOutput = entry == 4 || entry == 5;
+        const bool local = entry == 2 || entry == 3 || entry == 5;
+        MainWindow window;
+        window.show();
+        auto *area = sessions(window);
+        Cli::Request request;
+        request.sessionType = merge ? QStringLiteral("text-merge") : QStringLiteral("text");
+        request.left = left;
+        request.right = right;
+        if (merge) {
+            request.base = base;
+            if (!emptyOutput) request.output = oldOutput;
+        }
+        QVERIFY(window.openRequest(request));
+        auto *session = area->currentSession();
+        auto *text = qobject_cast<TextCompareSession *>(session);
+        auto *merged = qobject_cast<TextMergeSession *>(session);
+        if (merge) {
+            QVERIFY(merged && merged->unresolvedCount() == 1);
+            QVERIFY(merged->resolveCurrent(Merge::Resolution::Left));
+            QVERIFY(merged->setOutputText(QString::fromUtf8(approved)));
+        } else {
+            QVERIFY(text && text->setText(false, QString::fromUtf8(approved)));
+        }
+        QVERIFY(session->isDirty());
+
+        int sidePrompts = 0, pickers = 0, overwritePrompts = 0;
+        bool mutated = false, mutationOk = true, unexpected = false, timedOut = false, declined = false;
+        QPointer<QDialog> previousDialog;
+        QElapsedTimer elapsed;
+        elapsed.start();
+        QTimer poll;
+        poll.setInterval(10);
+        QObject::connect(&poll, &QTimer::timeout, &window, [&] {
+            auto *modal = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!modal || !modal->isVisible()) return;
+            if (elapsed.elapsed() >= 10000) {
+                timedOut = true;
+                modal->reject();
+                return;
+            }
+            if (modal == previousDialog.data()) return;
+            previousDialog = modal;
+            if (auto *side = qobject_cast<QInputDialog *>(modal)) {
+                ++sidePrompts;
+                side->setTextValue(QStringLiteral("Right"));
+                side->accept();
+                return;
+            }
+            if (auto *picker = qobject_cast<QFileDialog *>(modal)) {
+                ++pickers;
+                // Some platform pickers remain open after declining their
+                // built-in confirmation. Cancel that picker too.
+                if (declined) { picker->reject(); return; }
+                picker->selectFile(destination);
+                const QPointer<QFileDialog> safe(picker);
+                QTimer::singleShot(0, &window, [safe] {
+                    if (safe) QMetaObject::invokeMethod(safe.data(), "accept");
+                });
+                return;
+            }
+            if (auto *confirmation = qobject_cast<QMessageBox *>(modal)) {
+                if (confirmation->standardButtons().testFlag(QMessageBox::Yes)) {
+                    ++overwritePrompts;
+                    if (!confirmation->text().contains(QFileInfo(destination).fileName())) unexpected = true;
+                    if (scenario >= 2 && scenario <= 4 && !mutated) {
+                        mutated = true;
+                        if (scenario == 2) {
+                            QFile file(destination);
+                            mutationOk = file.open(QIODevice::ReadWrite);
+                            const auto modified = file.fileTime(QFileDevice::FileModificationTime);
+                            mutationOk = mutationOk && file.write(changed) == changed.size() && file.flush()
+                                && file.setFileTime(modified, QFileDevice::FileModificationTime);
+                        } else if (scenario == 3) {
+                            mutationOk = QFile::remove(destination);
+                        } else {
+                            mutationOk = QFile::rename(destination, backup);
+                            if (mutationOk) writeFile(destination, previous);
+                        }
+                    }
+                    declined = scenario == 5;
+                    if (auto *button = confirmation->button(declined ? QMessageBox::No : QMessageBox::Yes))
+                        button->click();
+                    else { unexpected = true; confirmation->reject(); }
+                    return;
+                }
+                // Local view failures are reported in a warning dialog.
+                if (auto *ok = confirmation->button(QMessageBox::Ok)) ok->click();
+                else { unexpected = true; confirmation->reject(); }
+                return;
+            }
+            unexpected = true;
+            modal->reject();
+        });
+        bool triggered = false;
+        poll.start();
+        if (!local) {
+            triggered = CommandRegistry::instance().trigger(emptyOutput ? QStringLiteral("file.save")
+                                                                         : QStringLiteral("file.saveas"));
+        } else if (merge) {
+            if (auto *action = session->widget()->findChild<QAction *>(emptyOutput ? QStringLiteral("mergeSave")
+                                                                                 : QStringLiteral("mergeSaveAs"))) {
+                triggered = action->isEnabled();
+                action->trigger();
+            }
+        } else if (auto *button = session->widget()->findChild<QPushButton *>(QStringLiteral("saveAsRight"))) {
+            triggered = button->isEnabled();
+            button->click();
+        }
+        poll.stop();
+        QVERIFY(triggered && !timedOut && !unexpected && mutationOk);
+        QCOMPARE(sidePrompts, entry == 0 ? 1 : 0);
+        QVERIFY(pickers >= 1);
+        QCOMPARE(overwritePrompts, scenario == 0 ? 0 : 1);
+        QCOMPARE(mutated, scenario >= 2 && scenario <= 4);
+
+        const bool committed = scenario == 0 || scenario == 1;
+        if (scenario == 3) QVERIFY(!QFileInfo::exists(destination));
+        else QCOMPARE(readFile(destination), committed ? approved : scenario == 2 ? changed : previous);
+        if (scenario == 4) QCOMPARE(readFile(backup), previous);
+        QCOMPARE(readFile(left), originalLeft);
+        QCOMPARE(readFile(right), originalRight);
+        QCOMPARE(readFile(base), originalBase);
+        QVERIFY(!QFileInfo::exists(oldOutput));
+        QCOMPARE(session->isDirty(), !committed);
+        if (merge) {
+            QCOMPARE(merged->outputPath(), committed ? destination : emptyOutput ? QString() : oldOutput);
+            QCOMPARE(merged->outputText(), QString::fromUtf8(approved));
+        } else {
+            QCOMPARE(text->rightPath(), committed ? destination : right);
+            QCOMPARE(text->rightDocument().normalizedText(), QString::fromUtf8(approved));
+        }
     }
 
     void homeAvailabilityAndQuickAccessAreReal()

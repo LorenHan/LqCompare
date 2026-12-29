@@ -18,6 +18,11 @@ public:
     bool setPath(const QString &path, const QStringList &inputPaths,
                  QString *error = nullptr);
     QString path() const;
+    // Public path and pinned real directory are both revalidated at save.
+    QString resolvedPath() const;
+    bool matchesPath(const QString &path) const;
+    bool existsAtSnapshot() const { return m_exists; }
+    bool sameDestinationSnapshot(const OutputFile &other) const;
     bool save(const QByteArray &bytes, QString *error = nullptr);
     bool checkUnchanged(QString *error = nullptr) const;
     bool hasSaved() const;
