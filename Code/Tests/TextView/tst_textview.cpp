@@ -870,16 +870,18 @@ private slots:
         const auto line = [pane] {
             return pane->lineNumbers().value(pane->textCursor().blockNumber(), -1);
         };
-        const auto findDialog = [&](const QString &text, bool accept, bool caseSensitive, bool keepInitial = false) {
+        const auto findDialog = [&](const QString &text, bool accept, bool caseSensitive, bool keepInitial = false,
+                                    bool requireInitialFocus = false) {
             return TestSupport::answerFindDialog(text, accept, [&] {
                 QTest::keySequence(pane, QKeySequence::Find);
-            }, keepInitial, caseSensitive);
+            }, keepInitial, caseSensitive, requireInitialFocus);
         };
 
-        const auto initial = findDialog(QStringLiteral("Needle"), true, true);
+        const auto initial = findDialog(QStringLiteral("Needle"), true, true, false, true);
         QVERIFY2(initial.ok(true), qPrintable(initial.diagnostic));
         QVERIFY(initial.matchCaseAvailable);
-        QVERIFY(initial.inputFocused);
+        QVERIFY2(initial.inputFocused && initial.logicalInputFocus && initial.inputModalActive,
+                 qPrintable(initial.focusDiagnostic));
         QVERIFY(!initial.initialMatchCase);
         QCOMPARE(line(), 0);
         QCOMPARE(pane->textCursor().selectedText(), QStringLiteral("Needle"));

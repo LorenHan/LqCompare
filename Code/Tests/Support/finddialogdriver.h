@@ -20,6 +20,9 @@ struct FindDialogResult {
     bool matchCaseAvailable = false;
     bool initialMatchCase = false;
     bool inputFocused = false;
+    bool logicalInputFocus = false;
+    bool inputModalActive = false;
+    QString focusDiagnostic;
     QString initialText;
     QString diagnostic;
     bool ok(bool expectAccepted) const
@@ -32,10 +35,12 @@ struct FindDialogResult {
 // Observe its result, rather than assuming that attempting a click accepted it.
 template<typename Trigger>
 FindDialogResult answerFindDialog(const QString &text, bool accept, Trigger trigger, bool keepInitialText = false,
-                                  std::optional<bool> caseSensitive = std::nullopt)
+                                  std::optional<bool> caseSensitive = std::nullopt, bool requireInitialFocus = false)
 {
     FindDialogResult result;
     QPointer<QDialog> input;
+    bool prepared = false;
+    int focusPolls = 0;
     QTimer poll;
     poll.setInterval(10);
     QTimer watchdog;
@@ -63,8 +68,38 @@ FindDialogResult answerFindDialog(const QString &text, bool accept, Trigger trig
                 result.finished = true;
                 result.accepted = code == QDialog::Accepted;
             });
-            result.initialText = textValue();
+        }
+        if (!prepared) {
             result.inputFocused = editor && editor->hasFocus();
+            result.logicalInputFocus = editor && modal->focusWidget() == editor;
+            result.inputModalActive = modal->isActiveWindow();
+            const auto *globalFocus = QApplication::focusWidget();
+            const QString actual = !globalFocus ? QStringLiteral("<none>")
+                : globalFocus->objectName().isEmpty()
+                      ? QString::fromLatin1(globalFocus->metaObject()->className()) : globalFocus->objectName();
+            result.focusDiagnostic = QStringLiteral("focusPolls=%1 modalActive=%2 logicalInputFocus=%3 "
+                                                    "actualInputFocus=%4 applicationFocus=%5")
+                .arg(++focusPolls).arg(result.inputModalActive).arg(result.logicalInputFocus)
+                .arg(result.inputFocused).arg(actual);
+            // A visible modal can precede native window activation. For the
+            // focus-sensitive cases wait for the real focused input before
+            // reading or manipulating its contents, using the same watchdog.
+            // An active dialog that assigned focus to a different child is
+            // a real failure, not a reason to force focus from the test.
+            if (requireInitialFocus && findDialog) {
+                const bool otherActiveChild = result.inputModalActive && globalFocus
+                    && globalFocus->window() == modal && globalFocus != editor;
+                if (otherActiveChild || (result.inputModalActive && result.inputFocused && !result.logicalInputFocus)) {
+                    result.diagnostic = QStringLiteral("Find dialog activated with incorrect focus: ")
+                        + result.focusDiagnostic;
+                    modal->reject();
+                    return;
+                }
+                if (!result.inputModalActive || !result.inputFocused || !result.logicalInputFocus)
+                    return;
+            }
+            prepared = true;
+            result.initialText = textValue();
             result.matchCaseAvailable = matchCase && matchCase->isVisible() && matchCase->isEnabled();
             result.initialMatchCase = matchCase && matchCase->isChecked();
             if (!keepInitialText) {
@@ -84,7 +119,8 @@ FindDialogResult answerFindDialog(const QString &text, bool accept, Trigger trig
         button->click();
     });
     QObject::connect(&watchdog, &QTimer::timeout, &poll, [&] {
-        result.diagnostic = QStringLiteral("Find dialog did not finish before its watchdog.");
+        result.diagnostic = QStringLiteral("Find dialog did not finish before its watchdog. ")
+            + result.focusDiagnostic;
         if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) dialog->reject();
     });
     poll.start();
