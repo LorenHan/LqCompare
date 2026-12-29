@@ -160,6 +160,12 @@ TrashService::~TrashService() = default;
 
 TrashReport TrashService::deleteToTrash(const QStringList &paths) const
 {
+    return deleteToTrashChecked(paths, {});
+}
+
+TrashReport TrashService::deleteToTrashChecked(const QStringList &paths,
+                                               const std::function<ErrorCode()> &beforeMove) const
+{
     TrashReport report;
 
     // 第一步：**先**逐个查可用性，全部通过才动手。
@@ -176,13 +182,13 @@ TrashReport TrashService::deleteToTrash(const QStringList &paths) const
             unusable.append(path);
     }
 
-    if (!unusable.isEmpty()) {
-        // 拒绝执行时也要返回逐条目记录：调用方拿到的是「每个条目都没动、
-        // 原因是 NotSupported」，而不是一个空报告或一句笼统的失败。
+    const ErrorCode preMoveError = unusable.isEmpty() && beforeMove ? beforeMove() : ErrorCode{};
+    if (!unusable.isEmpty() || !preMoveError.ok()) {
+        // 拒绝执行时也要逐条目记录失败，不得移动部分条目。
         for (const QString &path : paths) {
             TrashRecord record;
             record.originalPath = path;
-            record.error = FileSystemError::NotSupported;
+            record.error = unusable.isEmpty() ? preMoveError : ErrorCode(FileSystemError::NotSupported);
             report.records.append(record);
         }
         m_lastDelete = report;

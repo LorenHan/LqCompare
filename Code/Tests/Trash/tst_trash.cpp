@@ -426,6 +426,36 @@ void TstTrash::batchWithOneUnusableEntryIsRejectedWholly()
     QVERIFY(service.trashContents().isEmpty());
 }
 
+void TstTrash::checkedBatchHonoursFinalGuardAndKeepsFailedReport()
+{
+    Test::FakeTrashService service;
+    const QStringList targets{QStringLiteral("/a.txt"), QStringLiteral("/b.txt")};
+    QVERIFY(service.deleteToTrash({QStringLiteral("/previous.txt")}).succeeded());
+    service.clearCallLog();
+    int checked = 0, probesAtCheck = 0;
+    const auto rejected = service.deleteToTrashChecked(targets, [&]() -> ErrorCode {
+        ++checked;
+        probesAtCheck = service.callCount(Test::FakeTrashService::Operation::Availability);
+        return FileSystemError::Busy;
+    });
+    QCOMPARE(checked, 1);
+    QCOMPARE(probesAtCheck, targets.size());
+    QCOMPARE(service.callCount(Test::FakeTrashService::Operation::TrashPaths), 0);
+    QCOMPARE(rejected.failedPaths(), targets);
+    QCOMPARE(rejected.firstError(), FileSystemError::Busy);
+    QCOMPARE(service.lastDelete().failedPaths(), targets);
+    QCOMPARE(service.trashedPaths(), QStringList{QStringLiteral("/previous.txt")});
+    service.setDefaultAvailability(TrashAvailability::VolumeNotSupported);
+    service.clearCallLog();
+    const auto unavailable = service.deleteToTrashChecked(targets, [&]() -> ErrorCode {
+        ++checked; return FileSystemError::None;
+    });
+    QCOMPARE(checked, 1);
+    QCOMPARE(unavailable.firstError(), FileSystemError::NotSupported);
+    QCOMPARE(service.callCount(Test::FakeTrashService::Operation::Availability), targets.size());
+    QCOMPARE(service.callCount(Test::FakeTrashService::Operation::TrashPaths), 0);
+}
+
 void TstTrash::batchKeepsPartlySucceededEntries()
 {
     // 可用性检查全过、但搬移时个别失败——这是真实的现场（文件被占用，

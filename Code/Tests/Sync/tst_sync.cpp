@@ -1,4 +1,5 @@
 #include <QtTest>
+#include <functional>
 #include <QDir>
 #include <QFile>
 #include <QJsonDocument>
@@ -35,8 +36,12 @@ public:
     bool unavailable = false;
     Files::TrashAvailability availability = Files::TrashAvailability::Available;
     mutable int calls = 0;
+    mutable int probes = 0;
+    std::function<void(int)> beforeAvailability;
     QString platformName() const override { return QStringLiteral("temporary-test-trash"); }
     Files::TrashAvailability availabilityFor(const QString &) const override {
+        ++probes;
+        if (beforeAvailability) beforeAvailability(probes);
         return unavailable ? Files::TrashAvailability::VolumeNotSupported : availability;
     }
     QString displayLocation() const override { return root; }
@@ -82,6 +87,8 @@ private slots:
     void updateOnlyCopiesNewer();
     void mirrorCreatesBacksUpAndRestores();
     void mirrorUsesTrashAndDeletesChildrenFirst();
+    void mirrorPreservesChangesDuringTrashAvailability_data();
+    void mirrorPreservesChangesDuringTrashAvailability();
     void exportedPlanKeepsOperationRowsUnambiguous();
     void executionReportKeepsOperationRowsUnambiguous();
     void actualSyncReportEscapesBackupPathControls();
@@ -158,6 +165,51 @@ void SyncTests::mirrorUsesTrashAndDeletesChildrenFirst() {
     QString error; QVERIFY2(executor.undoLastTrash(&error), qPrintable(error));
     QVERIFY(QFileInfo(f.r("extra")).isDir()); // truthful API: only latest batch restored.
 }
+void SyncTests::mirrorPreservesChangesDuringTrashAvailability_data() {
+    QTest::addColumn<int>("probe");
+    QTest::addColumn<int>("change");
+    QTest::newRow("edit-first-probe") << 1 << 0;
+    QTest::newRow("edit-second-probe") << 2 << 0;
+    QTest::newRow("child-first-probe") << 1 << 1;
+    QTest::newRow("child-second-probe") << 2 << 1;
+    QTest::newRow("source-first-probe") << 1 << 2;
+    QTest::newRow("source-second-probe") << 2 << 2;
+}
+
+void SyncTests::mirrorPreservesChangesDuringTrashAvailability() {
+    QFETCH(int, probe);
+    QFETCH(int, change);
+    Fixture f;
+    const QString target = f.r("extra");
+    if (change == 1) QVERIFY(QDir().mkpath(target));
+    else QVERIFY(put(target, "approved old"));
+    TemporaryTrash trash(f.temp.filePath("trash"));
+    const auto plan = Sync::preview(f.left, f.right, mirror());
+    QVERIFY2(plan.executable(), qPrintable(plan.error));
+    QCOMPARE(Sync::summarize(plan).deletions, 1);
+    bool edited = false;
+    trash.beforeAvailability = [&](int current) {
+        if (current != probe) return;
+        if (change == 0) edited = put(target, "new user data", 2000000);
+        else if (change == 1) edited = put(f.r("extra/new.txt"), "new user data");
+        else edited = put(f.l("extra"), "new source data");
+    };
+    Sync::Executor executor(f.backup, &trash);
+    const auto report = executor.execute(plan, confirm(plan));
+    QVERIFY(edited);
+    if (change == 0) QCOMPARE(get(target), QByteArray("new user data"));
+    else if (change == 1) QCOMPARE(get(f.r("extra/new.txt")), QByteArray("new user data"));
+    else {
+        QCOMPARE(get(f.l("extra")), QByteArray("new source data"));
+        QCOMPARE(get(target), QByteArray("approved old"));
+    }
+    QCOMPARE(report.failedCount(), 1);
+    QCOMPARE(trash.calls, 0);
+    QVERIFY(!report.baselineEligible);
+    QVERIFY(report.items.first().message.contains(QStringLiteral("重新预演")));
+    QVERIFY(!trash.lastDelete().anySucceeded());
+}
+
 void SyncTests::exportedPlanKeepsOperationRowsUnambiguous() {
     Sync::Plan plan;
     plan.leftRoot = QStringLiteral("/left\nroot");

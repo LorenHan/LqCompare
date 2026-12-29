@@ -7,6 +7,7 @@
 #include <QString>
 #include <QStringList>
 #include <QVector>
+#include <functional>
 
 namespace LqCompare {
 namespace Files {
@@ -195,6 +196,11 @@ public:
     ///   2. 调用派生类的 trashPaths() 真正搬移。
     ///   3. 把成功的条目记为撤销点，供 undoLastDelete() 使用。
     TrashReport deleteToTrash(const QStringList &paths) const;
+
+    /// 在所有可用性探测通过之后、交给平台搬移之前运行调用方的校验。
+    /// 校验失败则整体不执行，并为每个条目返回失败记录。此检查不是原子搬移锁。
+    TrashReport deleteToTrashChecked(const QStringList &paths,
+                                     const std::function<ErrorCode()> &beforeMove) const;
 
     /// 还原「最近一次成功删除到回收站」的全部条目。
     ///

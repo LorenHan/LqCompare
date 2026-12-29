@@ -546,10 +546,26 @@ Report Executor::execute(const Plan &plan, const Confirmation &confirmation,
                         const auto decision = Files::decideTrash(availability);
                         error = QStringLiteral("%1：%2。%3").arg(target, decision.reason, decision.advice);
                     } else {
-                        // 这里只增加可读诊断；真正删除仍由基类再次查可用性，不能省去第二道检查。
-                        const auto trashed = m_trash->deleteToTrash({target});
+                        // 基类仍再次探测可用性。两次探测都可能耗时，在它们之后
+                        // 重新验证预演依据，包含源端是否出现新文件、目录是否仍为空。
+                        const auto guard = [&]() -> Files::ErrorCode {
+                            if (stopped(cancelled) || !rootsValid(true) || !parentsValid(item, true)
+                                || !safePath(result.targetRoot, item.relativePath, *fs).isEmpty()
+                                || !safePath(toLeft ? plan.rightRoot : plan.leftRoot, item.relativePath, *fs).isEmpty()
+                                || !sameFingerprint(expectedTarget, fingerprint(target, *fs, cancelled), true)
+                                || !sameFingerprint(expectedSource, fingerprint(source, *fs, cancelled), true)
+                                || (expectedTarget.kind == Folder::Kind::Directory
+                                    && !QDir(target).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot).isEmpty())) {
+                                error = QStringLiteral("移到回收站前源或目标发生变化，保留目标并要求重新预演");
+                                return Files::FileSystemError::Unknown;
+                            }
+                            return Files::FileSystemError::None;
+                        };
+                        const auto trashed = m_trash->deleteToTrashChecked({target}, guard);
                         if (trashed.records.size() != 1) error = QStringLiteral("回收站未返回完整的删除结果");
-                        else if (!trashed.succeeded()) error = Files::errorReport(trashed.firstErrorCode(), target);
+                        else if (!trashed.succeeded()) {
+                            if (error.isEmpty()) error = Files::errorReport(trashed.firstErrorCode(), target);
+                        }
                         else { result.trashedPath = trashed.records.first().trashedPath;
                             if (QFileInfo::exists(target)) error = QStringLiteral("回收站未移走目标，删除未完成"); }
                     }

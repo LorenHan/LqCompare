@@ -48,6 +48,7 @@ private slots:
     void unavailableTrashNeverCallsTheMover();
     void unavailableTrashReportsEveryEntry();
     void batchWithOneUnusableEntryIsRejectedWholly();
+    void checkedBatchHonoursFinalGuardAndKeepsFailedReport();
     void batchKeepsPartlySucceededEntries();
     void successfulRecordMayHaveNoFilesystemPath();
     void trashedPathsContainsOnlyKnownSuccessfulPaths();
