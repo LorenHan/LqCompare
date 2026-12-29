@@ -5,6 +5,7 @@
 #include <QWidget>
 #include <QVector>
 
+class QAction;
 class QCheckBox;
 class QComboBox;
 class QLabel;
@@ -51,6 +52,9 @@ private:
     void editColumns();
     void showCell(bool left, const QModelIndex &index);
     void selectDifference(int index);
+    void updateCopyActions(int side);
+    void copyCell(int side);
+    void copyRows(int side);
     void showError(const QString &error);
     TableCompareSession *m_session;
     QLineEdit *m_paths[2];
@@ -60,6 +64,9 @@ private:
     QCheckBox *m_headers[2];
     QTableView *m_tables[2];
     TableGridModel *m_models[2];
+    QAction *m_copyCell[2];
+    QAction *m_copyRows[2];
+    int m_selectionOrigin = -1;
     QCheckBox *m_differencesOnly;
     QCheckBox *m_differenceColumns;
     QComboBox *m_alignment;

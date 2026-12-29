@@ -1,4 +1,5 @@
 #include <QtTest>
+#include <QAction>
 #include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
@@ -8,6 +9,7 @@
 #include <QFile>
 #include <QItemSelectionModel>
 #include <QKeyEvent>
+#include <QKeySequence>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
@@ -823,6 +825,218 @@ private slots:
         session.lastDifference();
         QCOMPARE(left->selectionModel()->selectedRows().first().row(), 1);
         QCOMPARE(right->selectionModel()->selectedRows().first().row(), 1);
+    }
+
+    void gridCopyRowsPreservesSourceTextAndMappedColumns_data()
+    {
+        QTest::addColumn<bool>("left");
+        QTest::addColumn<bool>("filterRows");
+        QTest::addColumn<bool>("filterColumns");
+        QTest::newRow("left-all") << true << false << false;
+        QTest::newRow("right-all-mapped") << false << false << false;
+        QTest::newRow("left-difference-rows") << true << true << false;
+        QTest::newRow("right-difference-columns") << false << false << true;
+        QTest::newRow("left-both-filters") << true << true << true;
+    }
+
+    void gridCopyRowsPreservesSourceTextAndMappedColumns()
+    {
+        QFETCH(bool, left);
+        QFETCH(bool, filterRows);
+        QFETCH(bool, filterColumns);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath("left.csv");
+        const auto rightPath = directory.filePath("right.csv");
+        const auto marker = QString(QChar(0x2205));
+        const QByteArray leftBytes = "id,label,constant,value\n1,\"A\tB\",same,\"he said \"\"hi\"\"\"\n"
+            "2,\"multi\r\nline\",same,\n3," + marker.toUtf8() + ",same,unchanged\n4,short,same\n";
+        const QByteArray rightBytes = "value,id,constant,label\nother,1,same,one\n2nd,2,same,two\n"
+            "unchanged,3,same," + marker.toUtf8() + "\nright-only,4,same,four\n";
+        writeFile(leftPath, leftBytes);
+        writeFile(rightPath, rightBytes);
+        TableCompareSession session(leftPath, rightPath);
+        QVERIFY(session.open());
+        auto options = session.comparisonOptions();
+        options.alignment = Table::RowAlignment::Position;
+        QVERIFY(session.setComparisonOptions(options));
+        QScopedPointer<QWidget> widget(session.createWidget());
+        auto *table = widget->findChild<QTableView *>(left ? "leftTable" : "rightTable");
+        QVERIFY(table);
+        widget->findChild<QCheckBox *>("differenceOnly")->setChecked(filterRows);
+        widget->findChild<QCheckBox *>("differenceColumnsOnly")->setChecked(filterColumns);
+        widget->resize(1500, 700);
+        widget->show();
+        QCoreApplication::processEvents();
+        table->setFocus();
+        const int count = filterRows ? 3 : 4;
+        QCOMPARE(table->model()->rowCount(), count);
+        table->selectAll();
+        QCOMPARE(table->selectionModel()->selectedRows().size(), count);
+        auto *clipboard = QApplication::clipboard();
+        clipboard->setText("not yet copied");
+        QTest::keySequence(table, QKeySequence::Copy);
+
+        QVector<QStringList> expected;
+        if (left) {
+            expected = {{"1", "A\tB", "same", "he said \"hi\""},
+                        {"2", "multi\r\nline", "same", ""},
+                        {"3", marker, "same", "unchanged"},
+                        {"4", "short", "same", ""}};
+        } else {
+            expected = {{"1", "one", "same", "other"},
+                        {"2", "two", "same", "2nd"},
+                        {"3", marker, "same", "unchanged"},
+                        {"4", "four", "same", "right-only"}};
+        }
+        if (filterRows) expected.removeAt(2);
+        if (filterColumns)
+            for (auto &row : expected) row = QStringList{row.at(1), row.at(3)};
+        QStringList records;
+        for (const auto &row : expected) {
+            QStringList fields;
+            for (auto field : row) {
+                if (field.contains('\t') || field.contains('\r') || field.contains('\n') || field.contains('"')) {
+                    field.replace("\"", "\"\"");
+                    field = '"' + field + '"';
+                }
+                fields.append(field);
+            }
+            records.append(fields.join('\t'));
+        }
+        QCOMPARE(clipboard->text(), records.join('\n'));
+        Table::ParseOptions tsv;
+        tsv.delimiter = "\t";
+        tsv.firstRowHeader = false;
+        Table::Document pasted;
+        QString error;
+        QVERIFY2(Table::Document::parse(clipboard->text().toUtf8(), &pasted, &error, tsv, "clipboard.tsv"),
+                 qPrintable(error));
+        QCOMPARE(pasted.rows, expected);
+        QCOMPARE(readFile(leftPath), leftBytes);
+        QCOMPARE(readFile(rightPath), rightBytes);
+        QVERIFY(!session.isDirty());
+        QVERIFY(!session.canSave());
+    }
+
+    void gridMouseMultiRowSelectionSurvivesDifferenceNavigation()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath("left.csv");
+        const auto rightPath = directory.filePath("right.csv");
+        const QByteArray leftBytes = "id,value\n1,left1\n2,left2\n3,left3\n4,left4\n";
+        const QByteArray rightBytes = "id,value\n1,right1\n2,right2\n3,right3\n4,right4\n";
+        writeFile(leftPath, leftBytes);
+        writeFile(rightPath, rightBytes);
+        TableCompareSession session(leftPath, rightPath);
+        QVERIFY(session.open());
+        auto options = session.comparisonOptions();
+        options.alignment = Table::RowAlignment::Position;
+        QVERIFY(session.setComparisonOptions(options));
+        QScopedPointer<QWidget> widget(session.createWidget());
+        auto *left = widget->findChild<QTableView *>("leftTable");
+        auto *right = widget->findChild<QTableView *>("rightTable");
+        QVERIFY(left && right);
+        widget->resize(1200, 700);
+        widget->show();
+        QCoreApplication::processEvents();
+        const auto click = [left](int row, Qt::KeyboardModifiers modifiers) {
+            const auto cell = left->model()->index(row, 1);
+            QTest::mouseClick(left->viewport(), Qt::LeftButton, modifiers, left->visualRect(cell).center());
+        };
+        click(0, Qt::NoModifier);
+        click(2, Qt::ShiftModifier);
+        QCOMPARE(session.currentDifference(), 2);
+        QCOMPARE(right->currentIndex().row(), 2);
+        QCOMPARE(left->selectionModel()->selectedRows().size(), 3);
+        click(1, Qt::ControlModifier);
+        QCOMPARE(left->selectionModel()->selectedRows().size(), 2);
+        QTest::keySequence(left, QKeySequence::Copy);
+        QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("1\tleft1\n3\tleft3"));
+        session.nextDifference();
+        QCOMPARE(left->selectionModel()->selectedRows().size(), 1);
+        QCOMPARE(left->currentIndex().row(), right->currentIndex().row());
+        QCOMPARE(readFile(leftPath), leftBytes);
+        QCOMPARE(readFile(rightPath), rightBytes);
+    }
+
+    void gridCopyCellActionUsesRawTextRatherThanMissingMarker()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath("left.csv");
+        const auto rightPath = directory.filePath("right.csv");
+        const auto raw = QStringLiteral("tab\tquote\"\r\nA\u00a0B\U0001F680");
+        QString escaped = raw;
+        escaped.replace("\"", "\"\"");
+        const QByteArray leftBytes = "id,value\n1,\"" + escaped.toUtf8() + "\"\n2\n";
+        const QByteArray rightBytes = "id,value\n1,other\n2,present\n";
+        writeFile(leftPath, leftBytes);
+        writeFile(rightPath, rightBytes);
+        TableCompareSession session(leftPath, rightPath);
+        QVERIFY(session.open());
+        auto options = session.comparisonOptions();
+        options.alignment = Table::RowAlignment::Position;
+        QVERIFY(session.setComparisonOptions(options));
+        QScopedPointer<QWidget> widget(session.createWidget());
+        auto *left = widget->findChild<QTableView *>("leftTable");
+        QVERIFY(left);
+        auto *copyCell = left->findChild<QAction *>("tableCopyCell");
+        auto *copyRows = left->findChild<QAction *>("tableCopyRows");
+        QVERIFY(copyCell && copyRows);
+        QVERIFY(left->actions().contains(copyCell));
+        QVERIFY(left->actions().contains(copyRows));
+        QCOMPARE(left->contextMenuPolicy(), Qt::ActionsContextMenu);
+        left->setCurrentIndex(left->model()->index(0, 1));
+        QVERIFY(copyCell->isEnabled());
+        copyCell->trigger();
+        QCOMPARE(QApplication::clipboard()->text(), raw);
+        left->setCurrentIndex(left->model()->index(1, 1));
+        QCOMPARE(left->currentIndex().data(Qt::DisplayRole).toString(), QString(QChar(0x2205)));
+        QVERIFY(copyCell->isEnabled());
+        copyCell->trigger();
+        QCOMPARE(QApplication::clipboard()->text(), QString());
+        QCOMPARE(readFile(leftPath), leftBytes);
+        QCOMPARE(readFile(rightPath), rightBytes);
+    }
+
+    void gridCopySingleColumnRetainsFinalEmptyRecord()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath("left.csv");
+        const auto rightPath = directory.filePath("right.csv");
+        const QByteArray leftBytes = "value\npresent\n\"\"\n";
+        const QByteArray rightBytes = "value\nother\n\"\"\n";
+        writeFile(leftPath, leftBytes);
+        writeFile(rightPath, rightBytes);
+        TableCompareSession session(leftPath, rightPath);
+        QVERIFY(session.open());
+        auto options = session.comparisonOptions();
+        options.alignment = Table::RowAlignment::Position;
+        QVERIFY(session.setComparisonOptions(options));
+        QScopedPointer<QWidget> widget(session.createWidget());
+        auto *left = widget->findChild<QTableView *>("leftTable");
+        QVERIFY(left);
+        widget->show();
+        QCoreApplication::processEvents();
+        left->setFocus();
+        left->selectAll();
+        QTest::keySequence(left, QKeySequence::Copy);
+        QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("present\n\"\""));
+        Table::ParseOptions tsv;
+        tsv.delimiter = "\t";
+        tsv.firstRowHeader = false;
+        Table::Document pasted;
+        QVERIFY(Table::Document::parse(QApplication::clipboard()->text().toUtf8(), &pasted, nullptr, tsv, "clipboard.tsv"));
+        QCOMPARE(pasted.rows, session.leftDocument().rows);
+        left->clearSelection();
+        QApplication::clipboard()->setText("keep clipboard");
+        QTest::keySequence(left, QKeySequence::Copy);
+        QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("keep clipboard"));
+        QCOMPARE(readFile(leftPath), leftBytes);
+        QCOMPARE(readFile(rightPath), rightBytes);
     }
 
     void cellDetailsCopyPreservesOriginalCharacters()

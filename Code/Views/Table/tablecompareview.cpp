@@ -1,7 +1,10 @@
 #include "tablecompareview.h"
 #include "tablecomparesession.h"
 
+#include <QAction>
+#include <QApplication>
 #include <QCheckBox>
+#include <QClipboard>
 #include <QColor>
 #include <QComboBox>
 #include <QDialog>
@@ -21,6 +24,8 @@
 #include <QScrollBar>
 #include <QSignalBlocker>
 #include <QKeyEvent>
+#include <QKeySequence>
+#include <QScopedValueRollback>
 #include <QSplitter>
 #include <QStandardItemModel>
 #include <QStyledItemDelegate>
@@ -131,6 +136,19 @@ void addDelimiterPreset(QComboBox *combo, const QString &caption, const QString 
     // 只有下拉列表显示说明；编辑框和 Qt 的匹配逻辑都使用分隔符本身。
     combo->addItem(value == QStringLiteral("\t") ? QStringLiteral("\\t") : value, value);
     combo->setItemData(combo->count() - 1, caption, Qt::AccessibleTextRole);
+}
+
+// Delimited clipboard records use literal source text, not grid presentation.
+// A lone blank field needs quotes so the final empty record can round-trip.
+QString tsvField(QString value, bool singleColumn)
+{
+    if ((singleColumn && value.isEmpty()) || value.contains(QLatin1Char('\t'))
+        || value.contains(QLatin1Char('\r')) || value.contains(QLatin1Char('\n'))
+        || value.contains(QLatin1Char('"'))) {
+        value.replace(QLatin1Char('"'), QStringLiteral("\"\""));
+        return QLatin1Char('"') + value + QLatin1Char('"');
+    }
+    return value;
 }
 
 QString delimiterValue(QComboBox *combo)
@@ -390,10 +408,35 @@ TableCompareView::TableCompareView(TableCompareSession *session, QWidget *parent
         connect(m_tables[side], &QTableView::doubleClicked, this,
                 [this, side](const QModelIndex &index) { showCell(side == 0, index); });
         m_tables[side]->installEventFilter(this);
+        m_copyCell[side] = new QAction(tr("Copy current cell text"), m_tables[side]);
+        m_copyCell[side]->setObjectName("tableCopyCell");
+        m_copyCell[side]->setToolTip(tr("Copy the original cell text. Missing cells copy as blank."));
+        connect(m_copyCell[side], &QAction::triggered, this, [this, side] { copyCell(side); });
+        m_copyRows[side] = new QAction(tr("Copy selected rows (TSV)"), m_tables[side]);
+        m_copyRows[side]->setObjectName("tableCopyRows");
+        m_copyRows[side]->setShortcuts(QKeySequence::Copy);
+        m_copyRows[side]->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+        m_copyRows[side]->setToolTip(tr("Copy selected rows and visible columns, with no headers. Missing cells copy as blank."));
+        connect(m_copyRows[side], &QAction::triggered, this, [this, side] { copyRows(side); });
+        m_tables[side]->addAction(m_copyCell[side]);
+        m_tables[side]->addAction(m_copyRows[side]);
+        m_tables[side]->setContextMenuPolicy(Qt::ActionsContextMenu);
+        connect(m_tables[side]->selectionModel(), &QItemSelectionModel::currentChanged,
+                this, [this, side] { updateCopyActions(side); });
+        connect(m_tables[side]->selectionModel(), &QItemSelectionModel::selectionChanged,
+                this, [this, side] { updateCopyActions(side); });
+        connect(m_models[side], &QAbstractItemModel::modelReset,
+                this, [this, side] { updateCopyActions(side); });
+        updateCopyActions(side);
         connect(m_tables[side], &QTableView::clicked, this, [this, side](const QModelIndex &index) {
             const int resultRow = m_models[side]->resultRow(index.row());
             const int difference = m_session->comparison().differences.indexOf(resultRow);
-            if (difference >= 0) m_session->selectDifference(difference);
+            if (difference >= 0) {
+                // The grid already applied mouse selection (including Shift/Ctrl).
+                // Synchronize navigation in the other pane without clearing this selection.
+                const QScopedValueRollback<int> origin(m_selectionOrigin, side);
+                m_session->selectDifference(difference);
+            }
         });
     }
     for (int side = 0; side < 2; ++side) {
@@ -408,7 +451,7 @@ TableCompareView::TableCompareView(TableCompareSession *session, QWidget *parent
     m_summary->setTextFormat(Qt::PlainText);
     m_summary->setWordWrap(true);
     layout->addWidget(m_summary);
-    auto *support = new QLabel(tr("Read only: CSV / TSV / literal separators. XLSX, XLS and HTML tables are not supported. Double-click a cell or press Enter for full text. ∅ means missing."), this);
+    auto *support = new QLabel(tr("Read only: CSV / TSV / literal separators. XLSX, XLS and HTML tables are not supported. Double-click or press Enter for cell details. Copy selected rows as TSV (%1), or right-click to copy a cell. ∅ means missing.").arg(QKeySequence(QKeySequence::Copy).toString(QKeySequence::NativeText)), this);
     support->setWordWrap(true);
     layout->addWidget(support);
     connect(session, &TableCompareSession::comparisonChanged, this, &TableCompareView::refresh);
@@ -447,6 +490,7 @@ void TableCompareView::refreshGrid()
         for (int column = 0; column < result.columns.size(); ++column) {
             m_tables[side]->setColumnHidden(column, m_differenceColumns->isChecked() && !differentColumns[column]);
         }
+        updateCopyActions(side);
     }
     m_alignment->setCurrentIndex(static_cast<int>(m_session->comparisonOptions().alignment));
     m_mapping->setCurrentIndex(static_cast<int>(m_session->comparisonOptions().columnMode));
@@ -524,6 +568,7 @@ void TableCompareView::selectDifference(int index)
     const int resultRow = m_session->comparison().differences.value(index, -1);
     if (resultRow < 0) return;
     for (int side = 0; side < 2; ++side) {
+        if (side == m_selectionOrigin) continue;
         const int row = m_models[side]->visibleRow(resultRow);
         if (row < 0) continue;
         auto *table = m_tables[side];
@@ -542,8 +587,74 @@ void TableCompareView::selectDifference(int index)
     }
 }
 
+void TableCompareView::updateCopyActions(int side)
+{
+    auto *table = m_tables[side];
+    const auto current = table->currentIndex();
+    m_copyCell[side]->setEnabled(current.isValid() && !table->isRowHidden(current.row())
+                                && !table->isColumnHidden(current.column()));
+    const auto *header = table->horizontalHeader();
+    m_copyRows[side]->setEnabled(table->selectionModel()->hasSelection()
+                                 && header->hiddenSectionCount() < header->count());
+}
+
+void TableCompareView::copyCell(int side)
+{
+    auto *table = m_tables[side];
+    const auto current = table->currentIndex();
+    if (!current.isValid() || table->isRowHidden(current.row()) || table->isColumnHidden(current.column()))
+        return;
+    // EditRole is the source text even on the read-only grid. Missing cells
+    // have an invalid variant and therefore copy as an empty string, not ∅.
+    QApplication::clipboard()->setText(current.data(Qt::EditRole).toString());
+}
+
+void TableCompareView::copyRows(int side)
+{
+    auto *table = m_tables[side];
+    const auto *header = table->horizontalHeader();
+    QVector<int> columns;
+    for (int visual = 0; visual < header->count(); ++visual) {
+        const int logical = header->logicalIndex(visual);
+        if (logical >= 0 && !table->isColumnHidden(logical)) columns.append(logical);
+    }
+    if (columns.isEmpty()) return;
+
+    auto rows = table->selectionModel()->selectedRows();
+    std::sort(rows.begin(), rows.end(), [](const QModelIndex &a, const QModelIndex &b) {
+        return a.row() < b.row();
+    });
+    QString output;
+    bool copied = false;
+    for (const auto &row : rows) {
+        if (!row.isValid() || table->isRowHidden(row.row())) continue;
+        if (copied) output += QLatin1Char('\n');
+        copied = true;
+        for (int i = 0; i < columns.size(); ++i) {
+            if (i) output += QLatin1Char('\t');
+            const auto cell = table->model()->index(row.row(), columns.at(i));
+            output += tsvField(cell.data(Qt::EditRole).toString(), columns.size() == 1);
+        }
+    }
+    if (copied) QApplication::clipboard()->setText(output);
+}
+
 bool TableCompareView::eventFilter(QObject *watched, QEvent *event)
 {
+    // Own the standard Copy keystroke only while a grid has focus. In
+    // particular, Qt's default QAbstractItemView Copy copies just the current
+    // display cell, even when multiple whole rows are selected.
+    if (event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress) {
+        const auto *key = static_cast<QKeyEvent *>(event);
+        if (key->matches(QKeySequence::Copy)) {
+            for (int side = 0; side < 2; ++side) {
+                if (watched != m_tables[side]) continue;
+                if (event->type() == QEvent::KeyPress && !key->isAutoRepeat()) copyRows(side);
+                event->accept();
+                return true;
+            }
+        }
+    }
     if (event->type() == QEvent::KeyPress) {
         const auto *key = static_cast<QKeyEvent *>(event);
         if ((key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter)
