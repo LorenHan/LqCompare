@@ -858,20 +858,58 @@ void MainWindow::saveCurrent()
 
 void MainWindow::reloadCurrent()
 {
-    auto *session = m_sessions->currentSession();
+    const QPointer<CompareSession> session(m_sessions->currentSession());
     if (!session) return;
-    const bool wasDirty = session->isDirty();
+    const QPointer<QWidget> page(session->widget());
+    const auto isOriginalTarget = [&] {
+        if (!session || !page || session->state() == CompareSession::State::Closed) return false;
+        const int index = m_sessions->indexOf(page.data());
+        return index >= 0 && m_sessions->sessionAt(index) == session.data();
+    };
+    if (!isOriginalTarget()) return;
+    const quint64 approvedRevision = session->dirtyRevision();
+    const auto reportNewEdits = [this] {
+        showError(tr("New unsaved changes appeared while confirming reload. Review them and try reloading again."));
+    };
+
     bool discarded = false;
-    if (wasDirty) {
+    if (session->isDirty()) {
         const auto answer = QMessageBox::question(this, tr("Reload"), tr("Save changes before reloading?"),
                        QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Cancel);
-        if (answer == QMessageBox::Cancel) return;
-        QString error;
-        if (answer == QMessageBox::Save && !session->save(&error)) { showError(error); return; }
-        if (answer == QMessageBox::Discard) { session->setDirty(false); discarded = true; }
+        if (answer != QMessageBox::Save && answer != QMessageBox::Discard) return;
+        // The modal event loop may close/replace this tab or edit its live
+        // buffer. The answer authorizes only the original attached session
+        // and the unsaved revision that was presented, not a newer one.
+        if (!isOriginalTarget()) return;
+        if (session->isDirty() && session->dirtyRevision() != approvedRevision) {
+            reportNewEdits();
+            return;
+        }
+        // The original may have been independently saved while the prompt
+        // was open. A clean session needs neither another Save nor Discard.
+        if (session->isDirty()) {
+            if (answer == QMessageBox::Save) {
+                QString error;
+                if (!session->save(&error)) {
+                    if (isOriginalTarget()) showError(error);
+                    return;
+                }
+            } else {
+                discarded = true;
+                session->setDirty(false);
+            }
+        }
+    }
+    // Save/dirty-change signals can themselves cause new edits or another
+    // tab operation. Never reload a stale target or discard those fresh edits.
+    if (!isOriginalTarget()) return;
+    if (session->isDirty()) {
+        reportNewEdits();
+        return;
     }
     QString error;
     const bool loaded = session->state() == CompareSession::State::Open ? session->reload(&error) : session->open(&error);
+    if (!isOriginalTarget()) return;
     if (!loaded) {
         if (discarded) session->setDirty(true);
         showError(error);

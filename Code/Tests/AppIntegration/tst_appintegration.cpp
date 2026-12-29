@@ -1132,6 +1132,185 @@ private slots:
         }
     }
 
+    void reloadConfirmationRequiresOriginalCurrentApproval_data()
+    {
+        QTest::addColumn<int>("scenario");
+        QTest::newRow("stale-save") << 0;
+        QTest::newRow("stale-discard") << 1;
+        QTest::newRow("stale-cancel") << 2;
+        QTest::newRow("normal-save") << 3;
+        QTest::newRow("normal-discard") << 4;
+        QTest::newRow("normal-cancel") << 5;
+        QTest::newRow("rule-only-discard") << 6;
+        QTest::newRow("detached-save-with-replacement") << 7;
+        QTest::newRow("detached-discard-with-replacement") << 8;
+        QTest::newRow("background-original-save") << 9;
+        QTest::newRow("background-original-discard") << 10;
+        QTest::newRow("new-edit-during-approved-save") << 11;
+        QTest::newRow("new-edit-on-discard-clean-signal") << 12;
+        QTest::newRow("closed-original-save") << 13;
+        QTest::newRow("closed-original-discard") << 14;
+        QTest::newRow("independently-cleaned-save") << 15;
+        QTest::newRow("independently-cleaned-discard") << 16;
+    }
+
+    void reloadConfirmationRequiresOriginalCurrentApproval()
+    {
+        QFETCH(int, scenario);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto left = directory.filePath(QStringLiteral("left.txt"));
+        const auto right = directory.filePath(QStringLiteral("right.txt"));
+        const auto newDir = directory.filePath(QStringLiteral("replacement"));
+        QVERIFY(QDir().mkpath(newDir));
+        const auto otherLeft = newDir + QStringLiteral("/left.txt");
+        const auto otherRight = newDir + QStringLiteral("/right.txt");
+        const QByteArray leftBytes("A left\n"), rightBytes("A right\n");
+        const QByteArray approved("A originally reviewed edit\n"), newer("A newer unreviewed edit\n");
+        const QByteArray otherLeftBytes("B left\n"), otherRightBytes("B right\n");
+        const QByteArray otherEdit("B unsaved edit\n");
+        const QByteArray externallyUpdated("A independently updated on disk\n");
+        writeFile(left, leftBytes);
+        writeFile(right, rightBytes);
+        writeFile(otherLeft, otherLeftBytes);
+        writeFile(otherRight, otherRightBytes);
+
+        // Keep a logically closed test session alive for the stale-closed
+        // controls, so even the baseline fails by a wrong action/error, not
+        // by dereferencing freed memory.
+        class RetainClosedSession : public QObject {
+            bool eventFilter(QObject *, QEvent *event) override
+            {
+                return event->type() == QEvent::DeferredDelete;
+            }
+        } retain;
+        MainWindow window;
+        window.show();
+        auto *area = sessions(window);
+        QPointer<TextCompareSession> original = qobject_cast<TextCompareSession *>(
+            window.openComparison(QStringLiteral("text"), left, right));
+        QVERIFY(original && original->setText(false, QString::fromUtf8(approved)));
+        QVERIFY(original->isDirty());
+        const bool staleEdit = scenario <= 2;
+        const bool detached = scenario == 7 || scenario == 8;
+        const bool background = scenario == 9 || scenario == 10;
+        const bool closed = scenario == 13 || scenario == 14;
+        const bool saveEdit = scenario == 11;
+        const bool discardEdit = scenario == 12;
+        const bool independentlyCleaned = scenario == 15 || scenario == 16;
+        const bool saveChoice = scenario == 0 || scenario == 3 || scenario == 7
+                             || scenario == 9 || saveEdit || scenario == 13 || scenario == 15;
+        const bool cancelChoice = scenario == 2 || scenario == 5;
+        const auto answer = cancelChoice ? QMessageBox::Cancel : saveChoice ? QMessageBox::Save : QMessageBox::Discard;
+        const QString title = original->title();
+        if (closed) original->installEventFilter(&retain);
+        QSignalSpy originalErrors(original.data(), &CompareSession::errorReported);
+        QPointer<TextCompareSession> replacement;
+        const auto openOther = [&] {
+            replacement = qobject_cast<TextCompareSession *>(
+                window.openComparison(QStringLiteral("text"), otherLeft, otherRight));
+            return replacement && replacement->title() == title
+                && replacement->setText(false, QString::fromUtf8(otherEdit));
+        };
+        if (background) {
+            QVERIFY(openOther());
+            area->setCurrentWidget(original->widget());
+        }
+
+        bool observerEdited = false;
+        if (saveEdit) {
+            QObject::connect(original.data(), &TextCompareSession::comparisonChanged, &window, [&] {
+                if (observerEdited || readFile(right) != approved || original->rightDocument().isModified()) return;
+                observerEdited = original->setText(false, QString::fromUtf8(newer));
+            });
+        }
+        if (discardEdit) {
+            QObject::connect(original.data(), &CompareSession::dirtyChanged, &window, [&](bool dirty) {
+                if (!dirty && !observerEdited)
+                    observerEdited = original->setText(false, QString::fromUtf8(newer));
+            });
+        }
+
+        bool sawPrompt = false, actionOk = true, timedOut = false;
+        int prompts = 0;
+        QPointer<QMessageBox> previous;
+        QElapsedTimer elapsed;
+        elapsed.start();
+        QTimer poll;
+        poll.setInterval(5);
+        QObject::connect(&poll, &QTimer::timeout, &window, [&] {
+            auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (!box) box = window.findChild<QMessageBox *>();
+            if (!box || !box->isVisible()) return;
+            if (elapsed.elapsed() >= 10000) {
+                timedOut = true;
+                box->done(QMessageBox::Cancel);
+                return;
+            }
+            if (box == previous.data()) return;
+            previous = box;
+            ++prompts;
+            sawPrompt = box->text().contains(QStringLiteral("reload"), Qt::CaseInsensitive);
+            if (staleEdit) actionOk = original->setText(false, QString::fromUtf8(newer));
+            if (scenario == 6) {
+                auto options = original->comparisonOptions();
+                options.ignoreCase = !options.ignoreCase;
+                original->setComparisonOptions(options);
+            }
+            if (independentlyCleaned) {
+                actionOk = original->save();
+                if (actionOk) writeFile(right, externallyUpdated);
+            }
+            if (detached) {
+                area->removeTab(area->indexOf(original->widget()));
+                actionOk = area->indexOf(original->widget()) < 0 && openOther();
+            } else if (closed) {
+                original->setDirty(false); // independent explicit discard of old tab
+                actionOk = area->closeSession(area->indexOf(original->widget())) && openOther();
+            } else if (background) {
+                area->setCurrentWidget(replacement->widget());
+                actionOk = area->currentSession() == replacement.data();
+            }
+            // Static QMessageBox::question returns the clicked standard
+            // button, not just the dialog's integer result.
+            if (previous) {
+                if (auto *button = previous->button(answer)) button->click();
+                else { actionOk = false; previous->reject(); }
+            }
+        });
+        poll.start();
+        QVERIFY(CommandRegistry::instance().trigger(QStringLiteral("file.reload")));
+        poll.stop();
+        QVERIFY(sawPrompt && actionOk && !timedOut);
+        QCOMPARE(prompts, 1);
+        QCOMPARE(readFile(left), leftBytes);
+        QCOMPARE(readFile(otherLeft), otherLeftBytes);
+        QCOMPARE(readFile(otherRight), otherRightBytes);
+        if (detached || closed || background) {
+            QVERIFY(replacement && replacement->isDirty() && area->currentSession() == replacement.data());
+            QCOMPARE(replacement->rightDocument().normalizedText(), QString::fromUtf8(otherEdit));
+        }
+        if (closed) {
+            QVERIFY(original && original->state() == CompareSession::State::Closed);
+            QCOMPARE(readFile(right), rightBytes);
+            QCOMPARE(originalErrors.count(), 0);
+            return;
+        }
+        QVERIFY(original && original->state() == CompareSession::State::Open);
+        const bool saved = scenario == 3 || scenario == 9 || saveEdit;
+        const bool expectDirty = staleEdit || scenario == 5 || detached || saveEdit || discardEdit;
+        const QByteArray expectedBuffer = independentlyCleaned ? externallyUpdated
+            : staleEdit || saveEdit || discardEdit ? newer
+            : scenario == 5 || detached || saved ? approved : rightBytes;
+        QCOMPARE(readFile(right), independentlyCleaned ? externallyUpdated : saved ? approved : rightBytes);
+        QCOMPARE(original->rightDocument().normalizedText(), QString::fromUtf8(expectedBuffer));
+        QCOMPARE(original->rightDocument().isModified(), expectDirty);
+        QCOMPARE(original->isDirty(), expectDirty);
+        if (saveEdit || discardEdit) QVERIFY(observerEdited);
+        if (detached) QCOMPARE(area->indexOf(original->widget()), -1);
+        else QVERIFY(area->indexOf(original->widget()) > 0);
+    }
+
     void homeAvailabilityAndQuickAccessAreReal()
     {
         MainWindow window;
