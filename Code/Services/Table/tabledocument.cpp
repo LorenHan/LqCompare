@@ -151,6 +151,18 @@ QString detectDelimiter(const QString &text, const QString &source)
     int recordCount = 0;
     bool quoted = false;
     bool hasContent = false;
+    // Quotes are legal only at field boundaries. Unlike punctuation counts,
+    // an outside neighbor of a quoted field can identify the delimiter.
+    QChar quoteDelimiter;
+    bool consistentQuoteEdges = true;
+    const auto observeQuoteEdge = [&](QChar edge) {
+        if (edge == QLatin1Char('\r') || edge == QLatin1Char('\n'))
+            return;
+        if (!candidates.contains(edge) || (!quoteDelimiter.isNull() && quoteDelimiter != edge))
+            consistentQuoteEdges = false;
+        else
+            quoteDelimiter = edge;
+    };
     const auto finishRecord = [&] {
         if (hasContent) {
             for (int c = 0; c < 4; ++c) {
@@ -165,10 +177,15 @@ QString detectDelimiter(const QString &text, const QString &source)
         const QChar c = text.at(i);
         if (c == QLatin1Char('"')) {
             hasContent = true;
-            if (quoted && i + 1 < text.size() && text.at(i + 1) == QLatin1Char('"'))
+            if (quoted && i + 1 < text.size() && text.at(i + 1) == QLatin1Char('"')) {
                 ++i;
-            else
+            } else {
+                if (quoted && i + 1 < text.size())
+                    observeQuoteEdge(text.at(i + 1));
+                else if (!quoted && i > 0)
+                    observeQuoteEdge(text.at(i - 1));
                 quoted = !quoted;
+            }
         } else if (!quoted && (c == QLatin1Char('\r') || c == QLatin1Char('\n'))) {
             finishRecord();
             if (c == QLatin1Char('\r') && i + 1 < text.size() && text.at(i + 1) == QLatin1Char('\n'))
@@ -184,6 +201,8 @@ QString detectDelimiter(const QString &text, const QString &source)
     }
     if (hasContent)
         finishRecord();
+    if (!quoted && consistentQuoteEdges && !quoteDelimiter.isNull())
+        return QString(quoteDelimiter);
     const int preferred = isTabSeparatedSource(source) ? 1 : 0;
     int best = preferred;
     qint64 bestScore = -1;

@@ -20,6 +20,8 @@ private slots:
     void generatedAndDuplicateHeaders();
     void automaticDelimiter_data();
     void automaticDelimiter();
+    void quoteBoundariesSelectDelimiter_data();
+    void quoteBoundariesSelectDelimiter();
     void literalMulticharDelimiter();
     void malformedCsv_data();
     void malformedCsv();
@@ -200,6 +202,52 @@ void TableParserTest::automaticDelimiter()
     QString error;
     QVERIFY2(Document::parse(bytes, &document, &error, {}, source), qPrintable(error));
     QCOMPARE(document.delimiter, delimiter);
+}
+
+void TableParserTest::quoteBoundariesSelectDelimiter_data()
+{
+    QTest::addColumn<QByteArray>("bytes");
+    QTest::addColumn<QString>("delimiter");
+    QTest::addColumn<QStringList>("firstRow");
+    QTest::newRow("after-closing-quote")
+        << QByteArray("name;major,minor\n\"rack A\";12,5\n") << QString(";")
+        << QStringList({"rack A", "12,5"});
+    QTest::newRow("before-opening-quote")
+        << QByteArray("major,minor;name\n12,5;\"rack A\"\n") << QString(";")
+        << QStringList({"12,5", "rack A"});
+    QTest::newRow("escaped-quotes-and-multiline")
+        << QByteArray("name|major,minor\r\n\"a\"\";b\r\nc\"|12,5\r\n") << QString("|")
+        << QStringList({"a\";b\r\nc", "12,5"});
+}
+
+void TableParserTest::quoteBoundariesSelectDelimiter()
+{
+    QFETCH(QByteArray, bytes);
+    QFETCH(QString, delimiter);
+    QFETCH(QStringList, firstRow);
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString path = directory.filePath("station.csv");
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write(bytes), qint64(bytes.size()));
+    file.close();
+
+    Document document;
+    QString error;
+    QVERIFY2(Document::load(path, &document, &error), qPrintable(error));
+    QCOMPARE(document.delimiter, delimiter);
+    QCOMPARE(document.rows, (QVector<QStringList>{firstRow}));
+
+    // An explicit delimiter remains authoritative; a failed load is atomic.
+    ParseOptions forced;
+    forced.delimiter = ",";
+    QVERIFY(!Document::load(path, &document, &error, forced));
+    QVERIFY(!error.isEmpty());
+    QCOMPARE(document.delimiter, delimiter);
+    QCOMPARE(document.rows, (QVector<QStringList>{firstRow}));
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), bytes);
 }
 
 void TableParserTest::literalMulticharDelimiter()
