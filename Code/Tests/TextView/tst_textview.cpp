@@ -1850,6 +1850,56 @@ private slots:
         QCOMPARE(readFile(right), bom + payload); // 文件本来就有，保留 = 写
     }
 
+    void preserveUsesLastSuccessfulSaveWithoutReload_data()
+    {
+        QTest::addColumn<bool>("addBom");
+        QTest::addColumn<bool>("saveAs");
+        QTest::newRow("add-save") << true << false;
+        QTest::newRow("remove-save") << false << false;
+        QTest::newRow("add-save-as") << true << true;
+        QTest::newRow("remove-save-as") << false << true;
+    }
+
+    void preserveUsesLastSuccessfulSaveWithoutReload()
+    {
+        QFETCH(bool, addBom);
+        QFETCH(bool, saveAs);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString left = dir.filePath("left.txt"), right = dir.filePath("right.txt");
+        const QString target = saveAs ? dir.filePath("copy.txt") : left;
+        const QByteArray bom = QByteArray::fromHex("efbbbf");
+        const QByteArray body("first\r\n");
+        const QByteArray before = addBom ? body : bom + body;
+        const QByteArray after = addBom ? bom + body : body;
+        writeFile(left, before);
+        writeFile(right, after);
+        TextCompareSession session(left, right);
+        QVERIFY(session.open());
+        session.setBomSavePolicy(true, addBom ? Text::BomSavePolicy::AlwaysWrite
+                                             : Text::BomSavePolicy::NeverWrite);
+        QString error;
+        // A rejected Save As must not adopt the pending marker or change either file.
+        QVERIFY(!session.saveSideAs(true, dir.filePath("missing/copy.txt"), false, &error));
+        QCOMPARE(session.leftDocument().hasBom(), !addBom);
+        QCOMPARE(readFile(left), before);
+        QCOMPARE(readFile(right), after);
+        QVERIFY2(saveAs ? session.saveSideAs(true, target, false, &error)
+                        : session.saveSide(true, &error), qPrintable(error));
+        QCOMPARE(readFile(target), after);
+        const bool savedBom = session.leftDocument().hasBom();
+        session.setBomSavePolicy(true, Text::BomSavePolicy::Preserve);
+        const bool modifiedByPreserve = session.isDirty();
+        QVERIFY(session.setText(true, QStringLiteral("edited\n")));
+        QVERIFY2(session.saveSide(true, &error), qPrintable(error));
+        const QByteArray edited("edited\r\n");
+        QCOMPARE(readFile(target), addBom ? bom + edited : edited);
+        QCOMPARE(savedBom, addBom);
+        QVERIFY(!modifiedByPreserve);
+        QCOMPARE(readFile(right), after);
+        if (saveAs) QCOMPARE(readFile(left), before);
+    }
+
     void bomOptionIsReportedWhenTheEncodingCannotHonourIt()
     {
         QTemporaryDir directory;

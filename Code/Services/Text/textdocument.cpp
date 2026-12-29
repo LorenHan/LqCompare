@@ -525,6 +525,9 @@ bool Document::write(const QString &path, QString *error, bool protectOriginal)
     if (protectOriginal && (!checkSnapshot(m_path, m_originalIdentity, m_originalBytes, error)
                             || !checkSnapshot(path, m_originalIdentity, m_originalBytes, error))) return false;
     if (!file.commit()) return fail(error, file.errorString());
+    // Preserve and comparison metadata refer to the last successful save.
+    // Use the encoder policy, not a prefix scan: U+FEFF can be content.
+    m_bom = bomWillBeWritten();
     m_originalBytes = content;
     m_path = QFileInfo(path).absoluteFilePath();
     m_originalIdentity = identity;
