@@ -2,11 +2,14 @@
 #define LQCOMPARE_TEST_FINDDIALOGDRIVER_H
 
 #include <QApplication>
+#include <QCheckBox>
 #include <QDialogButtonBox>
 #include <QInputDialog>
+#include <QLineEdit>
 #include <QPointer>
 #include <QPushButton>
 #include <QTimer>
+#include <optional>
 
 namespace TestSupport {
 
@@ -14,6 +17,9 @@ struct FindDialogResult {
     bool clicked = false;
     bool finished = false;
     bool accepted = false;
+    bool matchCaseAvailable = false;
+    bool initialMatchCase = false;
+    bool inputFocused = false;
     QString initialText;
     QString diagnostic;
     bool ok(bool expectAccepted) const
@@ -25,10 +31,11 @@ struct FindDialogResult {
 // Answer the actual text-input dialog opened by the Find command/shortcut.
 // Observe its result, rather than assuming that attempting a click accepted it.
 template<typename Trigger>
-FindDialogResult answerFindDialog(const QString &text, bool accept, Trigger trigger, bool keepInitialText = false)
+FindDialogResult answerFindDialog(const QString &text, bool accept, Trigger trigger, bool keepInitialText = false,
+                                  std::optional<bool> caseSensitive = std::nullopt)
 {
     FindDialogResult result;
-    QPointer<QInputDialog> input;
+    QPointer<QDialog> input;
     QTimer poll;
     poll.setInterval(10);
     QTimer watchdog;
@@ -36,26 +43,43 @@ FindDialogResult answerFindDialog(const QString &text, bool accept, Trigger trig
     QObject::connect(&poll, &QTimer::timeout, &poll, [&] {
         auto *modal = qobject_cast<QDialog *>(QApplication::activeModalWidget());
         if (!modal || !modal->isVisible()) return;
-        auto *dialog = qobject_cast<QInputDialog *>(modal);
-        if (!dialog || dialog->inputMode() != QInputDialog::TextInput || (input && input != dialog)) {
+        auto *legacy = qobject_cast<QInputDialog *>(modal);
+        auto *editor = modal->findChild<QLineEdit *>(QStringLiteral("findTextInput"));
+        const bool findDialog = modal->objectName() == QStringLiteral("textFindDialog") && editor;
+        // The old QInputDialog is accepted by the test driver too, so the
+        // missing Match case control can be reproduced on the baseline.
+        if ((!findDialog && (!legacy || legacy->inputMode() != QInputDialog::TextInput))
+            || (input && input != modal)) {
             result.diagnostic = QStringLiteral("Unexpected Find dialog: ") + modal->windowTitle();
             modal->reject();
             return;
         }
         if (result.clicked) return;
+        auto *matchCase = modal->findChild<QCheckBox *>(QStringLiteral("findMatchCase"));
+        const auto textValue = [&] { return legacy ? legacy->textValue() : editor->text(); };
         if (!input) {
-            input = dialog;
-            QObject::connect(dialog, &QDialog::finished, &poll, [&](int code) {
+            input = modal;
+            QObject::connect(modal, &QDialog::finished, &poll, [&](int code) {
                 result.finished = true;
                 result.accepted = code == QDialog::Accepted;
             });
-            result.initialText = dialog->textValue();
-            if (!keepInitialText) dialog->setTextValue(text);
+            result.initialText = textValue();
+            result.inputFocused = editor && editor->hasFocus();
+            result.matchCaseAvailable = matchCase && matchCase->isVisible() && matchCase->isEnabled();
+            result.initialMatchCase = matchCase && matchCase->isChecked();
+            if (!keepInitialText) {
+                if (legacy) legacy->setTextValue(text);
+                else editor->setText(text);
+            }
+            if (caseSensitive && result.matchCaseAvailable && matchCase->isChecked() != *caseSensitive)
+                matchCase->click();
         }
-        auto *box = dialog->findChild<QDialogButtonBox *>();
+        auto *box = modal->findChild<QDialogButtonBox *>();
         auto *button = box ? box->button(accept ? QDialogButtonBox::Ok : QDialogButtonBox::Cancel) : nullptr;
         if (!button || !button->isVisible() || !button->isEnabled()
-            || dialog->textValue() != (keepInitialText ? result.initialText : text)) return;
+            || textValue() != (keepInitialText ? result.initialText : text)
+            || (caseSensitive && result.matchCaseAvailable && matchCase->isChecked() != *caseSensitive))
+            return;
         result.clicked = true;
         button->click();
     });

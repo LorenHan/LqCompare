@@ -2993,6 +2993,78 @@ private slots:
         QCOMPARE(readFile(rightPath), rightBytes);
     }
 
+    void findCommandMatchCaseIsPerTextSession()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath("left.txt"), rightPath = directory.filePath("right.txt");
+        const auto otherLeft = directory.filePath("other-left.txt"), otherRight = directory.filePath("other-right.txt");
+        const QByteArray leftBytes("Needle first\nneedle second\nNeedle third\n");
+        const QByteArray rightBytes("Needle right first\nneedle right second\nNeedle right third\n");
+        writeFile(leftPath, leftBytes);
+        writeFile(rightPath, rightBytes);
+        writeFile(otherLeft, leftBytes);
+        writeFile(otherRight, rightBytes);
+        MainWindow window;
+        window.resize(1280, 800);
+        window.show();
+        window.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&window));
+        auto *area = sessions(window);
+        auto *first = qobject_cast<TextCompareSession *>(window.openComparison("text", leftPath, rightPath));
+        QVERIFY(first && area && first->widget());
+        auto *pane = first->widget()->findChild<TextPane *>("rightTextPane");
+        QVERIFY(pane && first->goToLine(1, false));
+        QTRY_VERIFY(pane->hasFocus());
+        const auto find = [&](TextPane *active, bool caseSensitive) {
+            return TestSupport::answerFindDialog(QStringLiteral("Needle"), true, [&] {
+                QTest::keySequence(active, QKeySequence::Find);
+            }, false, caseSensitive);
+        };
+        const auto line = [](TextPane *active) {
+            return active->lineNumbers().value(active->textCursor().blockNumber(), -1);
+        };
+        auto sensitive = find(pane, true);
+        QVERIFY2(sensitive.ok(true), qPrintable(sensitive.diagnostic));
+        QVERIFY(sensitive.matchCaseAvailable && !sensitive.initialMatchCase);
+        QCOMPARE(line(pane), 0);
+        TestSupport::settleFindDialogOwner(&window);
+        QVERIFY(QTest::qWaitForWindowActive(&window));
+        QTRY_VERIFY(pane->hasFocus());
+        QTest::keyClick(pane, Qt::Key_F3);
+        QTRY_COMPARE(line(pane), 2);
+
+        auto *second = qobject_cast<TextCompareSession *>(window.openComparison("text", otherLeft, otherRight));
+        QVERIFY(second && second != first);
+        auto *other = second->widget()->findChild<TextPane *>("leftTextPane");
+        QVERIFY(other && second->goToLine(1, true));
+        QTRY_VERIFY(other->hasFocus());
+        const auto insensitive = find(other, false);
+        QVERIFY2(insensitive.ok(true), qPrintable(insensitive.diagnostic));
+        QVERIFY(insensitive.matchCaseAvailable && !insensitive.initialMatchCase);
+        QCOMPARE(line(other), 0);
+        TestSupport::settleFindDialogOwner(&window);
+        QVERIFY(QTest::qWaitForWindowActive(&window));
+        QTRY_VERIFY(other->hasFocus());
+        QTest::keyClick(other, Qt::Key_F3);
+        QTRY_COMPARE(line(other), 1);
+        area->setCurrentWidget(first->widget());
+        pane->setFocus();
+        QTRY_VERIFY(pane->hasFocus());
+        QTest::keyClick(pane, Qt::Key_F3, Qt::ShiftModifier);
+        QTRY_COMPARE(line(pane), 0);
+        const auto remembered = TestSupport::answerFindDialog(QString(), false, [&] {
+            QTest::keySequence(pane, QKeySequence::Find);
+        }, true);
+        QVERIFY2(remembered.ok(false), qPrintable(remembered.diagnostic));
+        QVERIFY(remembered.initialMatchCase && remembered.matchCaseAvailable);
+        QVERIFY(!first->isDirty() && !second->isDirty());
+        QCOMPARE(readFile(leftPath), leftBytes);
+        QCOMPARE(readFile(rightPath), rightBytes);
+        QCOMPARE(readFile(otherLeft), leftBytes);
+        QCOMPARE(readFile(otherRight), rightBytes);
+    }
+
     void repeatFindCommandsFollowCurrentTextSession()
     {
         QTemporaryDir directory;

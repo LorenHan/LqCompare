@@ -839,6 +839,103 @@ private slots:
         QCOMPARE(readFile(rightPath), rightBytes);
     }
 
+    void findDialogMatchCaseControlsRepeatNavigation_data()
+    {
+        QTest::addColumn<bool>("leftSide");
+        QTest::newRow("left") << true;
+        QTest::newRow("right") << false;
+    }
+
+    void findDialogMatchCaseControlsRepeatNavigation()
+    {
+        QFETCH(bool, leftSide);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath("left.txt"), rightPath = directory.filePath("right.txt");
+        const QByteArray leftBytes("Needle left first\nneedle left lower\nNeedle left third\nneedle left last\n");
+        const QByteArray rightBytes("Needle right first\nneedle right lower\nNeedle right third\nneedle right last\n");
+        writeFile(leftPath, leftBytes);
+        writeFile(rightPath, rightBytes);
+        TextCompareSession session(leftPath, rightPath);
+        QVERIFY(session.open());
+        QScopedPointer<QWidget> widget(session.createWidget());
+        auto *pane = widget->findChild<TextPane *>(leftSide ? "leftTextPane" : "rightTextPane");
+        QVERIFY(pane);
+        widget->resize(1250, 700);
+        widget->show();
+        widget->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        QVERIFY(session.goToLine(1, leftSide));
+        QTRY_VERIFY(pane->hasFocus());
+        const auto line = [pane] {
+            return pane->lineNumbers().value(pane->textCursor().blockNumber(), -1);
+        };
+        const auto findDialog = [&](const QString &text, bool accept, bool caseSensitive, bool keepInitial = false) {
+            return TestSupport::answerFindDialog(text, accept, [&] {
+                QTest::keySequence(pane, QKeySequence::Find);
+            }, keepInitial, caseSensitive);
+        };
+
+        const auto initial = findDialog(QStringLiteral("Needle"), true, true);
+        QVERIFY2(initial.ok(true), qPrintable(initial.diagnostic));
+        QVERIFY(initial.matchCaseAvailable);
+        QVERIFY(initial.inputFocused);
+        QVERIFY(!initial.initialMatchCase);
+        QCOMPARE(line(), 0);
+        QCOMPARE(pane->textCursor().selectedText(), QStringLiteral("Needle"));
+        TestSupport::settleFindDialogOwner(widget.data());
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        QTRY_VERIFY(pane->hasFocus());
+        QTest::keyClick(pane, Qt::Key_F3);
+        QTRY_COMPARE(line(), 2);
+        QTest::keyClick(pane, Qt::Key_F3, Qt::ShiftModifier);
+        QTRY_COMPARE(line(), 0);
+
+        // The option belongs to the accepted search, not to an unapproved
+        // dialog edit. Cancel and accepted empty queries keep the old mode.
+        const auto beforeCancel = pane->textCursor();
+        const auto cancelled = findDialog(QStringLiteral("needle"), false, false);
+        QVERIFY2(cancelled.ok(false), qPrintable(cancelled.diagnostic));
+        QVERIFY(cancelled.matchCaseAvailable && cancelled.initialMatchCase);
+        QCOMPARE(cancelled.initialText, QStringLiteral("Needle"));
+        QCOMPARE(pane->textCursor().position(), beforeCancel.position());
+        QCOMPARE(pane->textCursor().anchor(), beforeCancel.anchor());
+        TestSupport::settleFindDialogOwner(widget.data());
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        QTRY_VERIFY(pane->hasFocus());
+        QTest::keyClick(pane, Qt::Key_F3);
+        QTRY_COMPARE(line(), 2);
+        const auto empty = findDialog(QString(), true, false);
+        QVERIFY2(empty.ok(true), qPrintable(empty.diagnostic));
+        QVERIFY(empty.initialMatchCase);
+        TestSupport::settleFindDialogOwner(widget.data());
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        QTRY_VERIFY(pane->hasFocus());
+        QTest::keyClick(pane, Qt::Key_F3);
+        QTRY_COMPARE(line(), 0);
+
+        // Accepting the switched option now includes differently cased matches.
+        const auto insensitive = findDialog(QString(), true, false, true);
+        QVERIFY2(insensitive.ok(true), qPrintable(insensitive.diagnostic));
+        QVERIFY(insensitive.initialMatchCase);
+        QCOMPARE(insensitive.initialText, QStringLiteral("Needle"));
+        QCOMPARE(line(), 1);
+        QCOMPARE(pane->textCursor().selectedText(), QStringLiteral("needle"));
+        TestSupport::settleFindDialogOwner(widget.data());
+        QVERIFY(QTest::qWaitForWindowActive(widget.data()));
+        QTRY_VERIFY(pane->hasFocus());
+        QTest::keyClick(pane, Qt::Key_F3);
+        QTRY_COMPARE(line(), 2);
+        QTest::keyClick(pane, Qt::Key_F3, Qt::ShiftModifier);
+        QTRY_COMPARE(line(), 1);
+        const auto remembered = findDialog(QString(), false, false, true);
+        QVERIFY2(remembered.ok(false), qPrintable(remembered.diagnostic));
+        QVERIFY(!remembered.initialMatchCase);
+        QVERIFY(!session.isDirty());
+        QCOMPARE(readFile(leftPath), leftBytes);
+        QCOMPARE(readFile(rightPath), rightBytes);
+    }
+
     void repeatFindRetainsCaseModeAndMissPreservesSelection()
     {
         QTemporaryDir directory;

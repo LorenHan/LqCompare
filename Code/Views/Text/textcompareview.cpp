@@ -842,11 +842,31 @@ void TextCompareView::promptFind()
             }
         }
     }
-    bool accepted = false;
-    const QString text = QInputDialog::getText(this, tr("Find text"),
-        m_activeSide == 0 ? tr("Find in left file:") : tr("Find in right file:"),
-        QLineEdit::Normal, initialText, &accepted);
-    if (accepted) findText(text);
+    QDialog dialog(this);
+    dialog.setObjectName(QStringLiteral("textFindDialog"));
+    dialog.setWindowTitle(tr("Find text"));
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *label = new QLabel(m_activeSide == 0 ? tr("Find in left file:") : tr("Find in right file:"), &dialog);
+    auto *input = new QLineEdit(&dialog);
+    input->setObjectName(QStringLiteral("findTextInput"));
+    input->setText(initialText);
+    label->setBuddy(input);
+    layout->addWidget(label);
+    layout->addWidget(input);
+    auto *matchCase = new QCheckBox(tr("Match case"), &dialog);
+    matchCase->setObjectName(QStringLiteral("findMatchCase"));
+    matchCase->setChecked(m_searchCaseSensitive);
+    matchCase->setToolTip(tr("Distinguish uppercase and lowercase letters when finding text."));
+    layout->addWidget(matchCase);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    buttons->button(QDialogButtonBox::Ok)->setDefault(true);
+    layout->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    input->setFocus(Qt::OtherFocusReason);
+    input->selectAll();
+    // Only an accepted nonempty query changes the remembered term and mode.
+    if (dialog.exec() == QDialog::Accepted) findText(input->text(), false, matchCase->isChecked());
 }
 
 void TextCompareView::promptGoToLine()
