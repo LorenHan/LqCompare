@@ -826,7 +826,7 @@ bool differenceReportCsv(const Document &left, const Document &right,
         return false;
     };
     const auto sizeFailure = [&]() {
-        return fail(QStringLiteral("Table difference report exceeds the clipboard size limit."));
+        return fail(QStringLiteral("Table difference report exceeds the size limit."));
     };
     const auto invalidResult = [&]() {
         return fail(QStringLiteral("Table difference report requires a valid comparison."));

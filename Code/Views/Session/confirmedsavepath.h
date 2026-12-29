@@ -16,7 +16,8 @@ namespace LqCompare {
 // chosen and confirmed again, never silently overwritten or recreated.
 inline bool chooseConfirmedSavePath(QWidget *parent, const QString &title,
                                     const QString &initialPath,
-                                    Merge::OutputFile *approval, QString *error)
+                                    Merge::OutputFile *approval, QString *error,
+                                    const QString &filter = {}, const QStringList &inputPaths = {})
 {
     if (error) error->clear();
     const QPointer<QWidget> owner(parent);
@@ -26,10 +27,10 @@ inline bool chooseConfirmedSavePath(QWidget *parent, const QString &title,
     // here to avoid showing an unguarded overwrite prompt first.
     options |= QFileDialog::DontUseNativeDialog;
 #endif
-    const QString path = QFileDialog::getSaveFileName(parent, title, initialPath, {}, nullptr, options);
+    const QString path = QFileDialog::getSaveFileName(parent, title, initialPath, filter, nullptr, options);
     if (path.isEmpty() || (parent && !owner)) return false;
     Merge::OutputFile selected;
-    if (!selected.setPath(path, {}, error)) return false;
+    if (!selected.setPath(path, inputPaths, error)) return false;
     if (selected.existsAtSnapshot()) {
         const QPointer<QMessageBox> question = new QMessageBox(
             QMessageBox::Question,

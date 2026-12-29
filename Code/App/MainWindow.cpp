@@ -191,10 +191,10 @@ void MainWindow::updateCommandState()
     }
     registry.setEnabled(QStringLiteral("merge.save"), merge && merge->canSave());
     const bool standardReport = ready && (text || (folder && folder->canExportReport()));
-    const bool tableClipboardReport = ready && table && table->comparison().ok()
+    const bool tableReport = ready && table && table->comparison().ok()
         && (!table->leftPath().isEmpty() || !table->rightPath().isEmpty());
-    registry.setEnabled(QStringLiteral("report.file"), standardReport);
-    registry.setEnabled(QStringLiteral("report.clipboard"), standardReport || tableClipboardReport);
+    registry.setEnabled(QStringLiteral("report.file"), standardReport || tableReport);
+    registry.setEnabled(QStringLiteral("report.clipboard"), standardReport || tableReport);
     registry.setEnabled(QStringLiteral("patch.generate"), ready && text);
     // VCS-001 第 3 条：没有 git 时版本控制命令全部置灰并说明原因。
     //
@@ -453,7 +453,9 @@ void MainWindow::registerCommands()
 
     add({"tools.shortcuts", "UI-027", "界面", tr("Customize Shortcuts"), tr("Edit command shortcuts and resolve conflicts."),
          icon("ribbon_shortcuts.svg"), {}, [this] { QSettings settings; ShortcutSettingsDialog dialog(settings, CommandRegistry::instance(), this); dialog.exec(); }});
-    add({"report.file", "RPT-002", "报表导出", tr("To File"), tr("Export the current comparison as HTML or text."),
+    add({"report.file", "RPT-002", "报表导出", tr("To File"),
+         tr("Export a text or folder comparison as HTML or text, or a table CSV of all semantic differences "
+            "under applied rules, regardless of selection or display filters (text:JSON fields)."),
          icon("ribbon_report.svg"), {}, [this] { exportReport(); }});
     add({"report.clipboard", "RPT-002", "报表导出", tr("To Clipboard"),
          tr("Copy a text or folder report, or a table CSV of all semantic differences under applied rules, "
@@ -1231,8 +1233,6 @@ void MainWindow::exportReport(bool clipboard)
         showError(tr("Open a valid comparison before exporting a report.")); return;
     }
     if (auto *table = qobject_cast<TableCompareSession *>(session)) {
-        // This table report is clipboard-only; no new file-writing path.
-        if (!clipboard) return;
         if (!table->comparison().ok()
             || (table->leftPath().isEmpty() && table->rightPath().isEmpty())) {
             showError(tr("Open a valid table comparison before exporting a report."));
@@ -1241,10 +1241,65 @@ void MainWindow::exportReport(bool clipboard)
         QString csv, error;
         if (!Table::differenceReportCsv(table->leftDocument(), table->rightDocument(),
                                         table->comparison(), &csv, &error)) {
-            showError(error);
+            showError(clipboard
+                ? tr("Cannot copy table difference CSV to clipboard: %1").arg(error)
+                : tr("Cannot save table difference CSV: %1").arg(error));
             return;
         }
         const int differingRows = table->comparison().differences.size();
+        if (!clipboard) {
+            // The bytes describe the applied result that was current when the
+            // user requested the report, not a later result or a different tab.
+            const QPointer<MainWindow> owner(this);
+            const QPointer<SessionArea> area(m_sessions);
+            const QPointer<TableCompareSession> original(table);
+            const QStringList inputs{table->leftPath(), table->rightPath()};
+            bool contextChanged = false;
+            QObject observation;
+            const auto invalidate = [&contextChanged] { contextChanged = true; };
+            connect(table, &TableCompareSession::comparisonChanged, &observation, invalidate);
+            connect(table, &TableCompareSession::pathsChanged, &observation, invalidate);
+            connect(table, &CompareSession::stateChanged, &observation, invalidate);
+            connect(area.data(), &SessionArea::activeSessionChanged, &observation,
+                    [&contextChanged, &original](CompareSession *active) {
+                        if (active != original.data()) contextChanged = true;
+                    });
+
+            Merge::OutputFile approval;
+            const bool selected = chooseConfirmedSavePath(this, tr("Export Table Difference CSV"),
+                QStringLiteral("table-differences.csv"), &approval, &error,
+                tr("CSV report (*.csv)"), inputs);
+            if (!owner) return;
+            if (!selected) {
+                if (!error.isEmpty()) showError(tr("Cannot save table difference CSV: %1").arg(error));
+                return;
+            }
+            if (contextChanged || !original || !area || area->currentSession() != original.data()
+                || original->state() != CompareSession::State::Open || !original->comparison().ok()
+                || inputs != QStringList{original->leftPath(), original->rightPath()}) {
+                showError(tr("The current table comparison changed. Export the report again."));
+                return;
+            }
+            // Carry the exact confirmed destination snapshot (with input
+            // protections) into the atomic writer. Do not choose it again.
+            if (!approval.save(csv.toUtf8(), &error)) {
+                showError(tr("Cannot save table difference CSV: %1").arg(error));
+                return;
+            }
+            const QString path = QDir::toNativeSeparators(approval.path());
+            statusBar()->showMessage(differingRows == 0
+                ? tr("Table difference CSV saved: no differences under applied rules. "
+                     "Text fields are text: followed by a JSON string. File: %1").arg(path)
+                : differingRows == 1
+                    ? tr("Table difference CSV saved: all semantic differences under applied rules "
+                         "(1 different row; not limited by selection or display filters). "
+                         "Text fields are text: followed by a JSON string. File: %1").arg(path)
+                    : tr("Table difference CSV saved: all semantic differences under applied rules "
+                         "(%1 different rows; not limited by selection or display filters). "
+                         "Text fields are text: followed by a JSON string. File: %2")
+                        .arg(differingRows).arg(path), 10000);
+            return;
+        }
         QApplication::clipboard()->setText(csv);
         statusBar()->showMessage(differingRows == 0
             ? tr("Table difference CSV copied: no differences under applied rules. "

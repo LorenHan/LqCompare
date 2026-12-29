@@ -3287,10 +3287,9 @@ private slots:
         QString error;
         QVERIFY2(session->setComparisonOptions(options,&error),qPrintable(error));
         QVERIFY(session->comparison().ok());
-        // The old app has no report path for any ready table session.
+        // Both report destinations consume the same valid applied result.
         QTRY_VERIFY(commands.find(clipboardId)->enabled);
-        // This feature must not silently expose a file-writing path.
-        QVERIFY(!commands.find(fileId)->enabled);
+        QVERIFY(commands.find(fileId)->enabled);
         auto *left = session->widget()->findChild<QTableView *>("leftTable");
         auto *right = session->widget()->findChild<QTableView *>("rightTable");
         auto *rowsOnly = session->widget()->findChild<QCheckBox *>("differenceOnly");
@@ -3689,6 +3688,425 @@ private slots:
                  && status.contains(QStringLiteral("limit"),Qt::CaseInsensitive),qPrintable(status));
         QVERIFY(!table->isDirty());
         QCOMPARE(readFile(leftPath),lb); QCOMPARE(readFile(rightPath),rb);
+    }
+
+    void tableDifferenceCsvReportFileUsesConfirmedOutput_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::newRow("mapped-filtered-new-file") << 0;
+        QTest::newRow("existing-report-confirmed") << 1;
+        QTest::newRow("existing-report-declined") << 2;
+        QTest::newRow("cancel-file-picker") << 3;
+        QTest::newRow("direct-left-source-refused") << 4;
+        QTest::newRow("direct-right-source-refused") << 5;
+        QTest::newRow("equal-under-applied-rules-header-only") << 6;
+        QTest::newRow("invalid-mapping-disabled") << 7;
+        QTest::newRow("applied-comparison-changed-during-picker") << 8;
+        QTest::newRow("active-session-changed-during-picker") << 9;
+    }
+
+    void tableDifferenceCsvReportFileUsesConfirmedOutput()
+    {
+        QFETCH(int, mode);
+        struct RestoreDialogs {
+            bool old = QCoreApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+            ~RestoreDialogs() { QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs, old); }
+        } restoreDialogs;
+        QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath("left.csv");
+        const auto rightPath = directory.filePath("right.csv");
+        const auto otherLeft = directory.filePath("other-left.csv");
+        const auto otherRight = directory.filePath("other-right.csv");
+        const auto reportPath = directory.filePath(QStringLiteral("差异 report.csv"));
+        QByteArray leftBytes = "id,Label,Value,Memo\r\n"
+            "A,\"=source, \"\"quoted\"\"\",10.00,ignore-left\r\n"
+            "B,stable,20.00,left note\r\n"
+            "C,same,30.00,same\r\n";
+        QByteArray rightBytes = "Memo,Value,id,Label\r\n"
+            "ignore-right,10.04,A,-destination\r\n"
+            "right note,21.00,B,stable\r\n"
+            "same,30.00,C,same\r\n";
+        if (mode == 6) {
+            rightBytes = "Memo,Value,id,Label\r\n"
+                "ignore-right,10.04,A,\"=source, \"\"quoted\"\"\"\r\n"
+                "right note,20.00,B,stable\r\n"
+                "same,30.00,C,same\r\n";
+        } else if (mode == 7) {
+            leftBytes = "left_label\r\nleft\r\n";
+            rightBytes = "right_label\r\nright\r\n";
+        }
+        writeFile(leftPath, leftBytes);
+        writeFile(rightPath, rightBytes);
+        const QByteArray oldReport("previous user-selected report\r\n");
+        if (mode == 1 || mode == 2) writeFile(reportPath, oldReport);
+        const QString target = mode == 4 ? leftPath : mode == 5 ? rightPath : reportPath;
+        const QByteArray otherLeftBytes("id,value\n1,other left\n");
+        const QByteArray otherRightBytes("id,value\n1,other right\n");
+        if (mode == 9) {
+            writeFile(otherLeft, otherLeftBytes);
+            writeFile(otherRight, otherRightBytes);
+        }
+        MainWindow window;
+        window.resize(1320, 820);
+        window.show();
+        window.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&window));
+        auto *area = sessions(window);
+        auto *table = qobject_cast<TableCompareSession *>(window.openComparison("table", leftPath, rightPath));
+        QVERIFY(area && table && table->widget());
+        auto &registry = CommandRegistry::instance();
+        const QString fileId = QStringLiteral("report.file");
+        const QString clipboardId = QStringLiteral("report.clipboard");
+        QVERIFY(registry.find(fileId) && registry.find(clipboardId));
+        auto *clipboard = QApplication::clipboard();
+        struct ClipboardRestore {
+            QClipboard *clipboard;
+            QString text;
+            ~ClipboardRestore() { clipboard->setText(text); }
+        } restoreClipboard{clipboard, clipboard->text()};
+        const QString sentinel = QStringLiteral("preserve my existing clipboard");
+        if (mode == 7) {
+            QVERIFY(!table->comparison().ok());
+            clipboard->setText(sentinel);
+            QVERIFY(!registry.find(fileId)->enabled);
+            QVERIFY(!registry.trigger(fileId));
+            QVERIFY(!QApplication::activeModalWidget() && !QFileInfo::exists(reportPath));
+            QCOMPARE(clipboard->text(), sentinel);
+            QCOMPARE(readFile(leftPath), leftBytes);
+            QCOMPARE(readFile(rightPath), rightBytes);
+            return;
+        }
+
+        Table::CompareOptions options;
+        options.columnMode = Table::ColumnMappingMode::Explicit;
+        options.alignment = Table::RowAlignment::Key;
+        using Role = Table::ColumnRole;
+        options.columns = {{0,2,Role::Key}, {1,3,Role::Compare},
+                           {2,1,Role::Compare,true,0.1}, {3,0,Role::Ignore}};
+        QString error;
+        QVERIFY2(table->setComparisonOptions(options, &error), qPrintable(error));
+        QVERIFY(table->comparison().ok());
+        QCOMPARE(table->comparison().statistics.differentRows, mode == 6 ? 0 : 2);
+        auto *leftGrid = table->widget()->findChild<QTableView *>("leftTable");
+        auto *rightGrid = table->widget()->findChild<QTableView *>("rightTable");
+        auto *rowsOnly = table->widget()->findChild<QCheckBox *>("differenceOnly");
+        auto *columnsOnly = table->widget()->findChild<QCheckBox *>("differenceColumnsOnly");
+        QVERIFY(leftGrid && rightGrid && rowsOnly && columnsOnly);
+        if (mode != 6) {
+            rowsOnly->click();
+            columnsOnly->click();
+            QCOMPARE(leftGrid->model()->rowCount(), 2);
+            QVERIFY(leftGrid->isColumnHidden(0) && leftGrid->isColumnHidden(3));
+            const auto cell = leftGrid->model()->index(0, 1);
+            leftGrid->scrollTo(cell, QAbstractItemView::EnsureVisible);
+            QApplication::processEvents();
+            const QRect hit = leftGrid->visualRect(cell).intersected(leftGrid->viewport()->rect());
+            QVERIFY(!hit.isEmpty() && leftGrid->indexAt(hit.center()) == cell);
+            QTest::mouseClick(leftGrid->viewport(), Qt::LeftButton, Qt::NoModifier, hit.center());
+            QCOMPARE(leftGrid->currentIndex(), cell);
+        }
+
+        // Compare against the actual existing canonical clipboard report,
+        // including its raw text:JSON representation and header-only case.
+        QVERIFY(registry.find(clipboardId)->enabled);
+        QVERIFY(registry.trigger(clipboardId));
+        const QString csv = clipboard->text();
+        QVERIFY(csv.startsWith(QStringLiteral("record_kind,")) && csv.endsWith(QStringLiteral("\r\n")));
+        Table::Document parsed;
+        Table::ParseOptions parse;
+        parse.delimiter = QStringLiteral(",");
+        QVERIFY2(Table::Document::parse(csv.toUtf8(), &parsed, &error, parse), qPrintable(error));
+        QCOMPARE(parsed.headers.size(), 14);
+        QCOMPARE(parsed.rows.size(), mode == 6 ? 0 : 2);
+        if (mode != 6) {
+            QVERIFY(csv.contains(QStringLiteral("text:")) && csv.contains(QStringLiteral("=source")));
+        }
+        clipboard->setText(sentinel);
+        auto *other = mode == 9
+            ? qobject_cast<TableCompareSession *>(window.openComparison("table", otherLeft, otherRight))
+            : nullptr;
+        if (mode == 9) {
+            QVERIFY(other && other != table);
+            area->setCurrentWidget(table->widget());
+            QCOMPARE(area->currentSession(), static_cast<CompareSession *>(table));
+        }
+        auto *bound = window.findChild<QAction *>(QStringLiteral("cmd_report.file"));
+        QVERIFY(bound);
+        QTRY_VERIFY(registry.find(fileId)->enabled);
+        QVERIFY(bound->isEnabled());
+
+        QPersistentModelIndex leftCurrent, rightCurrent;
+        QModelIndexList leftSelection, rightSelection;
+        int leftH = 0, leftV = 0, rightH = 0, rightV = 0, difference = -1;
+        bool filteredRows = false, filteredColumns = false;
+        const auto rememberView = [&] {
+            leftCurrent = leftGrid->currentIndex();
+            rightCurrent = rightGrid->currentIndex();
+            leftSelection = leftGrid->selectionModel()->selectedIndexes();
+            rightSelection = rightGrid->selectionModel()->selectedIndexes();
+            leftH = leftGrid->horizontalScrollBar()->value();
+            leftV = leftGrid->verticalScrollBar()->value();
+            rightH = rightGrid->horizontalScrollBar()->value();
+            rightV = rightGrid->verticalScrollBar()->value();
+            difference = table->currentDifference();
+            filteredRows = rowsOnly->isChecked();
+            filteredColumns = columnsOnly->isChecked();
+        };
+        rememberView();
+        const auto viewUnchanged = [&] {
+            return leftGrid->currentIndex() == QModelIndex(leftCurrent)
+                && rightGrid->currentIndex() == QModelIndex(rightCurrent)
+                && leftGrid->selectionModel()->selectedIndexes() == leftSelection
+                && rightGrid->selectionModel()->selectedIndexes() == rightSelection
+                && leftGrid->horizontalScrollBar()->value() == leftH
+                && leftGrid->verticalScrollBar()->value() == leftV
+                && rightGrid->horizontalScrollBar()->value() == rightH
+                && rightGrid->verticalScrollBar()->value() == rightV
+                && table->currentDifference() == difference
+                && rowsOnly->isChecked() == filteredRows && columnsOnly->isChecked() == filteredColumns;
+        };
+
+        QPointer<QFileDialog> picker;
+        QPointer<QMessageBox> confirmation;
+        bool observed = false, entered = false, clickQueued = false, clicked = false;
+        bool finished = false, accepted = false, timedOut = false, contextOk = true;
+        bool overwriteClicked = false;
+        int overwritePrompts = 0;
+        QString lastSelection, diagnostic;
+        QTimer poll;
+        poll.setInterval(10);
+        QTimer watchdog;
+        watchdog.setSingleShot(true);
+        QObject::connect(&poll, &QTimer::timeout, &poll, [&] {
+            auto *modal = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!modal || !modal->isVisible()) return;
+            if (auto *dialog = qobject_cast<QFileDialog *>(modal)) {
+                if (!observed) {
+                    observed = true;
+                    picker = dialog;
+                    QObject::connect(dialog, &QDialog::finished, &poll, [&](int result) {
+                        finished = true;
+                        accepted = result == QDialog::Accepted;
+                    });
+                    if (dialog->acceptMode() != QFileDialog::AcceptSave
+                        || !dialog->nameFilters().join(' ').contains(QStringLiteral("*.csv"))) {
+                        diagnostic = QStringLiteral("Expected a CSV Save picker");
+                        dialog->reject();
+                        return;
+                    }
+                    // Ordinary in-app context updates: a previously accepted
+                    // comparison or session must not authorize a different
+                    // table's report while the same Save dialog is open.
+                    if (mode == 8) {
+                        auto changed = options;
+                        changed.columns[2].absoluteTolerance = 2.0;
+                        contextOk = table->setComparisonOptions(changed) && table->comparison().ok()
+                            && table->comparison().statistics.differentRows == 1;
+                        rememberView();
+                    } else if (mode == 9) {
+                        area->setCurrentWidget(other->widget());
+                        contextOk = area->currentSession() == other;
+                        rememberView();
+                    }
+                    return;
+                }
+                if (picker.data() != dialog) {
+                    diagnostic = QStringLiteral("Unexpected second file picker");
+                    dialog->reject();
+                    return;
+                }
+                if (clickQueued) return;
+                auto *buttons = dialog->findChild<QDialogButtonBox *>();
+                auto *save = buttons ? buttons->button(mode == 3 ? QDialogButtonBox::Cancel
+                                                                  : QDialogButtonBox::Save) : nullptr;
+                if (!save || !save->isVisible()) return;
+                if (mode != 3 && !entered) {
+                    auto *input = dialog->findChild<QLineEdit *>(QStringLiteral("fileNameEdit"));
+                    if (!input || !input->isVisible() || !input->isEnabled() || input->isReadOnly())
+                        return;
+                    input->setFocus(Qt::OtherFocusReason);
+                    if (!input->hasFocus()) return;
+                    input->setText(QDir::toNativeSeparators(target));
+                    entered = true;
+                    return;
+                }
+                if (!save->isEnabled()) return;
+                const auto selection = dialog->selectedFiles();
+                lastSelection = selection.join(QStringLiteral(", "));
+                if (mode != 3 && (selection.size() != 1
+                    || QDir::fromNativeSeparators(selection.first()) != target))
+                    return;
+                clickQueued = true;
+                const QPointer<QFileDialog> safe(dialog);
+                const QPointer<QPushButton> safeButton(save);
+                QTimer::singleShot(0, &poll, [&, safe, safeButton] {
+                    if (!safe || !safeButton || QApplication::activeModalWidget() != safe.data()
+                        || !safeButton->isVisible() || !safeButton->isEnabled()) {
+                        diagnostic = QStringLiteral("Save picker changed before click");
+                        if (safe) safe->reject();
+                        return;
+                    }
+                    const auto selectionNow = safe->selectedFiles();
+                    if (mode != 3 && (selectionNow.size() != 1
+                        || QDir::fromNativeSeparators(selectionNow.first()) != target)) {
+                        diagnostic = QStringLiteral("Save picker selection changed before click");
+                        safe->reject();
+                        return;
+                    }
+                    clicked = true;
+                    safeButton->click();
+                });
+                return;
+            }
+            if (auto *box = qobject_cast<QMessageBox *>(modal)) {
+                if (!box->standardButtons().testFlag(QMessageBox::Yes)
+                    || !box->standardButtons().testFlag(QMessageBox::No)
+                    || (mode != 1 && mode != 2)
+                    || !box->text().contains(QFileInfo(target).fileName())) {
+                    diagnostic = QStringLiteral("Unexpected overwrite dialog");
+                    box->reject();
+                    return;
+                }
+                if (overwriteClicked || (confirmation && confirmation != box)) return;
+                confirmation = box;
+                ++overwritePrompts;
+                auto *answer = box->button(mode == 1 ? QMessageBox::Yes : QMessageBox::No);
+                if (!answer || !answer->isVisible() || !answer->isEnabled()) {
+                    diagnostic = QStringLiteral("Overwrite answer unavailable");
+                    box->reject();
+                    return;
+                }
+                overwriteClicked = true;
+                answer->click();
+                return;
+            }
+            diagnostic = QStringLiteral("Unexpected modal while exporting table CSV");
+            modal->reject();
+        });
+        QObject::connect(&watchdog, &QTimer::timeout, &poll, [&] {
+            timedOut = true;
+            diagnostic = QStringLiteral("CSV picker watchdog: observed=%1 entered=%2 clicked=%3 "
+                                        "finished=%4 accepted=%5 overwrite=%6 selection=%7")
+                .arg(observed).arg(entered).arg(clicked).arg(finished).arg(accepted)
+                .arg(overwritePrompts).arg(lastSelection);
+            if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) dialog->reject();
+        });
+        poll.start();
+        watchdog.start(10000);
+        QVERIFY(registry.trigger(fileId));
+        poll.stop();
+        watchdog.stop();
+        QVERIFY2(!timedOut && diagnostic.isEmpty(), qPrintable(diagnostic));
+        QVERIFY(observed && clicked && finished && contextOk);
+        QCOMPARE(accepted, mode != 3);
+        QCOMPARE(entered, mode != 3);
+        QCOMPARE(overwritePrompts, mode == 1 || mode == 2 ? 1 : 0);
+        QCOMPARE(overwriteClicked, mode == 1 || mode == 2);
+
+        if (mode == 0 || mode == 1 || mode == 6) {
+            QCOMPARE(readFile(reportPath), csv.toUtf8()); // exact canonical UTF-8, no extra BOM
+            const auto status = window.statusBar()->currentMessage();
+            QVERIFY(status.contains(QStringLiteral("CSV"), Qt::CaseInsensitive));
+            QVERIFY(status.contains(QStringLiteral("saved"), Qt::CaseInsensitive));
+            QVERIFY(status.contains(QStringLiteral("applied rules"), Qt::CaseInsensitive));
+            if (mode == 6)
+                QVERIFY(status.contains(QStringLiteral("no differences"), Qt::CaseInsensitive));
+            else
+                QVERIFY(status.contains(QStringLiteral("2 different rows"), Qt::CaseInsensitive));
+        } else if (mode == 2) {
+            QCOMPARE(readFile(reportPath), oldReport);
+        } else {
+            QVERIFY(!QFileInfo::exists(reportPath));
+            if (mode == 4 || mode == 5) {
+                const auto status = window.statusBar()->currentMessage();
+                QVERIFY(status.contains(QStringLiteral("input"), Qt::CaseInsensitive)
+                        || status.contains(QStringLiteral("source"), Qt::CaseInsensitive));
+            } else if (mode == 8 || mode == 9) {
+                const auto status = window.statusBar()->currentMessage();
+                QVERIFY(status.contains(QStringLiteral("changed"), Qt::CaseInsensitive)
+                        || status.contains(QStringLiteral("current"), Qt::CaseInsensitive));
+            }
+        }
+        QCOMPARE(clipboard->text(), sentinel);
+        QVERIFY(!table->isDirty() && !table->canSave());
+        if (mode != 9) QCOMPARE(area->currentSession(), static_cast<CompareSession *>(table));
+        else {
+            QCOMPARE(area->currentSession(), static_cast<CompareSession *>(other));
+            QCOMPARE(readFile(otherLeft), otherLeftBytes);
+            QCOMPARE(readFile(otherRight), otherRightBytes);
+        }
+        QVERIFY(viewUnchanged());
+        QCOMPARE(readFile(leftPath), leftBytes);
+        QCOMPARE(readFile(rightPath), rightBytes);
+    }
+
+    void tableDifferenceCsvReportFileBudgetRejectsBeforePicker()
+    {
+        struct RestoreDialogs {
+            bool old = QCoreApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+            ~RestoreDialogs() { QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs, old); }
+        } restoreDialogs;
+        QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto leftPath = directory.filePath("left.csv");
+        const auto rightPath = directory.filePath("right.csv");
+        const auto reportPath = directory.filePath("oversized-report.csv");
+        // Same existing bounded renderer workload as the clipboard control:
+        // modest input files, but repeated long header text exceeds the limit.
+        const QByteArray label(2048, 'H');
+        QByteArray leftBytes = label + "\r\n", rightBytes = leftBytes;
+        for (int i = 0; i < 4200; ++i) {
+            leftBytes += "left " + QByteArray::number(i) + "\r\n";
+            rightBytes += "right " + QByteArray::number(i) + "\r\n";
+        }
+        writeFile(leftPath, leftBytes);
+        writeFile(rightPath, rightBytes);
+        SessionDocument definition;
+        definition.typeId = QStringLiteral("table");
+        definition.leftPath = leftPath;
+        definition.rightPath = rightPath;
+        definition.settings.insert(QStringLiteral("table.alignment"), int(Table::RowAlignment::Position));
+        const auto path = directory.filePath("bounded-file.lqsession");
+        QString error;
+        QVERIFY2(definition.save(path, &error), qPrintable(error));
+        MainWindow window;
+        QVERIFY(window.openSessionFile(path));
+        auto *table = qobject_cast<TableCompareSession *>(sessions(window)->currentSession());
+        QVERIFY(table && table->comparison().ok());
+        QCOMPARE(table->comparison().statistics.differentRows, 4200);
+        auto &registry = CommandRegistry::instance();
+        QVERIFY(registry.find("report.file"));
+        QTRY_VERIFY(registry.find("report.file")->enabled);
+        auto *clipboard = QApplication::clipboard();
+        struct RestoreClipboard {
+            QClipboard *clipboard;
+            QString text;
+            ~RestoreClipboard() { clipboard->setText(text); }
+        } restore{clipboard, clipboard->text()};
+        const QString sentinel = QStringLiteral("previous clipboard stays intact");
+        clipboard->setText(sentinel);
+        bool pickerShown = false;
+        QTimer detect;
+        detect.setInterval(10);
+        QObject::connect(&detect, &QTimer::timeout, &detect, [&] {
+            if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) {
+                pickerShown = true;
+                dialog->reject();
+            }
+        });
+        detect.start();
+        QVERIFY(registry.trigger("report.file"));
+        detect.stop();
+        QVERIFY(!pickerShown);
+        QVERIFY(!QFileInfo::exists(reportPath));
+        QVERIFY(window.statusBar()->currentMessage().contains(QStringLiteral("limit"), Qt::CaseInsensitive));
+        QCOMPARE(clipboard->text(), sentinel);
+        QVERIFY(!table->isDirty() && !table->canSave());
+        QCOMPARE(readFile(leftPath), leftBytes);
+        QCOMPARE(readFile(rightPath), rightBytes);
     }
 
     void clipboardReportOtherContextsRemainUnchanged()
