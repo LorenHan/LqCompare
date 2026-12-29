@@ -52,6 +52,7 @@ public:
     bool setOutputText(const QString &text, QString *error = nullptr);
     bool resolveBlock(int block, Merge::Resolution choice, QString *error = nullptr);
     bool resolveCurrent(Merge::Resolution choice, QString *error = nullptr);
+    bool canChooseCurrentSource(Merge::Resolution choice) const;
     bool markCurrentResolved(bool resolved, QString *error = nullptr);
     bool selectBlock(int block);
     void clearBlockSelection();

@@ -176,8 +176,15 @@ void MainWindow::updateCommandState()
     registry.setEnabled(QStringLiteral("file.editable"), text && !text->isSideReadOnly(false));
     registry.setEnabled(QStringLiteral("edit.undo"), (text && text->canUndo()) || (merge && merge->canUndo()));
     registry.setEnabled(QStringLiteral("edit.redo"), (text && text->canRedo()) || (merge && merge->canRedo()));
-    for (const auto &id : {"nav.prevconflict", "nav.nextconflict", "merge.useleft", "merge.useright", "merge.leftthenright", "merge.rightthenleft"})
+    for (const auto &id : {"nav.prevconflict", "nav.nextconflict"})
         registry.setEnabled(QString::fromLatin1(id), merge != nullptr);
+    for (const auto &choice : {qMakePair(QStringLiteral("merge.useleft"), Merge::Resolution::Left),
+                              qMakePair(QStringLiteral("merge.useright"), Merge::Resolution::Right),
+                              qMakePair(QStringLiteral("merge.leftthenright"), Merge::Resolution::LeftThenRight),
+                              qMakePair(QStringLiteral("merge.rightthenleft"), Merge::Resolution::RightThenLeft)}) {
+        registry.setEnabled(choice.first, merge && merge->canChooseCurrentSource(choice.second),
+                            tr("Select a difference that supports this source choice."));
+    }
     registry.setEnabled(QStringLiteral("merge.save"), merge && merge->canSave());
     for (const auto &id : {"report.file", "report.clipboard"}) registry.setEnabled(QString::fromLatin1(id), ready && (text || (folder && folder->canExportReport())));
     registry.setEnabled(QStringLiteral("patch.generate"), ready && text);
@@ -753,6 +760,7 @@ CompareSession *MainWindow::openDocument(const SessionDocument &document, const 
     if (auto *merge = qobject_cast<TextMergeSession *>(session)) {
         merge->setUseLocalShortcuts(false);
         connect(merge, &TextMergeSession::mergeChanged, this, &MainWindow::updateCommandState);
+        connect(merge, &TextMergeSession::currentBlockChanged, this, &MainWindow::updateCommandState);
     }
     for (auto it = document.settings.cbegin(); it != document.settings.cend(); ++it)
         session->sessionSettings()->setValue(it.key(), it.value());

@@ -405,6 +405,28 @@ bool TextMergeSession::resolveBlock(int index, Merge::Resolution choice, QString
     changed();
     return true;
 }
+bool TextMergeSession::canChooseCurrentSource(Merge::Resolution choice) const
+{
+    if (state() != State::Open || m_currentBlock < 0
+        || m_currentBlock >= m_result.blocks.size() || m_currentBlock >= m_snapshot.ranges.size())
+        return false;
+    const auto &block = m_result.blocks[m_currentBlock];
+    if (block.kind == Merge::Kind::Unchanged || m_snapshot.ranges[m_currentBlock].manualGroup)
+        return false;
+    switch (choice) {
+    case Merge::Resolution::Left:
+    case Merge::Resolution::Right:
+        return true;
+    case Merge::Resolution::Base:
+        return hasBase();
+    case Merge::Resolution::LeftThenRight:
+    case Merge::Resolution::RightThenLeft:
+        return block.kind == Merge::Kind::Conflict;
+    default:
+        return false;
+    }
+}
+
 bool TextMergeSession::resolveCurrent(Merge::Resolution choice, QString *error)
 {
     return resolveBlock(m_currentBlock, choice, error);

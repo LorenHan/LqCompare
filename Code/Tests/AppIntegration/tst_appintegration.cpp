@@ -37,6 +37,7 @@
 #include <QMessageBox>
 #include <QPainter>
 #include <QPointer>
+#include <QPlainTextEdit>
 #include <QProxyStyle>
 #include <QProcess>
 #include <QProcessEnvironment>
@@ -53,6 +54,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTextOption>
+#include <QTextBlock>
 #include <QTimer>
 #include <QWindow>
 
@@ -3126,6 +3128,183 @@ private slots:
         QCOMPARE(readFile(rightPath), rightBytes);
         QCOMPARE(readFile(otherLeft), leftBytes);
         QCOMPARE(readFile(otherRight), rightBytes);
+    }
+
+    void mergeRibbonSourceChoicesFollowCurrentBlock_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::newRow("equal-source") << 0;
+        QTest::newRow("phantom-source") << 1;
+        QTest::newRow("auto-merged-difference") << 2;
+        QTest::newRow("manual-joined-block") << 3;
+        QTest::newRow("resolved-conflict-still-selectable") << 4;
+        QTest::newRow("tab-switch-restores-disabled-choice") << 5;
+        QTest::newRow("source-second-conflict") << 6;
+    }
+
+    void mergeRibbonSourceChoicesFollowCurrentBlock()
+    {
+        QFETCH(int, mode);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto base = directory.filePath("base.txt"), left = directory.filePath("left.txt"),
+            right = directory.filePath("right.txt"), target = directory.filePath("merged.txt");
+        const QByteArray baseBytes("a\nmid\nb\ntail\n"),
+            leftBytes(mode == 2 ? "first left\nmid\nb\ntail\n" : "first left\nmid\nsecond left\ntail\n"),
+            rightBytes(mode == 2 ? baseBytes : QByteArray("first right\nmid\nsecond right\ntail\n")),
+            oldOutput("existing output\n");
+        writeFile(base, baseBytes); writeFile(left, leftBytes);
+        writeFile(right, rightBytes); writeFile(target, oldOutput);
+
+        MainWindow window;
+        window.resize(1600, 800);
+        window.show();
+        window.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&window));
+        Cli::Request request;
+        request.sessionType = QStringLiteral("text-merge");
+        request.base = base; request.left = left; request.right = right; request.output = target;
+        QVERIFY(window.openRequest(request));
+        auto *area = sessions(window);
+        QVERIFY(area);
+        auto *merge = qobject_cast<TextMergeSession *>(area->currentSession());
+        QVERIFY(merge && merge->widget());
+        auto *source = merge->widget()->findChild<QPlainTextEdit *>(QStringLiteral("mergeLeftPane"));
+        auto *output = merge->widget()->findChild<QPlainTextEdit *>(QStringLiteral("mergeOutputPane"));
+        QVERIFY(source && output && source->isReadOnly());
+
+        const QStringList ids{QStringLiteral("merge.useleft"), QStringLiteral("merge.useright"),
+            QStringLiteral("merge.leftthenright"), QStringLiteral("merge.rightthenleft")};
+        const QStringList localNames{QStringLiteral("mergeAcceptLeft"), QStringLiteral("mergeAcceptRight"),
+            QStringLiteral("mergeAcceptLeftRight"), QStringLiteral("mergeAcceptRightLeft")};
+        QList<QAction *> global, local;
+        auto &registry = CommandRegistry::instance();
+        for (int i = 0; i < ids.size(); ++i) {
+            QAction *action = nullptr;
+            for (auto *candidate : window.findChildren<QAction *>()) {
+                if (candidate->property("commandId").toString() == ids[i]
+                    && candidate->objectName() == QStringLiteral("cmd_") + ids[i]) {
+                    action = candidate;
+                    break;
+                }
+            }
+            QVERIFY(action && registry.find(ids[i]));
+            global.append(action);
+            local.append(merge->widget()->findChild<QAction *>(localNames[i]));
+            QVERIFY(local.last());
+        }
+        const auto choicesMatch = [&](bool simple, bool both) {
+            bool result = true;
+            for (int i = 0; i < ids.size(); ++i) {
+                const bool expected = i < 2 ? simple : both;
+                const auto *command = registry.find(ids[i]);
+                if (!command || command->enabled != expected
+                    || global[i]->isEnabled() != expected || local[i]->isEnabled() != expected) {
+                    qWarning() << ids[i] << "expected" << expected
+                               << "registry" << (command && command->enabled)
+                               << "ribbon" << global[i]->isEnabled()
+                               << "local" << local[i]->isEnabled();
+                    result = false;
+                }
+            }
+            return result;
+        };
+        const auto clickSourceLine = [&](int row, int column = 1) {
+            const auto block = source->document()->findBlockByNumber(row);
+            if (!block.isValid()) return false;
+            QTextCursor cursor(block);
+            cursor.setPosition(block.position() + qMin(column, block.length() - 1));
+            const QPoint point = source->cursorRect(cursor).center();
+            if (!source->viewport()->rect().contains(point)
+                || source->cursorForPosition(point).position() != cursor.position()) return false;
+            QTest::mouseClick(source->viewport(), Qt::LeftButton, Qt::NoModifier, point);
+            return source->textCursor().position() == cursor.position();
+        };
+
+        if (mode != 2) {
+            QCOMPARE(merge->unresolvedCount(), 2);
+            QVERIFY(choicesMatch(true, true));
+        }
+        if (mode == 0 || mode == 5) {
+            QVERIFY(clickSourceLine(1));
+            QCOMPARE(merge->mergeResult().blocks[merge->currentBlock()].kind, Merge::Kind::Unchanged);
+            if (mode == 5) {
+                // A real second comparison must not leave this merge's global
+                // controls enabled when switching back to its equal source row.
+                auto *text = window.openComparison("text", left, right);
+                QVERIFY(text && area->currentSession() == text);
+                for (auto *action : global) QVERIFY(!action->isEnabled());
+                area->setCurrentWidget(merge->widget());
+                QCOMPARE(area->currentSession(), static_cast<CompareSession *>(merge));
+            }
+        } else if (mode == 1) {
+            QVERIFY(clickSourceLine(source->document()->lastBlock().blockNumber(), 0));
+            QCOMPARE(merge->currentBlock(), -1);
+        } else if (mode == 2) {
+            QVERIFY(clickSourceLine(0));
+            QVERIFY(merge->currentBlock() >= 0);
+            QCOMPARE(merge->mergeResult().blocks[merge->currentBlock()].kind, Merge::Kind::LeftOnly);
+        } else if (mode == 3) {
+            output->setFocus();
+            QTRY_VERIFY(output->hasFocus());
+            auto cursor = output->textCursor();
+            cursor.setPosition(0);
+            cursor.setPosition(QStringLiteral("a\nmid\nb\n").size(), QTextCursor::KeepAnchor);
+            output->setTextCursor(cursor);
+            QApplication::clipboard()->setText(QStringLiteral("replacement\n"));
+            QTest::keySequence(output, QKeySequence::Paste);
+            QCOMPARE(merge->outputText(), QStringLiteral("replacement\ntail\n"));
+            QVERIFY(clickSourceLine(0));
+            QVERIFY(merge->currentBlock() >= 0);
+            QVERIFY(merge->outputRanges()[merge->currentBlock()].manualGroup);
+        } else if (mode == 6) {
+            QVERIFY(clickSourceLine(2));
+            QVERIFY(merge->currentBlock() >= 0);
+            QCOMPARE(merge->mergeResult().blocks[merge->currentBlock()].kind, Merge::Kind::Conflict);
+        }
+
+        const bool simple = mode == 2 || mode == 4 || mode == 6;
+        const bool both = mode == 4 || mode == 6;
+        QVERIFY(choicesMatch(simple, both));
+        const auto before = merge->outputText();
+        const int unresolved = merge->unresolvedCount();
+        QSignalSpy errors(merge, &CompareSession::errorReported);
+        // Exercise unavailable command dispatch only after verifying it is
+        // really disabled; the old code would otherwise show an error dialog.
+        for (int i = 0; i < ids.size(); ++i)
+            if (!(i < 2 ? simple : both))
+                QVERIFY(!registry.trigger(ids[i]));
+        QCOMPARE(errors.count(), 0);
+        QCOMPARE(merge->outputText(), before);
+        QCOMPARE(merge->unresolvedCount(), unresolved);
+        if (mode == 4 || mode == 6) {
+            global[0]->trigger();
+            QCOMPARE(merge->outputText(), mode == 4 ? QStringLiteral("first left\nmid\nb\ntail\n")
+                                                   : QStringLiteral("a\nmid\nsecond left\ntail\n"));
+            QCOMPARE(merge->unresolvedCount(), 1);
+            // A resolved conflict is still a valid place to choose another side.
+            QVERIFY(choicesMatch(true, true));
+            if (mode == 4) {
+                global[1]->trigger();
+                QCOMPARE(merge->outputText(), QStringLiteral("first right\nmid\nb\ntail\n"));
+                QCOMPARE(merge->unresolvedCount(), 1);
+            }
+        } else if (mode == 2) {
+            global[0]->trigger();
+            QCOMPARE(merge->outputText(), QString::fromUtf8(leftBytes));
+            QCOMPARE(merge->unresolvedCount(), 0);
+            QVERIFY(choicesMatch(true, false));
+        } else if (mode == 5) {
+            QVERIFY(clickSourceLine(2));
+            QVERIFY(choicesMatch(true, true));
+            global[0]->trigger();
+            QCOMPARE(merge->outputText(), QStringLiteral("a\nmid\nsecond left\ntail\n"));
+        }
+        QCOMPARE(errors.count(), 0);
+        QCOMPARE(readFile(base), baseBytes);
+        QCOMPARE(readFile(left), leftBytes);
+        QCOMPARE(readFile(right), rightBytes);
+        QCOMPARE(readFile(target), oldOutput);
     }
 
     void repeatFindCommandsFollowCurrentTextSession()

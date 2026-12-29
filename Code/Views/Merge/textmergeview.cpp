@@ -276,12 +276,12 @@ void TextMergeView::refresh()
     }
     const bool open = m_session->state() == CompareSession::State::Open;
     const bool selected = open && current >= 0 && current < blocks.size();
-    const bool difference = selected && blocks[current].kind != Merge::Kind::Unchanged
-        && !ranges[current].manualGroup;
     const bool conflict = selected && blocks[current].kind == Merge::Kind::Conflict;
-    m_acceptLeft->setEnabled(difference); m_acceptRight->setEnabled(difference);
-    m_acceptBase->setEnabled(difference && m_session->hasBase());
-    m_leftRight->setEnabled(conflict && difference); m_rightLeft->setEnabled(conflict && difference);
+    m_acceptLeft->setEnabled(m_session->canChooseCurrentSource(Merge::Resolution::Left));
+    m_acceptRight->setEnabled(m_session->canChooseCurrentSource(Merge::Resolution::Right));
+    m_acceptBase->setEnabled(m_session->canChooseCurrentSource(Merge::Resolution::Base));
+    m_leftRight->setEnabled(m_session->canChooseCurrentSource(Merge::Resolution::LeftThenRight));
+    m_rightLeft->setEnabled(m_session->canChooseCurrentSource(Merge::Resolution::RightThenLeft));
     const QString choiceHint = selected && ranges[current].manualGroup
         ? tr("Manual editing joined several blocks. Undo that edit or review and mark resolved.") : QString();
     for (auto *choice : {m_acceptLeft, m_acceptRight, m_acceptBase, m_leftRight, m_rightLeft})
