@@ -2,6 +2,9 @@
 #include <QLabel>
 #include <QApplication>
 #include <QMenu>
+#include <QMessageBox>
+#include <QElapsedTimer>
+#include <new>
 #include <QPointer>
 #include <QTimer>
 #include <QTabBar>
@@ -9,22 +12,72 @@
 #include "comparesession.h"
 #include "homepage.h"
 using namespace LqCompare;
+namespace {
+// Force legitimate QObject address reuse instead of depending on the platform
+// allocator. The previous page is destroyed before the next page is constructed.
+class ReusablePage final : public QLabel {
+public:
+    explicit ReusablePage(QWidget *parent) : QLabel(QStringLiteral("Content"), parent) {}
+    static void *operator new(std::size_t size)
+    {
+        if (storage && !occupied) { occupied = true; return storage; }
+        return ::operator new(size);
+    }
+    static void operator delete(void *pointer) noexcept
+    {
+        if (pointer == storage) { occupied = false; return; }
+        ::operator delete(pointer);
+    }
+    static inline void *storage = nullptr;
+    static inline bool occupied = false;
+};
+struct PageStorage {
+    PageStorage() { ReusablePage::storage = ::operator new(sizeof(ReusablePage)); }
+    ~PageStorage()
+    {
+        Q_ASSERT(!ReusablePage::occupied);
+        ::operator delete(ReusablePage::storage);
+        ReusablePage::storage = nullptr;
+    }
+};
+// Keep the logically closed old session alive only in this test. A baseline
+// must fail with a wrong decision rather than dereferencing freed memory.
+class RetainClosedSession final : public QObject {
+    bool eventFilter(QObject *, QEvent *event) override
+    {
+        return event->type() == QEvent::DeferredDelete;
+    }
+};
+}
 class TestSession : public CompareSession {
 public:
     TestSession() : CompareSession(QStringLiteral("text")) { setTitle(QStringLiteral("Example")); }
     bool failSave = false;
+    bool reusablePage = false;
+    std::function<void()> afterSave;
     int saves = 0;
     bool closed = false;
 protected:
-    QWidget *createView(QWidget *parent) override { return new QLabel(QStringLiteral("Content"), parent); }
-    bool doSave(QString *error) override { ++saves; if (failSave && error) *error = QStringLiteral("disk full"); return !failSave; }
+    QWidget *createView(QWidget *parent) override
+    {
+        if (reusablePage) return new ReusablePage(parent);
+        return new QLabel(QStringLiteral("Content"), parent);
+    }
+    bool doSave(QString *error) override
+    {
+        ++saves;
+        if (failSave && error) *error = QStringLiteral("disk full");
+        if (!failSave && afterSave) afterSave();
+        return !failSave;
+    }
     void doClose() override { closed = true; }
 };
 namespace {
-TestSession *addOpened(SessionArea &area, const QString &title, bool dirty = false)
+TestSession *addOpened(SessionArea &area, const QString &title, bool dirty = false, bool reuse = false)
 {
     auto *session = new TestSession;
     session->setTitle(title);
+    session->reusablePage = reuse;
     if (!session->open() || area.addSession(session) < 0) qFatal("Cannot add tab fixture");
     session->setDirty(dirty);
     return session;
@@ -65,6 +118,45 @@ void activateMenuAction(QMenu *menu, int actionIndex)
     if (!action || !action->isEnabled()) return;
     menu->setActiveAction(action);
     QTest::keyClick(menu, Qt::Key_Return);
+}
+// Let the real QMessageBox::exec event loop run. Answer by its standard
+// result (rather than platform-dependent native button geometry).
+struct ClosePromptRun {
+    bool result = false;
+    bool timedOut = false;
+    QStringList questions;
+};
+ClosePromptRun runClosePrompts(SessionArea &area, const std::function<bool()> &close,
+                              const std::function<int(int)> &answer)
+{
+    area.resize(900, 500);
+    area.show();
+    QCoreApplication::processEvents();
+    ClosePromptRun run;
+    QPointer<QMessageBox> previous;
+    QElapsedTimer elapsed;
+    elapsed.start();
+    QTimer poll;
+    poll.setInterval(5);
+    QObject::connect(&poll, &QTimer::timeout, &area, [&] {
+        auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+        if (!box) box = area.findChild<QMessageBox *>();
+        if (!box || !box->isVisible()) return;
+        if (elapsed.elapsed() >= 5000) {
+            run.timedOut = true;
+            box->done(QMessageBox::Cancel);
+            return;
+        }
+        if (box == previous.data()) return;
+        previous = box;
+        run.questions.append(box->text());
+        const int decision = answer(run.questions.size());
+        if (previous) previous->done(decision);
+    });
+    poll.start();
+    run.result = close();
+    poll.stop();
+    return run;
 }
 }
 class SessionAreaTests : public QObject {
@@ -120,6 +212,160 @@ private slots:
         QCOMPARE(area.sessionCount(), 3);
         for (int i = 1; i <= 3; ++i) QVERIFY(area.sessionAt(i)->isDirty());
     }
+    void staleClosePromptDoesNotAffectReplacement_data()
+    {
+        QTest::addColumn<int>("answer");
+        QTest::newRow("discard") << int(QMessageBox::Discard);
+        QTest::newRow("save") << int(QMessageBox::Save);
+        QTest::newRow("cancel") << int(QMessageBox::Cancel);
+    }
+    void staleClosePromptDoesNotAffectReplacement()
+    {
+        QFETCH(int, answer);
+        PageStorage storage;
+        RetainClosedSession retain;
+        SessionArea area;
+        QPointer<TestSession> original = addOpened(area, QStringLiteral("same title"), true, true);
+        original->installEventFilter(&retain);
+        QPointer<QWidget> oldPage = original->widget();
+        const quintptr oldAddress = reinterpret_cast<quintptr>(oldPage.data());
+        QSignalSpy errors(&area, &SessionArea::errorReported);
+        QPointer<TestSession> replacement;
+        bool innerClosed = false, reused = false;
+        const auto run = runClosePrompts(area, [&] { return area.closeSession(1); }, [&](int question) {
+            if (question == 1) {
+                original->setDirty(false); // completion of the old session is independent of this prompt
+                innerClosed = area.closeSession(area.indexOf(oldPage.data()));
+                if (oldPage) QCoreApplication::sendPostedEvents(oldPage.data(), QEvent::DeferredDelete);
+                replacement = addOpened(area, QStringLiteral("same title"), true, true);
+                reused = !oldPage && reinterpret_cast<quintptr>(replacement->widget()) == oldAddress;
+            }
+            return answer;
+        });
+        QVERIFY(!run.timedOut);
+        QCOMPARE(run.questions.size(), 1);
+        QVERIFY(innerClosed && reused);
+        QVERIFY(original && original->closed);
+        QCOMPARE(original->saves, 0);
+        QCOMPARE(errors.count(), 0);
+        QCOMPARE(run.result, answer != int(QMessageBox::Cancel));
+        QCOMPARE(area.sessionCount(), 1);
+        QVERIFY(replacement && replacement->isDirty() && !replacement->closed);
+        QCOMPARE(replacement->saves, 0);
+        QCOMPARE(area.sessionAt(1), replacement.data());
+    }
+
+    void closeAllDoesNotExpandOriginalBatch_data()
+    {
+        QTest::addColumn<int>("replaceDuring");
+        QTest::addColumn<bool>("cancelLater");
+        QTest::newRow("later-target-replaced") << 1 << false;
+        QTest::newRow("current-target-replaced") << 2 << false;
+        QTest::newRow("later-target-replaced-then-cancel") << 1 << true;
+        QTest::newRow("current-target-replaced-then-cancel") << 2 << true;
+    }
+    void closeAllDoesNotExpandOriginalBatch()
+    {
+        QFETCH(int, replaceDuring);
+        QFETCH(bool, cancelLater);
+        PageStorage storage;
+        RetainClosedSession retain;
+        SessionArea area;
+        QPointer<TestSession> first = addOpened(area, QStringLiteral("A original"), true);
+        QPointer<TestSession> old = addOpened(area, QStringLiteral("B original"), true, true);
+        QPointer<TestSession> last = addOpened(area, QStringLiteral("C original"), true);
+        old->installEventFilter(&retain);
+        QPointer<QWidget> oldPage = old->widget();
+        const quintptr oldAddress = reinterpret_cast<quintptr>(oldPage.data());
+        QSignalSpy errors(&area, &SessionArea::errorReported);
+        bool innerClosed = false, reused = false;
+        QPointer<TestSession> replacement;
+        const auto run = runClosePrompts(area, [&] { return area.closeAllSessions(); }, [&](int question) {
+            if (question == replaceDuring) {
+                old->setDirty(false);
+                innerClosed = area.closeSession(area.indexOf(oldPage.data()));
+                if (oldPage) QCoreApplication::sendPostedEvents(oldPage.data(), QEvent::DeferredDelete);
+                replacement = addOpened(area, QStringLiteral("D new and unsaved"), true, true);
+                reused = !oldPage && reinterpret_cast<quintptr>(replacement->widget()) == oldAddress;
+            }
+            const int expectedLastQuestion = replaceDuring == 1 ? 2 : 3;
+            return cancelLater && question == expectedLastQuestion
+                   ? int(QMessageBox::Cancel) : int(QMessageBox::Discard);
+        });
+        QVERIFY(!run.timedOut);
+        QVERIFY(innerClosed && reused);
+        QCOMPARE(run.questions.size(), replaceDuring == 1 ? 2 : 3);
+        QVERIFY(run.questions.first().contains(QStringLiteral("A original")));
+        QVERIFY(run.questions.last().contains(QStringLiteral("C original")));
+        if (replaceDuring == 2) QVERIFY(run.questions.at(1).contains(QStringLiteral("B original")));
+        // MainWindow uses this return value to decide whether to exit. New
+        // unapproved tabs remaining open must prevent application shutdown.
+        QVERIFY(!run.result);
+        QCOMPARE(errors.count(), 0);
+        QVERIFY(old && old->closed);
+        QCOMPARE(old->saves, 0);
+        QVERIFY(replacement && replacement->isDirty() && !replacement->closed);
+        QCOMPARE(replacement->saves, 0);
+        QCOMPARE(area.sessionCount(), cancelLater ? 3 : 1);
+        if (cancelLater) {
+            QVERIFY(first && last && first->isDirty() && last->isDirty());
+            QVERIFY(!first->closed && !last->closed);
+            QCOMPARE(first->saves, 0);
+            QCOMPARE(last->saves, 0);
+        } else {
+            QCOMPARE(area.sessionAt(1), replacement.data());
+        }
+    }
+
+    void staleSaveCompletionDoesNotCloseReplacement()
+    {
+        PageStorage storage;
+        RetainClosedSession retain;
+        SessionArea area;
+        QPointer<TestSession> old = addOpened(area, QStringLiteral("same title"), true, true);
+        old->installEventFilter(&retain);
+        QPointer<QWidget> oldPage = old->widget();
+        const quintptr oldAddress = reinterpret_cast<quintptr>(oldPage.data());
+        QPointer<TestSession> replacement;
+        bool innerClosed = false, reused = false;
+        old->afterSave = [&] {
+            // A save can emit callbacks or enter its own modal event loop.
+            // The original approved save has completed; the new tab has not
+            // been approved for closing and cannot inherit that decision.
+            old->setDirty(false);
+            innerClosed = area.closeSession(area.indexOf(oldPage.data()));
+            if (oldPage) QCoreApplication::sendPostedEvents(oldPage.data(), QEvent::DeferredDelete);
+            replacement = addOpened(area, QStringLiteral("same title"), true, true);
+            reused = !oldPage && reinterpret_cast<quintptr>(replacement->widget()) == oldAddress;
+        };
+        const auto run = runClosePrompts(area, [&] { return area.closeAllSessions(); },
+                                         [](int) { return int(QMessageBox::Save); });
+        QVERIFY(!run.timedOut);
+        QCOMPARE(run.questions.size(), 1);
+        QVERIFY(innerClosed && reused);
+        QVERIFY(old && old->closed);
+        QCOMPARE(old->saves, 1);
+        QVERIFY(!run.result);
+        QCOMPARE(area.sessionCount(), 1);
+        QVERIFY(replacement && replacement->isDirty() && !replacement->closed);
+        QCOMPARE(replacement->saves, 0);
+    }
+
+    void detachedPageCannotBeSavedByOldPrompt()
+    {
+        SessionArea area;
+        auto *session = addOpened(area, QStringLiteral("detached"), true);
+        const auto run = runClosePrompts(area, [&] { return area.closeSession(1); }, [&](int) {
+            area.removeTab(area.indexOf(session->widget()));
+            return int(QMessageBox::Save);
+        });
+        QVERIFY(!run.timedOut);
+        QCOMPARE(run.questions.size(), 1);
+        QCOMPARE(area.indexOf(session->widget()), -1);
+        QCOMPARE(session->saves, 0);
+        QVERIFY(!session->closed && session->isDirty());
+    }
+
     void homeStaysProtectedWhenReordered() {
         SessionArea area;
         auto *first = new TestSession;

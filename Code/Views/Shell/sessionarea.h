@@ -2,6 +2,7 @@
 #define LQCOMPARE_SESSIONAREA_H
 
 #include <QHash>
+#include <QPointer>
 #include <QTabWidget>
 #include <functional>
 
@@ -45,7 +46,12 @@ signals:
     void errorReported(const QString &message, const QString &detail);
 
 private:
-    bool mayClose(CompareSession *session);
+    struct CloseTarget {
+        QPointer<QWidget> page;
+        QPointer<CompareSession> session;
+    };
+    bool hasCloseTarget(const CloseTarget &target) const;
+    bool mayClose(const CloseTarget &target);
     bool closePages(const QList<QWidget *> &pages);
     void updateLabel(CompareSession *session);
     HomePage *m_home = nullptr;

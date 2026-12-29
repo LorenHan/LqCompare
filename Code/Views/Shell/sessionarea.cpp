@@ -196,9 +196,16 @@ bool SessionArea::isHomeCurrent() const { return currentWidget() == m_home; }
 int SessionArea::sessionCount() const { return m_sessions.size(); }
 void SessionArea::setClosePrompt(ClosePrompt prompt) { m_closePrompt = std::move(prompt); }
 
-bool SessionArea::mayClose(CompareSession *session)
+bool SessionArea::hasCloseTarget(const CloseTarget &target) const
 {
-    if (!session || !session->isDirty()) return true;
+    return target.page && target.session && indexOf(target.page.data()) >= 0
+            && m_sessions.value(target.page.data()) == target.session.data();
+}
+
+bool SessionArea::mayClose(const CloseTarget &target)
+{
+    if (!hasCloseTarget(target) || !target.session->isDirty()) return true;
+    auto *session = target.session.data();
     CloseChoice choice;
     if (m_closePrompt) {
         choice = m_closePrompt(session);
@@ -212,27 +219,41 @@ bool SessionArea::mayClose(CompareSession *session)
         choice = answer == QMessageBox::Save ? CloseChoice::Save
                : answer == QMessageBox::Discard ? CloseChoice::Discard : CloseChoice::Cancel;
     }
+    // The modal prompt (and injected close callbacks) can process other tab
+    // operations. An answer applies only to this exact still-attached session.
+    // An explicit Cancel still vetoes the batch, even if its target is gone.
     if (choice == CloseChoice::Cancel) return false;
-    if (choice == CloseChoice::Discard) return true;
+    if (!hasCloseTarget(target) || choice == CloseChoice::Discard) return true;
     QString error;
-    if (!session->save(&error)) return false;
-    return !session->isDirty();
+    const bool saved = target.session->save(&error);
+    return !hasCloseTarget(target) || (saved && !target.session->isDirty());
 }
 
 bool SessionArea::closePages(const QList<QWidget *> &pages)
 {
-    // Complete all decisions before removing any tab. Cancel keeps the workspace intact.
+    // Capture ALL original identities before the first modal decision. Even a
+    // new page at the same address, title or tab index is not an approved tab.
+    QList<CloseTarget> targets;
     for (QWidget *page : pages) {
-        if (!mayClose(m_sessions.value(page))) return false;
+        const CloseTarget target{page, m_sessions.value(page)};
+        if (hasCloseTarget(target)) targets.append(target);
     }
-    for (QWidget *page : pages) {
-        auto *session = m_sessions.take(page);
-        if (!session) continue;
-        emit sessionClosing(session);
-        session->close();
-        removeTab(indexOf(page));
-        page->deleteLater();
-        session->deleteLater();
+    // Complete all decisions before removing any tab. Cancel keeps the
+    // remaining original workspace intact; externally closed tabs are skipped.
+    for (const auto &target : targets) {
+        if (!mayClose(target)) return false;
+    }
+    for (const auto &target : targets) {
+        if (!hasCloseTarget(target)) continue;
+        m_sessions.remove(target.page.data());
+        emit sessionClosing(target.session.data());
+        if (target.session) target.session->close();
+        if (target.page) {
+            const int index = indexOf(target.page.data());
+            if (index >= 0) removeTab(index);
+        }
+        if (target.page) target.page->deleteLater();
+        if (target.session) target.session->deleteLater();
     }
     if (m_sessions.isEmpty()) setCurrentWidget(m_home);
     emit sessionCountChanged(sessionCount());
@@ -249,7 +270,10 @@ bool SessionArea::closeAllSessions()
 {
     QList<QWidget *> pages;
     for (int i = 0; i < count(); ++i) if (sessionAt(i)) pages.append(widget(i));
-    return closePages(pages);
+    // MainWindow also calls this to decide whether application exit is safe.
+    // Sessions opened while the original batch was being confirmed have not
+    // been approved for closing, so the caller must not exit with any left.
+    return closePages(pages) && m_sessions.isEmpty();
 }
 void SessionArea::closeCurrentSession() { closeSession(currentIndex()); }
 }
