@@ -133,6 +133,14 @@ void TstFileSystem::normalizeHandlesWindowsDriveRoot()
     QCOMPARE(PathUtils::normalize(QStringLiteral("C:\\..\\a"), kWindows), QStringLiteral("C:\\a"));
     // "C:a" 是「C 盘当前目录下的 a」，属相对路径，不能被补成分隔符。
     QCOMPARE(PathUtils::normalize(QStringLiteral("C:a"), kWindows), QStringLiteral("C:a"));
+    QCOMPARE(PathUtils::normalize(QStringLiteral("C:..\\report.txt"), kWindows),
+             QStringLiteral("C:..\\report.txt"));
+    QCOMPARE(PathUtils::normalize(QStringLiteral("C:a\\..\\..\\report.txt"), kWindows),
+             QStringLiteral("C:..\\report.txt"));
+    QCOMPARE(PathUtils::normalize(QStringLiteral("C:..\\..\\report.txt"), kWindows),
+             QStringLiteral("C:..\\..\\report.txt"));
+    QVERIFY(!PathUtils::comparePaths(QStringLiteral("C:..\\report.txt"),
+                                    QStringLiteral("C:report.txt"), kWindows, Qt::CaseInsensitive));
 }
 
 void TstFileSystem::normalizeHandlesUncPath()

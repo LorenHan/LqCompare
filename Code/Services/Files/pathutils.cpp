@@ -219,12 +219,12 @@ QString normalize(const QString &path, const Style &style)
         if (segment == QLatin1String("..")) {
             if (!resolved.isEmpty() && resolved.last() != QLatin1String("..")) {
                 resolved.removeLast(); // 能退就退
-            } else if (prefix.isEmpty()) {
-                // 相对路径且已退无可退，如 "../a"：必须保留 ".."，
+            } else if (prefix.isEmpty() || !prefix.endsWith(separator)) {
+                // 相对路径（含 "C:../a"）且已退无可退：必须保留 ".."，
                 // 否则 "../a" 会被错算成 "a"，指向完全不同的位置。
                 resolved.append(segment);
             }
-            // 有头部前缀时（绝对路径）越界即丢弃："/.." → "/"
+            // 只有绝对根前缀（以分隔符结尾）才丢弃越界 ".."："/.." → "/"
             continue;
         }
 
