@@ -34,6 +34,7 @@ struct LogQuery {
     QString revision = QStringLiteral("HEAD"), path, author, message;
     QDateTime since, until;
     int skip = 0, limit = 100;
+    bool ignoreCase = false, mergesOnly = false, firstParent = false;
 };
 enum class SourceKind { WorkingTree, Index, Revision, Empty };
 struct Source {
@@ -94,10 +95,13 @@ public:
     // in the actual captured working-tree content, not a synthetic Empty.
     Result<Comparison> compareWorkingTreeDeletion(const Repository &, const QString &leftPath, const Source &left,
                                                  const QString &rightPath, const std::atomic_bool *cancel = nullptr) const;
+    Result<Comparison> compareAddition(const Repository &, const QString &path, const Source &left,
+                                       const Source &right, const std::atomic_bool *cancel = nullptr) const;
 private:
+    enum class ExpectedChange { Any, Addition, Deletion };
     Result<Comparison> compareImpl(const Repository &, const QString &leftPath, const Source &left,
                                   const QString &rightPath, const Source &right, const std::atomic_bool *cancel,
-                                  bool requireRightAbsent) const;
+                                  ExpectedChange expected) const;
 };
 class GitBackend final : public Backend {
 public:

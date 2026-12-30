@@ -1,5 +1,6 @@
 #include "vcsview.h"
 #include "vcsavailability.h"
+#include "reviewtools.h"
 
 #include <QComboBox>
 #include <QColor>
@@ -11,6 +12,8 @@
 #include <QFontMetrics>
 #include <QFutureWatcher>
 #include <QHeaderView>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPlainTextEdit>
@@ -245,6 +248,12 @@ public:
     QLabel *description = nullptr, *status = nullptr;
     QProgressBar *progress = nullptr;
     QWidget *revisions = nullptr, *historyPanel = nullptr;
+    QToolButton *reviewButton = nullptr, *historyTools = nullptr;
+    QAction *matchCase = nullptr, *fileNameOnly = nullptr, *hideUntracked = nullptr;
+    QAction *ignoreCase = nullptr, *mergesOnly = nullptr, *firstParent = nullptr;
+    QAction *copyCommit = nullptr, *copyMessage = nullptr, *filterAuthor = nullptr;
+    QAction *copyPath = nullptr, *historyWorking = nullptr, *historyIndex = nullptr;
+    QMenu *conflictMenu = nullptr;
 
     // A wrapped label change can alter the splitter's minimum without
     // resizing the window yet. Propagate the new hint from the History panel
@@ -281,8 +290,17 @@ public:
 
     void updateHistoryFilterStatus()
     {
+        historyAuthorFilter->setToolTip(ignoreCase->isChecked()
+            ? QStringLiteral("Match the raw author name or email literally, ignoring case.")
+            : QStringLiteral("Match the raw author name or email literally, respecting case."));
+        historyMessageFilter->setToolTip(ignoreCase->isChecked()
+            ? QStringLiteral("Search the full commit message literally, ignoring case.")
+            : QStringLiteral("Search the full commit message literally, respecting case."));
         QString summary = QStringLiteral("已加载 %1 条").arg(commits.size());
         if (hasMore) summary += QStringLiteral("（可能还有更多）");
+        if (ignoreCase->isChecked()) summary += QStringLiteral(" / Ignore case");
+        if (mergesOnly->isChecked()) summary += QStringLiteral(" / Merges");
+        if (firstParent->isChecked()) summary += QStringLiteral(" / First parent");
         const bool applied = currentMode == History && repositoryReady;
         const QString queryAuthor = applied ? appliedHistoryQuery.author : submittedHistoryAuthor;
         const QString queryMessage = applied ? appliedHistoryQuery.message : submittedHistoryMessage;
@@ -415,6 +433,9 @@ public:
         const bool canPick = ready && !selectedHistoryCommitId().isEmpty();
         historyUseLeft->setEnabled(canPick);
         historyUseRight->setEnabled(canPick);
+        copyCommit->setEnabled(canPick);
+        copyMessage->setEnabled(canPick);
+        filterAuthor->setEnabled(canPick);
         historyCompareRevisions->setEnabled(ready && !draftLeft.trimmed().isEmpty() && !draftRight.trimmed().isEmpty());
         updateHistoryParentControl();
         if (changed) refreshHistoryMinimum();
@@ -476,6 +497,15 @@ public:
         changePathFilter->setEnabled(available && repositoryReady);
         changeTypeFilter->setEnabled(available && repositoryReady);
         compareButton->setEnabled(available && repositoryReady && !busy && selectedChangeIndex() >= 0);
+        reviewButton->setEnabled(available && repositoryReady && !busy);
+        historyTools->setEnabled(available && !busy);
+        const int changeIndex = selectedChangeIndex();
+        copyPath->setEnabled(changeIndex >= 0);
+        historyWorking->setVisible(currentMode == History);
+        historyIndex->setVisible(currentMode == History);
+        historyWorking->setEnabled(historyDraftReady() && changeIndex >= 0 && !selectedHistoryCommitId().isEmpty());
+        historyIndex->setEnabled(historyWorking->isEnabled());
+        conflictMenu->menuAction()->setVisible(changeIndex >= 0 && changes.at(changeIndex).conflict);
         loadMoreButton->setEnabled(available && repositoryReady && !busy && hasMore);
         // A new explicit submission may supersede an in-flight read.
         const bool historyFilterEnabled = available && currentMode == History;
@@ -573,8 +603,7 @@ public:
         // An edit to the other revision is independent of this chooser.
         if (referenceTarget && (edited == path || edited == referenceTarget.data()))
             stop(true);
-        updateReferenceControls();
-        updateHistoryRevisionControls();
+        updateControls();
     }
 
     void showReferencePicker(QLineEdit *target, quint64 requestGeneration,
@@ -744,6 +773,17 @@ public:
         const QSignalBlocker blocker(files);
         const QString query = changePathFilter->text();
         const QString type = changeTypeFilter->currentData().toString();
+        const auto sensitivity = matchCase->isChecked() ? Qt::CaseSensitive : Qt::CaseInsensitive;
+        changePathFilter->setToolTip((fileNameOnly->isChecked()
+            ? QStringLiteral("Search old and new file names.")
+            : QStringLiteral("Search old and new relative paths."))
+            + (matchCase->isChecked() ? QStringLiteral(" Match case.") : QStringLiteral(" Ignore case.")));
+        reviewButton->setText(matchCase->isChecked() || fileNameOnly->isChecked() || hideUntracked->isChecked()
+            ? QStringLiteral("Review *") : QStringLiteral("Review"));
+        const auto matchesPath = [&](const QString &value) {
+            const QString candidate = fileNameOnly->isChecked() ? value.section('/', -1) : value;
+            return candidate.contains(query, sensitivity);
+        };
         auto *current = files->currentItem();
         const int currentColumn = files->currentColumn();
         const bool hadSelection = current && current->isSelected();
@@ -756,10 +796,9 @@ public:
             bool matches = false;
             if (valid && index >= 0 && index < changes.size()) {
                 const auto &change = changes.at(index);
-                const bool pathMatches = query.isEmpty()
-                    || change.path.contains(query, Qt::CaseInsensitive)
-                    || change.oldPath.contains(query, Qt::CaseInsensitive);
-                matches = pathMatches && (type.isEmpty() || changeLabel(change) == type);
+                const bool pathMatches = query.isEmpty() || matchesPath(change.path) || matchesPath(change.oldPath);
+                matches = pathMatches && (type.isEmpty() || changeLabel(change) == type)
+                    && (!hideUntracked->isChecked() || change.status != QStringLiteral("??"));
             }
             if (item->isHidden() == matches) item->setHidden(!matches);
             if (matches) {
@@ -863,13 +902,17 @@ public:
         }
         const QString requestedPath = path->text();
         const QString revisionA = leftRevision->text().trimmed(), revisionB = rightRevision->text().trimmed();
+        LogQuery options;
+        options.ignoreCase = ignoreCase->isChecked();
+        options.mergesOnly = mergesOnly->isChecked();
+        options.firstParent = firstParent->isChecked();
         if (requestedPath.isEmpty()) {
             stop(false);
             setStatus(QStringLiteral("请输入 Git 仓库内的文件或目录路径。"));
             return;
         }
         run(QStringLiteral("正在读取 Git 仓库…"),
-            [requestedPath, requestedMode, revisionA, revisionB, requestedAuthor, requestedMessage, expectedHistoryContext]
+            [requestedPath, requestedMode, revisionA, revisionB, requestedAuthor, requestedMessage, expectedHistoryContext, options]
             (const Backend &backend, RepositoryCache &cache, const std::atomic_bool *cancel) {
                 WorkResult result;
                 result.error = backend.availability();
@@ -893,7 +936,7 @@ public:
                 }
                 if (requestedMode == History) {
                     result.historyContext = historyRevisionContext(result.repository, result.scope, requestedPath);
-                    LogQuery query;
+                    LogQuery query = options;
                     query.revision = result.repository.head.isEmpty() ? QStringLiteral("HEAD") : result.repository.head;
                     query.path = result.scope.path;
                     query.author = requestedAuthor;
@@ -1094,22 +1137,30 @@ public:
             && sourceB.kind == SourceKind::Index && sourceB.stage == 0;
         const bool workingTreeDeletion = (currentMode == Head || currentMode == Index)
             && state.startsWith('D') && sourceB.kind == SourceKind::WorkingTree;
-        if (state.startsWith('A') || state.startsWith('?')) sourceA = Source::empty();
+        const bool addition = state.startsWith('A') || state.startsWith('?');
+        // 对未跟踪行重新读取暂存区，避免在外部暂存后仍把左侧当作空文件。
+        // git add -N 在索引中保留占位记录，但 git diff 仍把它标为 A。
+        const bool untrackedAgainstIndex = state.startsWith('?') && sourceA.kind == SourceKind::Index;
+        if (addition && !untrackedAgainstIndex) sourceA = Source::empty();
         if (state.startsWith('D') && !stagedDeletion && !workingTreeDeletion) sourceB = Source::empty();
         const QString pathA = change.oldPath.isEmpty() ? change.path : change.oldPath;
         const QString pathB = change.path;
         const Repository repo = repository;
-        const QString labelA = sourceA.kind == SourceKind::Empty ? QStringLiteral("空版本（新增文件）") : leftLabel;
+        const QString labelA = addition || sourceA.kind == SourceKind::Empty ? QStringLiteral("空版本（新增文件）") : leftLabel;
         const QString labelB = stagedDeletion || workingTreeDeletion || sourceB.kind == SourceKind::Empty
             ? QStringLiteral("空版本（已删除文件）") : rightLabel;
         run(QStringLiteral("正在读取只读比较快照…"),
-            [repo, pathA, pathB, sourceA, sourceB, labelA, labelB, stagedDeletion, workingTreeDeletion](const Backend &backend, RepositoryCache &, const std::atomic_bool *cancel) {
+            [repo, pathA, pathB, sourceA, sourceB, labelA, labelB, stagedDeletion, workingTreeDeletion, addition](const Backend &backend, RepositoryCache &, const std::atomic_bool *cancel) {
                 WorkResult result;
-                const auto comparison = stagedDeletion
-                    ? backend.compareStagedDeletion(repo, pathA, sourceA, pathB, cancel)
-                    : workingTreeDeletion
-                        ? backend.compareWorkingTreeDeletion(repo, pathA, sourceA, pathB, cancel)
-                        : backend.compare(repo, pathA, sourceA, pathB, sourceB, cancel);
+                Result<Comparison> comparison;
+                if (stagedDeletion)
+                    comparison = backend.compareStagedDeletion(repo, pathA, sourceA, pathB, cancel);
+                else if (workingTreeDeletion)
+                    comparison = backend.compareWorkingTreeDeletion(repo, pathA, sourceA, pathB, cancel);
+                else if (addition)
+                    comparison = backend.compareAddition(repo, pathB, sourceA, sourceB, cancel);
+                else
+                    comparison = backend.compare(repo, pathA, sourceA, pathB, sourceB, cancel);
                 result.error = comparison.error;
                 result.comparison = comparison.value;
                 if (comparison.ok()) {
@@ -1122,6 +1173,168 @@ public:
                 setStatus(QStringLiteral("只读比较已就绪：%1").arg(result.comparison.title));
                 emit q->compareRequested(result.comparison);
             });
+    }
+
+    void compareSelectedSources(const Source &from, const Source &to)
+    {
+        const int index = selectedChangeIndex();
+        if (busy || !repositoryReady || index < 0) return;
+        const auto repo = repository;
+        const auto change = changes.at(index);
+        if (from.kind == SourceKind::Revision) {
+            if (!verifyHistoryDraftContext() || from.revision.isEmpty()
+                || from.revision != right.revision || historySelectedIndex != selectedHistoryIndex()) return;
+        } else if (!change.conflict) return;
+        // 指向选中提交中的新路径，不沿用其父提交的旧文件名。
+        run(QStringLiteral("Reading comparison snapshots..."),
+            [repo, change, from, to](const Backend &backend, RepositoryCache &, const std::atomic_bool *cancel) {
+                WorkResult result;
+                const auto capture = backend.compare(repo, change.path, from, change.path, to, cancel);
+                result.error = capture.error;
+                result.comparison = capture.value;
+                return result;
+            }, [this](const WorkResult &result) {
+                setStatus(result.comparison.title);
+                emit q->compareRequested(result.comparison);
+            });
+    }
+
+    QVector<Change> visibleChanges() const
+    {
+        QVector<Change> visible;
+        for (int row = 0; row < files->topLevelItemCount(); ++row) {
+            const auto *item = files->topLevelItem(row);
+            if (!item->isHidden()) visible.append(changes.at(item->data(0, Qt::UserRole).toInt()));
+        }
+        return visible;
+    }
+
+    void exportReport(bool historyReport)
+    {
+        QJsonArray rows;
+        QJsonObject report;
+        if (historyReport) {
+            for (const auto &commit : commits) {
+                rows.append(QJsonObject{{"id", commit.id}, {"parents", QJsonArray::fromStringList(commit.parents)},
+                                        {"author", commit.author}, {"email", commit.email},
+                                        {"date", commit.date.toString(Qt::ISODate)}, {"message", commit.message},
+                                        {"references", commit.references}});
+            }
+            report = {{"revision", appliedHistoryQuery.revision}, {"path", scope.path},
+                      {"author", appliedHistoryQuery.author}, {"message", appliedHistoryQuery.message},
+                      {"ignoreCase", appliedHistoryQuery.ignoreCase}, {"firstParent", appliedHistoryQuery.firstParent},
+                      {"mergesOnly", appliedHistoryQuery.mergesOnly},
+                      {"commits", rows}, {"mayHaveMore", hasMore}};
+        } else {
+            for (const auto &change : visibleChanges()) {
+                rows.append(QJsonObject{{"path", change.path}, {"oldPath", change.oldPath},
+                                        {"status", change.status}, {"conflict", change.conflict}});
+            }
+            report = {{"left", left.revision}, {"right", right.revision},
+                      {"leftKind", QString::fromLatin1(sourceName(left.kind))},
+                      {"rightKind", QString::fromLatin1(sourceName(right.kind))}, {"changes", rows}};
+        }
+        const QPointer<VcsView> owner(q);
+        const auto repo = repository;
+        QStringList inputs{scope.path};
+        for (const auto &change : changes) inputs << change.path << change.oldPath;
+        const auto target = QFileDialog::getSaveFileName(q, QStringLiteral("Export Git report"),
+            historyReport ? QStringLiteral("history.json") : QStringLiteral("changes.json"), QStringLiteral("JSON (*.json)"));
+        if (!owner || target.isEmpty()) return;
+        const auto error = ReviewTools::saveReport(target, QJsonDocument(report), repo, inputs);
+        if (!error.isEmpty()) showError({ErrorCode::Io, QStringLiteral("Cannot save report: ") + error, target});
+        else setStatus(QStringLiteral("Exported %1 rows to %2").arg(rows.size()).arg(target));
+    }
+
+    static const char *sourceName(SourceKind kind)
+    {
+        switch (kind) {
+        case SourceKind::Revision: return "revision";
+        case SourceKind::WorkingTree: return "workingTree";
+        case SourceKind::Index: return "index";
+        case SourceKind::Empty: return "empty";
+        }
+        return "";
+    }
+
+    void buildReviewMenu(QWidget *panel)
+    {
+        using namespace ReviewTools;
+        reviewButton = menuButton(panel, "vcsReview", "Review");
+        auto *menu = reviewButton->menu();
+        historyWorking = action(menu, "vcsHistoryWorking", "Compare commit with working tree", [this] {
+            compareSelectedSources(Source::at(selectedHistoryCommitId()), Source::workingTree());
+        });
+        historyIndex = action(menu, "vcsHistoryIndex", "Compare commit with index", [this] {
+            compareSelectedSources(Source::at(selectedHistoryCommitId()), Source::index());
+        });
+        conflictMenu = menu->addMenu(QStringLiteral("Compare conflict stages"));
+        action(conflictMenu, "vcsOursTheirs", "Ours vs. theirs", [this] {
+            compareSelectedSources(Source::index(2), Source::index(3));
+        });
+        action(conflictMenu, "vcsBaseOurs", "Base vs. ours", [this] {
+            compareSelectedSources(Source::index(1), Source::index(2));
+        });
+        action(conflictMenu, "vcsBaseTheirs", "Base vs. theirs", [this] {
+            compareSelectedSources(Source::index(1), Source::index(3));
+        });
+        menu->addSeparator();
+        copyPath = action(menu, "vcsCopyPath", "Copy selected relative path", [this] {
+            const int row = selectedChangeIndex();
+            if (row >= 0) copyText(changes.at(row).path);
+        });
+        action(menu, "vcsCopyVisible", "Copy visible paths", [this] {
+            QStringList names;
+            for (const auto &item : visibleChanges()) names.append(item.path);
+            if (!names.isEmpty()) copyText(names.join('\n'));
+        });
+        action(menu, "vcsExportChanges", "Export visible changes as JSON...", [this] { exportReport(false); });
+        menu->addSeparator();
+        const auto apply = [this] { applyChangeFilters(); };
+        matchCase = action(menu, "vcsMatchCase", "Match path case", apply);
+        matchCase->setCheckable(true);
+        fileNameOnly = action(menu, "vcsFileNameOnly", "Search file names only", apply);
+        fileNameOnly->setCheckable(true);
+        hideUntracked = action(menu, "vcsHideUntracked", "Hide untracked files", apply);
+        hideUntracked->setCheckable(true);
+        action(menu, "vcsClearFilters", "Reset change filters", [this] {
+            matchCase->setChecked(false);
+            fileNameOnly->setChecked(false);
+            hideUntracked->setChecked(false);
+            changePathFilter->clear();
+            changeTypeFilter->setCurrentIndex(0);
+            applyChangeFilters();
+        });
+    }
+
+    void buildHistoryMenu()
+    {
+        using namespace ReviewTools;
+        historyTools = menuButton(historyPanel, "vcsHistoryTools", "History");
+        auto *menu = historyTools->menu();
+        copyCommit = action(menu, "vcsCopyCommit", "Copy full commit ID", [this] {
+            if (verifyHistoryDraftContext()) copyText(selectedHistoryCommitId());
+        });
+        copyMessage = action(menu, "vcsCopyMessage", "Copy full commit message", [this] {
+            if (verifyHistoryDraftContext() && selectedHistoryIndex() >= 0)
+                copyText(commits.at(selectedHistoryIndex()).message);
+        });
+        filterAuthor = action(menu, "vcsFilterAuthor", "Filter by this author's email", [this] {
+            if (!verifyHistoryDraftContext() || selectedHistoryIndex() < 0) return;
+            const auto &entry = commits.at(selectedHistoryIndex());
+            historyAuthorFilter->setText(entry.email.isEmpty() ? entry.author : QStringLiteral("<%1>").arg(entry.email));
+            refresh(true);
+        });
+        auto *save = action(menu, "vcsExportHistory", "Export loaded history as JSON...", [this] { exportReport(true); });
+        QObject::connect(menu, &QMenu::aboutToShow, q, [this, save] { save->setEnabled(!commits.isEmpty()); });
+        menu->addSeparator();
+        const auto reload = [this] { if (currentMode == History) refresh(false); };
+        ignoreCase = action(menu, "vcsHistoryIgnoreCase", "Ignore case in author and message", reload);
+        ignoreCase->setCheckable(true);
+        mergesOnly = action(menu, "vcsHistoryMerges", "Merge commits only", reload);
+        mergesOnly->setCheckable(true);
+        firstParent = action(menu, "vcsHistoryFirstParent", "Follow first parent only", reload);
+        firstParent->setCheckable(true);
     }
 
     void changeMode(Mode requestedMode, const HistoryRevisionContext &expected = {})
@@ -1197,6 +1410,16 @@ public:
         browseRightReference->setAccessibleName(QStringLiteral("浏览右侧修订引用"));
         browseRightReference->setToolTip(QStringLiteral("从本地保存的完整引用名称选择右修订；刷新后才应用。"));
         revisionRow->addWidget(browseRightReference);
+        auto *swap = new QToolButton(revisions);
+        swap->setObjectName(QStringLiteral("vcsSwapRevisions"));
+        swap->setText(QStringLiteral("Swap"));
+        swap->setToolTip(QStringLiteral("Swap revision drafts. Refresh to apply."));
+        revisionRow->addWidget(swap);
+        QObject::connect(swap, &QToolButton::clicked, q, [this] {
+            const auto saved = leftRevision->text();
+            leftRevision->setText(rightRevision->text());
+            rightRevision->setText(saved);
+        });
         modeRow->addWidget(revisions, 1);
         modeRow->addStretch();
         layout->addLayout(modeRow);
@@ -1214,7 +1437,6 @@ public:
         historyAuthorFilter->setObjectName(QStringLiteral("vcsHistoryAuthorFilter"));
         historyAuthorFilter->setAccessibleName(QStringLiteral("提交作者筛选"));
         historyAuthorFilter->setPlaceholderText(QStringLiteral("作者姓名或邮箱"));
-        historyAuthorFilter->setToolTip(QStringLiteral("按提交记录中的原始作者姓名或邮箱进行字面匹配，区分大小写，不使用 .mailmap 别名。"));
         historyAuthorFilter->setClearButtonEnabled(true);
         historyLayout->addWidget(historyAuthorFilter);
         auto *historyFilterRow = new QHBoxLayout;
@@ -1222,7 +1444,6 @@ public:
         historyMessageFilter->setObjectName(QStringLiteral("vcsHistoryMessageFilter"));
         historyMessageFilter->setAccessibleName(QStringLiteral("完整提交消息筛选"));
         historyMessageFilter->setPlaceholderText(QStringLiteral("完整提交消息包含…"));
-        historyMessageFilter->setToolTip(QStringLiteral("在完整提交消息中按字面匹配，区分大小写。与作者及路径条件同时生效。"));
         historyMessageFilter->setClearButtonEnabled(true);
         historyFilterRow->addWidget(historyMessageFilter, 1);
         applyHistoryFiltersButton = new QPushButton(QStringLiteral("应用筛选"), historyPanel);
@@ -1246,7 +1467,11 @@ public:
         historyLayout->addWidget(history);
         loadMoreButton = new QPushButton(QStringLiteral("加载更多"), historyPanel);
         loadMoreButton->setObjectName(QStringLiteral("vcsLoadMore"));
-        historyLayout->addWidget(loadMoreButton);
+        buildHistoryMenu();
+        auto *historyActions = new QHBoxLayout;
+        historyActions->addWidget(loadMoreButton, 1);
+        historyActions->addWidget(historyTools);
+        historyLayout->addLayout(historyActions);
 
         auto *historyRevisionRow = new QHBoxLayout;
         historyUseLeft = new QPushButton(QStringLiteral("设为左修订"), historyPanel);
@@ -1325,7 +1550,11 @@ public:
         rightLayout->addWidget(files, 1);
         compareButton = new QPushButton(QStringLiteral("打开所选文件的只读比较"), rightPanel);
         compareButton->setObjectName(QStringLiteral("vcsCompare"));
-        rightLayout->addWidget(compareButton);
+        buildReviewMenu(rightPanel);
+        auto *fileActions = new QHBoxLayout;
+        fileActions->addWidget(compareButton, 1);
+        fileActions->addWidget(reviewButton);
+        rightLayout->addLayout(fileActions);
         splitter->setStretchFactor(0, 1);
         splitter->setStretchFactor(1, 1);
         layout->addWidget(splitter, 1);

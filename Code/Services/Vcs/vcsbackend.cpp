@@ -508,6 +508,9 @@ Result<QVector<Commit>> GitBackend::log(const Repository &repo, const LogQuery &
                      QStringLiteral("--fixed-strings")};
     if (!query.author.isEmpty()) args << QStringLiteral("--author=") + query.author;
     if (!query.message.isEmpty()) args << QStringLiteral("--grep=") + query.message;
+    if (query.ignoreCase) args << QStringLiteral("--regexp-ignore-case");
+    if (query.mergesOnly) args << QStringLiteral("--merges");
+    if (query.firstParent) args << QStringLiteral("--first-parent");
     if (query.since.isValid()) args << QStringLiteral("--since=") + query.since.toString(Qt::ISODate);
     if (query.until.isValid()) args << QStringLiteral("--until=") + query.until.toString(Qt::ISODate);
     args << revision.value << QStringLiteral("--");
@@ -592,8 +595,18 @@ Result<QVector<Change>> GitBackend::diff(const Repository &repo, const Source &l
         QHash<QString, int> byPath;
         for (int i = 0; i < result.value.size(); ++i) byPath.insert(result.value[i].path, i);
         for (const auto &change : state.value) {
-            if (change.status != QStringLiteral("??")) continue;
             const int existing = byPath.value(change.path, -1);
+            // HEAD 与工作区内容相同也可能尚未解决索引冲突，不能仅信任内容差异。
+            if (change.conflict) {
+                if (existing < 0) {
+                    byPath.insert(change.path, result.value.size());
+                    result.value.append({change.path, {}, QStringLiteral("U"), true});
+                } else {
+                    result.value[existing].conflict = true;
+                }
+                continue;
+            }
+            if (change.status != QStringLiteral("??")) continue;
             if (existing < 0) { byPath.insert(change.path, result.value.size()); result.value.append(change); }
             else if (result.value[existing].status.startsWith('D')) {
                 // A path removed from the index can still exist as an untracked
@@ -685,22 +698,27 @@ Result<FileContent> GitBackend::catFile(const Repository &repo, const QString &p
 }
 Result<Comparison> Backend::compare(const Repository &repo, const QString &leftPath, const Source &left,
                                     const QString &rightPath, const Source &right, const std::atomic_bool *cancel) const {
-    return compareImpl(repo, leftPath, left, rightPath, right, cancel, false);
+    return compareImpl(repo, leftPath, left, rightPath, right, cancel, ExpectedChange::Any);
 }
 
 Result<Comparison> Backend::compareStagedDeletion(const Repository &repo, const QString &leftPath, const Source &left,
                                                    const QString &rightPath, const std::atomic_bool *cancel) const {
-    return compareImpl(repo, leftPath, left, rightPath, Source::index(0), cancel, true);
+    return compareImpl(repo, leftPath, left, rightPath, Source::index(0), cancel, ExpectedChange::Deletion);
 }
 
 Result<Comparison> Backend::compareWorkingTreeDeletion(const Repository &repo, const QString &leftPath, const Source &left,
                                                         const QString &rightPath, const std::atomic_bool *cancel) const {
-    return compareImpl(repo, leftPath, left, rightPath, Source::workingTree(), cancel, true);
+    return compareImpl(repo, leftPath, left, rightPath, Source::workingTree(), cancel, ExpectedChange::Deletion);
+}
+
+Result<Comparison> Backend::compareAddition(const Repository &repo, const QString &path, const Source &left,
+                                            const Source &right, const std::atomic_bool *cancel) const {
+    return compareImpl(repo, path, left, path, right, cancel, ExpectedChange::Addition);
 }
 
 Result<Comparison> Backend::compareImpl(const Repository &repo, const QString &leftPath, const Source &left,
                                         const QString &rightPath, const Source &right, const std::atomic_bool *cancel,
-                                        bool requireRightAbsent) const {
+                                        ExpectedChange expected) const {
     Result<Comparison> result;
     auto a = catFile(repo, leftPath, left, cancel);
     if (!a.ok()) { result.error = a.error; return result; }
@@ -709,7 +727,16 @@ Result<Comparison> Backend::compareImpl(const Repository &repo, const QString &l
     if (cancelled(cancel)) { result.error = fail(ErrorCode::Cancelled, QStringLiteral("比较已取消")); return result; }
     // Validate the same FileContent that would become the right snapshot,
     // not a separate preflight read or a zero-byte size check.
-    if (requireRightAbsent && b.value.exists) {
+    if (expected == ExpectedChange::Addition && (a.value.exists || !b.value.exists)) {
+        result.error = fail(ErrorCode::StaleSource, QStringLiteral("This file is no longer an addition. Refresh the change list."));
+        return result;
+    }
+    if (left.kind == SourceKind::Index && left.stage && right.kind == SourceKind::Index && right.stage
+        && !a.value.exists && !b.value.exists) {
+        result.error = fail(ErrorCode::StaleSource, QStringLiteral("Neither conflict stage exists. Refresh the change list."));
+        return result;
+    }
+    if (expected == ExpectedChange::Deletion && b.value.exists) {
         result.error = fail(ErrorCode::StaleSource, right.kind == SourceKind::WorkingTree
             ? QStringLiteral("工作副本中的文件已不再处于删除状态，请刷新变更列表后再比较。")
             : QStringLiteral("暂存区中的文件已不再处于删除状态，请刷新变更列表后再比较。"));

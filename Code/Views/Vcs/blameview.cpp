@@ -1,4 +1,5 @@
 #include "blameview.h"
+#include "reviewtools.h"
 
 #include <QAbstractTableModel>
 #include <QCheckBox>
@@ -13,6 +14,9 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QItemSelectionModel>
+#include <QInputDialog>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPainter>
@@ -186,7 +190,9 @@ public:
                    && lines[end].originalPath == lines[first].originalPath
                    && lines[end].finalLine == lines[end - 1].finalLine + 1) ++end;
             const bool visible = (author.isEmpty() || lines[first].author == author)
-                              && (commitPrefix.isEmpty() || lines[first].commit.startsWith(commitPrefix, Qt::CaseInsensitive));
+                              && (commitPrefix.isEmpty() || lines[first].commit.startsWith(commitPrefix, Qt::CaseInsensitive))
+                              && (originalPath.isEmpty() || lines[first].originalPath == originalPath)
+                              && (summary.isEmpty() || lines[first].summary.contains(summary, Qt::CaseInsensitive));
             if (visible) {
                 if (fold) rows.append({first, end - first, block});
                 else for (int i = first; i < end; ++i) rows.append({i, 1, block});
@@ -198,7 +204,7 @@ public:
     QVector<BlameLine> lines;
     QVector<Span> rows;
     BlameView::ColorMode mode = BlameView::Author;
-    QString author, commitPrefix;
+    QString author, commitPrefix, originalPath, summary;
     bool fold = false;
     qint64 oldest = 0, newest = 0;
 };
@@ -241,6 +247,10 @@ public:
     Repository repository;
     QString relativePath, resolvedRevision;
     QLineEdit *path = nullptr, *revision = nullptr, *commitFilter = nullptr;
+    QLineEdit *findText = nullptr;
+    QToolButton *tools = nullptr;
+    QAction *caseSensitive = nullptr, *compareWorking = nullptr, *compareLoaded = nullptr;
+    QAction *copyLine = nullptr, *copyLocation = nullptr, *onlyCommit = nullptr, *onlyOriginalPath = nullptr;
     QComboBox *color = nullptr, *author = nullptr;
     QCheckBox *fold = nullptr;
     QPushButton *refreshButton = nullptr, *cancelButton = nullptr, *openButton = nullptr, *compareButton = nullptr;
@@ -278,6 +288,14 @@ public:
         author->setEnabled(available && ready);
         commitFilter->setEnabled(available && ready);
         fold->setEnabled(available && ready);
+        tools->setEnabled(available && ready && !busy);
+        findText->setEnabled(available && ready && !busy);
+        compareWorking->setEnabled(navigable);
+        compareLoaded->setEnabled(navigable);
+        copyLine->setEnabled(line);
+        copyLocation->setEnabled(navigable);
+        onlyCommit->setEnabled(navigable);
+        onlyOriginalPath->setEnabled(navigable);
         const QString tooltip = available ? QString() : QStringLiteral("未检测到 git 可执行文件");
         refreshButton->setToolTip(tooltip); openButton->setToolTip(tooltip); compareButton->setToolTip(tooltip);
     }
@@ -371,7 +389,12 @@ public:
             }
         }
         selectionChanged();
-        if (ready) setStatus(QStringLiteral("共 %1 行 · 当前显示 %2 %3").arg(model->lines.size()).arg(model->rowCount()).arg(model->fold ? QStringLiteral("个提交块") : QStringLiteral("行")));
+        if (ready) {
+            QString counts = QStringLiteral("共 %1 行 · 当前显示 %2 %3").arg(model->lines.size()).arg(model->rowCount()).arg(model->fold ? QStringLiteral("个提交块") : QStringLiteral("行"));
+            if (!model->originalPath.isEmpty()) counts += QStringLiteral(" / Original path: ") + model->originalPath;
+            if (!model->summary.isEmpty()) counts += QStringLiteral(" / Summary: ") + model->summary;
+            setStatus(counts);
+        }
     }
     void refresh()
     {
@@ -379,6 +402,7 @@ public:
         {
             const QScopedValueRollback<bool> restoring(restoringSelection, true);
             selectedFinalLine = -1;
+            model->originalPath.clear();
             model->setLines({});
             table->selectionModel()->clear();
         }
@@ -421,6 +445,10 @@ public:
                 QTextCodec::ConverterState state;
                 QTextCodec::codecForName("UTF-8")
                     ->toUnicode(content.value.bytes.constData(), content.value.bytes.size(), &state);
+                if (state.remainingChars > 0) {
+                    result.error = {ErrorCode::Unsupported, QStringLiteral("Incomplete UTF-8 sequence at the end of the file."), relative.value};
+                    return result;
+                }
                 if (state.invalidChars > 0) {
                     result.error = {ErrorCode::Unsupported,
                                     QStringLiteral("文件不是有效的 UTF-8 文本（%1 个无效字节），无法逐行追溯。").arg(state.invalidChars),
@@ -512,6 +540,160 @@ public:
                 setStatus(QStringLiteral("只读父提交差异已就绪：%1").arg(result.comparison.title));
                 emit q->compareRequested(result.comparison);
             });
+    }
+
+    void selectNumber(int number)
+    {
+        const int row = model->rowContainingLine(number);
+        if (row < 0) {
+            setStatus(QStringLiteral("Line %1 is hidden by the current filters.").arg(number));
+            return;
+        }
+        // 折叠行仍要保留精确行号，不能把块内的命中映射到首行。
+        {
+            const QScopedValueRollback<bool> restoring(restoringSelection, true);
+            selectedFinalLine = number;
+            const auto index = model->index(row, 1);
+            table->selectionModel()->setCurrentIndex(index, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+            table->scrollTo(index, QAbstractItemView::PositionAtCenter);
+        }
+        selectionChanged();
+        setStatus(QStringLiteral("Line %1: ").arg(number) + selectedLine()->text.left(100));
+    }
+
+    void findLine(bool backwards)
+    {
+        if (busy || !ready) return;
+        const auto text = findText->text();
+        if (text.isEmpty()) { findText->setFocus(); return; }
+        const auto sensitivity = caseSensitive->isChecked() ? Qt::CaseSensitive : Qt::CaseInsensitive;
+        const int origin = selectedFinalLine;
+        int wrapped = -1;
+        for (int step = 0; step < model->rows.size(); ++step) {
+            const auto &span = model->rows.at(backwards ? model->rows.size() - 1 - step : step);
+            for (int offset = 0; offset < span.count; ++offset) {
+                const auto &line = model->lines.at(span.first + (backwards ? span.count - 1 - offset : offset));
+                if (!line.text.contains(text, sensitivity)) continue;
+                if (origin < 0 || (backwards ? line.finalLine < origin : line.finalLine > origin)) {
+                    selectNumber(line.finalLine);
+                    return;
+                }
+                if (wrapped < 0) wrapped = line.finalLine;
+            }
+        }
+        if (wrapped > 0) selectNumber(wrapped);
+        else setStatus(QStringLiteral("No matching text in the visible lines."));
+    }
+
+    void compareAttribution(bool workingTree)
+    {
+        BlameLine line;
+        if (!selected(&line)) return;
+        const auto repo = repository;
+        const auto targetPath = relativePath;
+        const auto target = workingTree ? Source::workingTree() : Source::at(resolvedRevision);
+        run(QStringLiteral("Reading attribution snapshots..."),
+            [repo, line, targetPath, target](const Backend &backend, const std::atomic_bool *cancel) {
+                WorkResult result;
+                const auto capture = backend.compare(repo, line.originalPath, Source::at(line.commit), targetPath, target, cancel);
+                result.error = capture.error;
+                result.comparison = capture.value;
+                return result;
+            }, [this](const WorkResult &result) {
+                setStatus(result.comparison.title);
+                emit q->compareRequested(result.comparison);
+            });
+    }
+
+    void exportLines()
+    {
+        // 先固定当前可见结果，避免保存对话框期间刷新导致导出内容变化。
+        const QPointer<BlameView> owner(q);
+        const auto repo = repository;
+        const auto input = relativePath;
+        QJsonArray lines;
+        for (const auto &span : model->rows) {
+            for (int i = span.first; i < span.first + span.count; ++i) {
+                const auto &line = model->lines.at(i);
+                lines.append(QJsonObject{{"line", line.finalLine}, {"text", line.text}, {"commit", line.commit},
+                                         {"author", line.author}, {"email", line.email}, {"summary", line.summary},
+                                         {"date", line.date.toString(Qt::ISODate)}, {"originalPath", line.originalPath},
+                                         {"originalLine", line.originalLine}});
+            }
+        }
+        const QJsonObject report{{"revision", resolvedRevision}, {"path", relativePath}, {"lines", lines}};
+        const auto target = QFileDialog::getSaveFileName(q, QStringLiteral("Export visible attribution"),
+            QStringLiteral("blame.json"), QStringLiteral("JSON (*.json)"));
+        if (!owner || target.isEmpty()) return;
+        const auto error = ReviewTools::saveReport(target, QJsonDocument(report), repo, {input});
+        if (!error.isEmpty()) showError({ErrorCode::Io, QStringLiteral("Cannot save attribution: ") + error, target});
+        else setStatus(QStringLiteral("Exported %1 lines to %2").arg(lines.size()).arg(target));
+    }
+
+    void buildTools(QHBoxLayout *row)
+    {
+        using namespace ReviewTools;
+        findText = new QLineEdit(q);
+        findText->setObjectName(QStringLiteral("blameFindText"));
+        findText->setPlaceholderText(QStringLiteral("Find text..."));
+        findText->setClearButtonEnabled(true);
+        row->addWidget(findText, 1);
+        QObject::connect(findText, &QLineEdit::returnPressed, q, [this] { findLine(false); });
+        tools = menuButton(q, "blameReview", "Review");
+        row->addWidget(tools);
+        auto *menu = tools->menu();
+        action(menu, "blameFindNext", "Find next", [this] { findLine(false); });
+        action(menu, "blameFindPrevious", "Find previous", [this] { findLine(true); });
+        caseSensitive = menu->addAction(QStringLiteral("Match case"));
+        caseSensitive->setObjectName(QStringLiteral("blameMatchCase"));
+        caseSensitive->setCheckable(true);
+        action(menu, "blameGoToLine", "Go to line...", [this] {
+            if (model->lines.isEmpty()) return;
+            bool ok = false;
+            const int number = QInputDialog::getInt(q, QStringLiteral("Go to line"), QStringLiteral("Line number"),
+                qMax(selectedFinalLine, 1), 1, model->lines.last().finalLine, 1, &ok);
+            if (ok) selectNumber(number);
+        });
+        menu->addSeparator();
+        compareWorking = action(menu, "blameCompareWorking", "Compare attribution with working tree",
+                                [this] { compareAttribution(true); });
+        compareLoaded = action(menu, "blameCompareLoaded", "Compare attribution with loaded revision",
+                               [this] { compareAttribution(false); });
+        copyLine = action(menu, "blameCopyLine", "Copy source line", [this] {
+            if (const auto *line = selectedLine()) copyText(line->text);
+        });
+        copyLocation = action(menu, "blameCopyLocation", "Copy original commit and location", [this] {
+            if (const auto *line = selectedLine())
+                copyText(line->commit + ':' + line->originalPath + ':' + QString::number(line->originalLine));
+        });
+        action(menu, "blameExport", "Export visible attribution as JSON...", [this] { exportLines(); });
+        menu->addSeparator();
+        onlyCommit = action(menu, "blameOnlyCommit", "Show only this commit", [this] {
+            if (const auto *line = selectedLine()) commitFilter->setText(line->commit);
+        });
+        onlyOriginalPath = action(menu, "blameOnlyOriginalPath", "Show only this original path", [this] {
+            if (const auto *line = selectedLine()) {
+                model->originalPath = line->originalPath;
+                filterChanged();
+            }
+        });
+        action(menu, "blameSummary", "Filter commit summary...", [this] {
+            bool ok = false;
+            const auto summary = QInputDialog::getText(q, QStringLiteral("Commit summary"), QStringLiteral("Contains"),
+                QLineEdit::Normal, model->summary, &ok);
+            if (ok) {
+                model->summary = summary;
+                filterChanged();
+            }
+        });
+        action(menu, "blameResetFilters", "Reset all filters", [this] {
+            const QSignalBlocker blockAuthor(author), blockCommit(commitFilter);
+            author->setCurrentIndex(0);
+            commitFilter->clear();
+            model->summary.clear();
+            model->originalPath.clear();
+            filterChanged();
+        });
     }
 
     void applyColorMode(BlameView::ColorMode value)
@@ -616,7 +798,7 @@ public:
         compareButton = new QPushButton(QStringLiteral("与所选行的父提交比较"), q);
         compareButton->setObjectName(QStringLiteral("blameCompareParent"));
         actionRow->addWidget(compareButton);
-        actionRow->addStretch();
+        buildTools(actionRow);
         layout->addLayout(actionRow);
 
         auto *statusRow = new QHBoxLayout;
