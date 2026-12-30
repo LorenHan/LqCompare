@@ -784,6 +784,385 @@ private slots:
         }
     }
 
+    void stagedModeUsesExactReadOnlySources_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::newRow("head-to-index-stage-zero-and-scoped-rename") << 0;
+        QTest::newRow("unresolved-index-conflict-refused") << 1;
+        QTest::newRow("unborn-head-no-substitute-and-index-recovery") << 2;
+        QTest::newRow("history-draft-and-existing-mode-preserved") << 3;
+        QTest::newRow("existing-index-to-working-tree-control") << 4;
+    }
+
+    void stagedModeUsesExactReadOnlySources()
+    {
+        QFETCH(int, mode);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        QVERIFY(QDir(directory.path()).mkdir("scope"));
+        const QString partial = QStringLiteral("scope/partial.txt");
+        const QString renamedFrom = QStringLiteral("scope/old-name.txt");
+        const QString renamedTo = QStringLiteral("elsewhere/new-name.txt");
+        auto backend = QSharedPointer<FakeBackend>::create();
+        backend->setRoot(directory.path());
+        Change conflict = change("U", QStringLiteral("scope/conflict.txt"));
+        conflict.conflict = true;
+        const QVector<Change> entries = mode == 1 ? QVector<Change>{conflict}
+            : QVector<Change>{change("M", partial), change("R100", renamedTo, renamedFrom),
+                              change("M", "unrelated/outside.txt")};
+        backend->setChanges(entries);
+        backend->setCommits({commit("selected-history", {"parent-history"})});
+        if (mode == 2) backend->setHead(false);
+        VcsView view(directory.filePath("scope"), backend);
+        if (mode == 2) view.setMode(VcsView::Index);
+        if (mode == 3) view.setMode(VcsView::History);
+        view.resize(1050, 650);
+        view.show();
+        view.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&view));
+        auto *combo = view.findChild<QComboBox *>("vcsMode");
+        auto *changes = view.findChild<QTreeWidget *>("vcsChanges");
+        auto *compare = view.findChild<QPushButton *>("vcsCompare");
+        auto *direction = view.findChild<QLabel *>("vcsDirection");
+        auto *status = view.findChild<QLabel *>("vcsStatus");
+        auto *pathFilter = view.findChild<QLineEdit *>("vcsChangePathFilter");
+        auto *visibleCount = view.findChild<QLabel *>("vcsChangeVisibleCount");
+        QVERIFY(combo && changes && compare && direction && status && pathFilter && visibleCount);
+        QTRY_COMPARE(changes->topLevelItemCount(), mode == 1 ? 1 : 2);
+        QTRY_VERIFY(!view.isBusy());
+        QVERIFY(compare->isEnabled());
+        QVERIFY(!backend->diffCalls().isEmpty());
+        QSignalSpy comparisons(&view, &VcsView::compareRequested);
+        QSignalSpy errors(&view, &VcsView::errorOccurred);
+
+        if (mode == 4) {
+            // Existing real mode selection and read-only source control.
+            const auto before = backend->diffCalls().size();
+            QVERIFY(chooseVcsFilterComboItem(combo, int(VcsView::Index)));
+            QTRY_VERIFY(backend->diffCalls().size() > before);
+            QTRY_VERIFY(!view.isBusy());
+            QCOMPARE(view.mode(), VcsView::Index);
+            QCOMPARE(backend->diffCalls().last().left.kind, SourceKind::Index);
+            QCOMPARE(backend->diffCalls().last().right.kind, SourceKind::WorkingTree);
+            QTest::mouseClick(compare, Qt::LeftButton);
+            QTRY_COMPARE(comparisons.size(), 1);
+            const auto snapshot = qvariant_cast<Comparison>(comparisons.first().at(0));
+            QCOMPARE(readFile(snapshot.leftPath), FakeBackend::payload(partial, Source::index()));
+            QCOMPARE(readFile(snapshot.rightPath), FakeBackend::payload(partial, Source::workingTree()));
+            return;
+        }
+
+        // No reference to the new enum value in this old-compatible test.
+        const int stagedRow = combo->findText(QStringLiteral("审阅已暂存变更（HEAD → 暂存区）"), Qt::MatchExactly);
+        QVERIFY2(stagedRow >= 0, "Missing staged-only HEAD-to-Index comparison mode");
+        QCOMPARE(stagedRow, 4); // append, do not remap the previous four modes
+        QCOMPARE(combo->count(), 5);
+        QString priorHistoryMessage;
+        if (mode == 3) {
+            auto *message = view.findChild<QLineEdit *>("vcsHistoryMessageFilter");
+            auto *apply = view.findChild<QPushButton *>("vcsApplyHistoryFilters");
+            QVERIFY(message && apply && message->isVisible());
+            priorHistoryMessage = QStringLiteral("Fixture subject");
+            QTest::mouseClick(message, Qt::LeftButton);
+            QVERIFY(message->hasFocus());
+            QTest::keyClicks(message, priorHistoryMessage);
+            const auto before = backend->logCalls().size();
+            QTest::mouseClick(apply, Qt::LeftButton);
+            QTRY_VERIFY(backend->logCalls().size() > before);
+            QTRY_VERIFY(!view.isBusy());
+            QCOMPARE(backend->logCalls().last().message, priorHistoryMessage);
+            QTest::mouseClick(message, Qt::LeftButton);
+            QTest::keySequence(message, QKeySequence::SelectAll);
+            QTest::keyClicks(message, "unapplied draft");
+            QCOMPARE(message->text(), QString("unapplied draft"));
+        }
+
+        const auto before = backend->diffCalls().size();
+        QVERIFY(chooseVcsFilterComboItem(combo, stagedRow));
+        if (mode == 2) {
+            QTRY_COMPARE(errors.size(), 1);
+            QTRY_VERIFY(!view.isBusy());
+            QCOMPARE(backend->diffCalls().size(), before);
+            QCOMPARE(changes->topLevelItemCount(), 0);
+            QVERIFY(!compare->isEnabled());
+            QVERIFY2(status->text().contains(QStringLiteral("尚无 HEAD")), qPrintable(status->text()));
+            QCOMPARE(comparisons.size(), 0);
+            QVERIFY(chooseVcsFilterComboItem(combo, int(VcsView::Index)));
+            QTRY_VERIFY(backend->diffCalls().size() > before);
+            QTRY_VERIFY(!view.isBusy());
+            QCOMPARE(backend->diffCalls().last().left.kind, SourceKind::Index);
+            QCOMPARE(backend->diffCalls().last().right.kind, SourceKind::WorkingTree);
+            QVERIFY(compare->isEnabled());
+            return;
+        }
+        QTRY_VERIFY(backend->diffCalls().size() > before);
+        QTRY_VERIFY(!view.isBusy());
+        const auto query = backend->diffCalls().last();
+        QCOMPARE(query.root, directory.path());
+        QCOMPARE(query.left.kind, SourceKind::Revision);
+        QCOMPARE(query.left.revision, QString(40, 'a'));
+        QCOMPARE(query.right.kind, SourceKind::Index);
+        QCOMPARE(query.right.stage, 0);
+        QVERIFY(direction->text().contains(QStringLiteral("HEAD")));
+        QVERIFY(direction->text().contains(QStringLiteral("暂存区")));
+        QVERIFY(!direction->text().contains(QStringLiteral("工作副本")));
+        QCOMPARE(changes->topLevelItemCount(), mode == 1 ? 1 : 2);
+        if (mode == 1) {
+            QVERIFY(changes->currentItem());
+            QCOMPARE(changes->currentItem()->text(2), conflict.path);
+            QVERIFY(compare->isEnabled());
+            const auto contentBefore = backend->contentCalls().size();
+            QTest::mouseClick(compare, Qt::LeftButton);
+            QTRY_COMPARE(errors.size(), 1);
+            QVERIFY(!view.isBusy());
+            QCOMPARE(backend->contentCalls().size(), contentBefore);
+            QCOMPARE(comparisons.size(), 0);
+            QVERIFY(status->text().contains(QStringLiteral("冲突")));
+            QVERIFY(status->text().contains(QStringLiteral("stage 0")));
+            return;
+        }
+
+        QTest::mouseClick(compare, Qt::LeftButton);
+        QTRY_COMPARE(comparisons.size(), 1);
+        QTRY_VERIFY(!view.isBusy());
+        auto snapshot = qvariant_cast<Comparison>(comparisons.first().at(0));
+        QCOMPARE(readFile(snapshot.leftPath), FakeBackend::payload(partial, Source::at(QString(40, 'a'))));
+        QCOMPARE(readFile(snapshot.rightPath), FakeBackend::payload(partial, Source::index()));
+        QVERIFY(snapshot.lifetime);
+        QVERIFY(snapshot.leftLabel.contains(QStringLiteral("HEAD")));
+        QVERIFY(snapshot.rightLabel.contains(QStringLiteral("暂存区")));
+        QVERIFY(!snapshot.rightLabel.contains(QStringLiteral("工作副本")));
+        // Existing VCS-009 path scoping + filter on the rename's OLD path.
+        QTest::mouseClick(pathFilter, Qt::LeftButton);
+        QVERIFY(pathFilter->hasFocus());
+        QTest::keyClicks(pathFilter, "old-name");
+        QCOMPARE(visibleCount->text(), QStringLiteral("可见 1 / 共 2"));
+        QTreeWidgetItem *renamed = changes->topLevelItem(1);
+        QVERIFY(renamed && !renamed->isHidden());
+        QCOMPARE(renamed->text(1), renamedFrom);
+        QCOMPARE(renamed->text(2), renamedTo);
+        changes->scrollToItem(renamed, QAbstractItemView::EnsureVisible);
+        const QRect rect = changes->visualItemRect(renamed).intersected(changes->viewport()->rect());
+        QVERIFY(!rect.isEmpty() && changes->itemAt(rect.center()) == renamed);
+        QTest::mouseClick(changes->viewport(), Qt::LeftButton, Qt::NoModifier, rect.center());
+        QVERIFY(compare->isEnabled());
+        QTest::mouseClick(compare, Qt::LeftButton);
+        QTRY_COMPARE(comparisons.size(), 2);
+        QTRY_VERIFY(!view.isBusy());
+        snapshot = qvariant_cast<Comparison>(comparisons.last().at(0));
+        QCOMPARE(readFile(snapshot.leftPath), FakeBackend::payload(renamedFrom, Source::at(QString(40, 'a'))));
+        QCOMPARE(readFile(snapshot.rightPath), FakeBackend::payload(renamedTo, Source::index()));
+        if (mode == 3) {
+            const auto logCount = backend->logCalls().size();
+            QVERIFY(chooseVcsFilterComboItem(combo, int(VcsView::History)));
+            QTRY_VERIFY(backend->logCalls().size() > logCount);
+            QTRY_VERIFY(!view.isBusy());
+            QCOMPARE(backend->logCalls().last().message, priorHistoryMessage);
+            QCOMPARE(view.findChild<QLineEdit *>("vcsHistoryMessageFilter")->text(), QString("unapplied draft"));
+            QCOMPARE(pathFilter->text(), QString("old-name"));
+            QCOMPARE(visibleCount->text(), QStringLiteral("可见 1 / 共 2"));
+        }
+        QVERIFY(!backend->calledOnGui.load());
+    }
+
+    void stagedModePreservesRealGitSources_data()
+    {
+        QTest::addColumn<bool>("scoped");
+        QTest::newRow("repository-root") << false;
+        QTest::newRow("path-scoped") << true;
+    }
+
+    void stagedModePreservesRealGitSources()
+    {
+        QFETCH(bool, scoped);
+        const QString git = QStandardPaths::findExecutable(QStringLiteral("git"));
+        QVERIFY2(!git.isEmpty(), "Real Git required for staged comparison fixture");
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        ViewGitFixture fixture(git, directory.path());
+        QVERIFY2(fixture.init(), qPrintable(fixture.error));
+        QVERIFY(QDir(directory.path()).mkdir("scope"));
+        const QString partial = QStringLiteral("scope/partial.txt");
+        const QString added = QStringLiteral("scope/added.txt");
+        const QString removed = QStringLiteral("scope/removed.txt");
+        const QString oldName = QStringLiteral("scope/老 名称.txt");
+        const QString newName = QStringLiteral("scope/新 名称.txt");
+        const QString unstaged = QStringLiteral("scope/unstaged.txt");
+        const QString untracked = QStringLiteral("scope/untracked.txt");
+        const QString outside = QStringLiteral("outside.txt");
+        const QByteArray originalRename("Unchanged renamed payload.\nSecond line.\n");
+        const auto write = [&](const QString &path, const QByteArray &bytes) {
+            QFile file(directory.filePath(path));
+            return file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(bytes) == bytes.size();
+        };
+        QVERIFY(write(partial, "head partial\n"));
+        QVERIFY(write(removed, "head removed\n"));
+        QVERIFY(write(oldName, originalRename));
+        QVERIFY(write(unstaged, "head unstaged\n"));
+        QVERIFY(write(outside, "head outside\n"));
+        QVERIFY2(fixture.command({"add", "-A"}), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"commit", "-q", "-m", "baseline"}), qPrintable(fixture.error));
+        QVERIFY(write(partial, "staged partial\n"));
+        QVERIFY(write(added, "staged addition\n"));
+        QVERIFY(write(outside, "staged outside\n"));
+        QVERIFY2(fixture.command({"add", "--", partial, added, outside}), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"rm", "--", removed}), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"mv", "--", oldName, newName}), qPrintable(fixture.error));
+        QVERIFY(write(partial, "working partial, not staged\n"));
+        QVERIFY(write(added, "working addition, not staged\n"));
+        QVERIFY(write(removed, "recreated working file, absent in index\n"));
+        QVERIFY(write(unstaged, "working unstaged only\n"));
+        QVERIFY(write(untracked, "untracked only\n"));
+        QByteArray head, index, status;
+        QVERIFY2(fixture.command({"rev-parse", "HEAD"}, &head), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"ls-files", "--stage", "-z"}, &index), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"status", "--porcelain=v1", "-z"}, &status), qPrintable(fixture.error));
+
+        VcsView view(scoped ? directory.filePath("scope") : directory.path());
+        view.resize(1050, 650);
+        view.show();
+        view.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&view));
+        auto *combo = view.findChild<QComboBox *>("vcsMode");
+        auto *changes = view.findChild<QTreeWidget *>("vcsChanges");
+        auto *compare = view.findChild<QPushButton *>("vcsCompare");
+        auto *direction = view.findChild<QLabel *>("vcsDirection");
+        QVERIFY(combo && changes && compare && direction);
+        const auto find = [&](const QString &path) -> QTreeWidgetItem * {
+            for (int row = 0; row < changes->topLevelItemCount(); ++row)
+                if (changes->topLevelItem(row)->text(2) == path) return changes->topLevelItem(row);
+            return nullptr;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(find(partial) && find(unstaged) && find(untracked), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        const int stagedRow = combo->findText(QStringLiteral("审阅已暂存变更（HEAD → 暂存区）"), Qt::MatchExactly);
+        QVERIFY2(stagedRow >= 0, "Missing real staged-only HEAD-to-Index mode");
+        QVERIFY(chooseVcsFilterComboItem(combo, stagedRow));
+        QTRY_COMPARE_WITH_TIMEOUT(changes->topLevelItemCount(), scoped ? 4 : 5, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        QVERIFY(find(partial) && find(added) && find(removed) && find(newName));
+        QVERIFY(!find(unstaged) && !find(untracked) && !find(oldName));
+        QCOMPARE(find(outside) != nullptr, !scoped);
+        QCOMPARE(find(newName)->text(1), oldName);
+        QVERIFY(direction->text().contains(QString::fromLatin1(head.trimmed().left(12))));
+        QVERIFY(direction->text().contains(QStringLiteral("暂存区")));
+        QVERIFY(!direction->text().contains(QStringLiteral("工作副本")));
+
+        struct Expected { QString path; QByteArray left; QByteArray right; QString oldPath; };
+        QVector<Expected> wanted{
+            {partial, "head partial\n", "staged partial\n", {}},
+            {added, QByteArray(), "staged addition\n", {}},
+            {removed, "head removed\n", QByteArray(), {}},
+            {newName, originalRename, originalRename, oldName}};
+        if (!scoped) wanted.append({outside, "head outside\n", "staged outside\n", {}});
+        QSignalSpy comparisons(&view, &VcsView::compareRequested);
+        for (const Expected &entry : wanted) {
+            auto *item = find(entry.path);
+            QVERIFY(item && !item->isHidden());
+            changes->scrollToItem(item, QAbstractItemView::EnsureVisible);
+            const QRect rect = changes->visualItemRect(item).intersected(changes->viewport()->rect());
+            QVERIFY(!rect.isEmpty() && changes->itemAt(rect.center()) == item);
+            QTest::mouseClick(changes->viewport(), Qt::LeftButton, Qt::NoModifier, rect.center());
+            QVERIFY(changes->currentItem() == item && item->isSelected() && compare->isEnabled());
+            const int count = comparisons.size();
+            QTest::mouseClick(compare, Qt::LeftButton);
+            QTRY_COMPARE_WITH_TIMEOUT(comparisons.size(), count + 1, 10000);
+            QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+            const auto snapshot = qvariant_cast<Comparison>(comparisons.last().at(0));
+            QVERIFY(snapshot.lifetime);
+            QCOMPARE(readFile(snapshot.leftPath), entry.left);
+            QCOMPARE(readFile(snapshot.rightPath), entry.right);
+            const QString oldPath = entry.oldPath.isEmpty() ? entry.path : entry.oldPath;
+            QVERIFY(snapshot.leftLabel.endsWith(oldPath));
+            QVERIFY(snapshot.rightLabel.endsWith(entry.path));
+            if (entry.path != added) QVERIFY(snapshot.leftLabel.contains(QStringLiteral("HEAD")));
+            if (entry.path != removed) QVERIFY(snapshot.rightLabel.contains(QStringLiteral("暂存区")));
+            QVERIFY(!snapshot.rightLabel.contains(QStringLiteral("工作副本")));
+        }
+        QCOMPARE(readFile(directory.filePath(partial)), QByteArray("working partial, not staged\n"));
+        QCOMPARE(readFile(directory.filePath(added)), QByteArray("working addition, not staged\n"));
+        QCOMPARE(readFile(directory.filePath(removed)), QByteArray("recreated working file, absent in index\n"));
+        QCOMPARE(readFile(directory.filePath(newName)), originalRename);
+        QVERIFY(!QFileInfo::exists(directory.filePath(oldName)));
+        QCOMPARE(readFile(directory.filePath(unstaged)), QByteArray("working unstaged only\n"));
+        QCOMPARE(readFile(directory.filePath(untracked)), QByteArray("untracked only\n"));
+        QCOMPARE(readFile(directory.filePath(outside)), QByteArray("staged outside\n"));
+        QByteArray after;
+        QVERIFY2(fixture.command({"rev-parse", "HEAD"}, &after), qPrintable(fixture.error));
+        QCOMPARE(after, head);
+        QVERIFY2(fixture.command({"ls-files", "--stage", "-z"}, &after), qPrintable(fixture.error));
+        QCOMPARE(after, index);
+        QVERIFY2(fixture.command({"status", "--porcelain=v1", "-z"}, &after), qPrintable(fixture.error));
+        QCOMPARE(after, status);
+    }
+
+    void stagedModeRejectsRealUnmergedIndex()
+    {
+        const QString git = QStandardPaths::findExecutable(QStringLiteral("git"));
+        QVERIFY2(!git.isEmpty(), "Real Git required for conflict fixture");
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        ViewGitFixture fixture(git, directory.path());
+        QVERIFY2(fixture.init(), qPrintable(fixture.error));
+        const QString base = fixture.commit("base line\n", "base");
+        QVERIFY2(!base.isEmpty(), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"checkout", "-q", "-b", "ours"}), qPrintable(fixture.error));
+        const QString ours = fixture.commit("our line\n", "ours");
+        QVERIFY2(!ours.isEmpty(), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"checkout", "-q", "-b", "theirs", base}), qPrintable(fixture.error));
+        QVERIFY2(!fixture.commit("their line\n", "theirs").isEmpty(), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"checkout", "-q", "ours"}), qPrintable(fixture.error));
+        // An ordinary conflicting local merge; the fixture's expected nonzero
+        // exit is validated by actual unmerged stage records, not assumed.
+        QVERIFY(!fixture.command({"merge", "--no-edit", "theirs"}));
+        QByteArray unmerged, head, index, status;
+        QVERIFY2(fixture.command({"ls-files", "-u", "-z"}, &unmerged), qPrintable(fixture.error));
+        QVERIFY(!unmerged.isEmpty());
+        QVERIFY2(fixture.command({"rev-parse", "HEAD"}, &head), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"ls-files", "--stage", "-z"}, &index), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"status", "--porcelain=v1", "-z"}, &status), qPrintable(fixture.error));
+        const QByteArray working = readFile(directory.filePath("file.txt"));
+        QVERIFY(working.contains("<<<<<<<"));
+
+        VcsView view(directory.path());
+        view.setMode(VcsView::Index);
+        view.resize(1000, 600);
+        view.show();
+        view.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&view));
+        auto *combo = view.findChild<QComboBox *>("vcsMode");
+        auto *files = view.findChild<QTreeWidget *>("vcsChanges");
+        auto *compare = view.findChild<QPushButton *>("vcsCompare");
+        auto *statusLabel = view.findChild<QLabel *>("vcsStatus");
+        QVERIFY(combo && files && compare && statusLabel);
+        QTRY_COMPARE_WITH_TIMEOUT(files->topLevelItemCount(), 1, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        QCOMPARE(files->topLevelItem(0)->text(2), QString("file.txt"));
+        const int staged = combo->findText(QStringLiteral("审阅已暂存变更（HEAD → 暂存区）"), Qt::MatchExactly);
+        QVERIFY2(staged >= 0, "Missing real staged mode for unmerged index");
+        QVERIFY(chooseVcsFilterComboItem(combo, staged));
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        QCOMPARE(files->topLevelItemCount(), 1);
+        QCOMPARE(files->topLevelItem(0)->text(2), QString("file.txt"));
+        QCOMPARE(files->topLevelItem(0)->text(0), QStringLiteral("冲突"));
+        QVERIFY(compare->isEnabled());
+        QSignalSpy errors(&view, &VcsView::errorOccurred);
+        QSignalSpy comparisons(&view, &VcsView::compareRequested);
+        QTest::mouseClick(compare, Qt::LeftButton);
+        QTRY_COMPARE(errors.size(), 1);
+        QCOMPARE(comparisons.size(), 0);
+        QVERIFY(statusLabel->text().contains(QStringLiteral("冲突")));
+        QVERIFY(statusLabel->text().contains(QStringLiteral("stage 0")));
+        QCOMPARE(readFile(directory.filePath("file.txt")), working);
+        QByteArray after;
+        QVERIFY2(fixture.command({"rev-parse", "HEAD"}, &after), qPrintable(fixture.error));
+        QCOMPARE(after, head);
+        QVERIFY2(fixture.command({"ls-files", "--stage", "-z"}, &after), qPrintable(fixture.error));
+        QCOMPARE(after, index);
+        QVERIFY2(fixture.command({"status", "--porcelain=v1", "-z"}, &after), qPrintable(fixture.error));
+        QCOMPARE(after, status);
+    }
+
     void historyFiltersUseAppliedQueryAndPagination_data()
     {
         QTest::addColumn<int>("mode");

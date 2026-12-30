@@ -13,7 +13,7 @@ namespace LqCompare {
 class VcsView final : public QWidget {
     Q_OBJECT
 public:
-    enum Mode { Head, Index, Revisions, History };
+    enum Mode { Head, Index, Revisions, History, Staged };
     Q_ENUM(Mode)
 
     explicit VcsView(const QString &path, QWidget *parent = nullptr);

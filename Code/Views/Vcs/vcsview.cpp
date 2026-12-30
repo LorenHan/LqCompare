@@ -415,7 +415,8 @@ public:
                 if (!detected.ok()) { result.error = detected.error; return result; }
                 result.repository = detected.value;
                 result.scope = pathScope(result.repository, requestedPath);
-                if ((requestedMode == Head || requestedMode == History) && !result.repository.hasHead) {
+                if ((requestedMode == Head || requestedMode == History || requestedMode == Staged)
+                    && !result.repository.hasHead) {
                     result.error = {ErrorCode::NoHead, {}, {}};
                     return result;
                 }
@@ -434,9 +435,13 @@ public:
                 }
                 result.right = Source::workingTree();
                 result.rightLabel = QStringLiteral("工作副本");
-                if (requestedMode == Head) {
+                if (requestedMode == Head || requestedMode == Staged) {
                     result.left = Source::at(result.repository.head.isEmpty() ? QStringLiteral("HEAD") : result.repository.head);
                     result.leftLabel = QStringLiteral("HEAD %1").arg(result.repository.head.left(12));
+                    if (requestedMode == Staged) {
+                        result.right = Source::index(0);
+                        result.rightLabel = QStringLiteral("暂存区（Index）");
+                    }
                 } else if (requestedMode == Index) {
                     result.left = Source::index();
                     result.leftLabel = QStringLiteral("暂存区（Index）");
@@ -541,7 +546,7 @@ public:
         const int index = selectedChangeIndex();
         if (index < 0) return;
         const Change change = changes.at(index);
-        if (change.conflict && left.kind == SourceKind::Index) {
+        if (change.conflict && (left.kind == SourceKind::Index || right.kind == SourceKind::Index)) {
             showError({ErrorCode::Conflict, QStringLiteral("此文件存在未解决的暂存区冲突，无法读取 stage 0。可与 HEAD 比对，或使用三方合并处理冲突。"), {}});
             return;
         }
@@ -581,6 +586,7 @@ public:
             description->setText(QStringLiteral("选择提交查看相对第一个父提交的变更；根提交相对空版本。"));
         else if (currentMode == Head) description->setText(QStringLiteral("HEAD → 工作副本 · 只读比较"));
         else if (currentMode == Index) description->setText(QStringLiteral("暂存区（Index）→ 工作副本 · 只读比较"));
+        else if (currentMode == Staged) description->setText(QStringLiteral("HEAD → 暂存区（Index） · 只读比较"));
         else description->setText(QStringLiteral("左侧修订 → 右侧修订 · 直接比较两个提交，只读"));
     }
 
@@ -607,7 +613,8 @@ public:
         mode = new QComboBox(q);
         mode->setObjectName(QStringLiteral("vcsMode"));
         mode->addItems({QStringLiteral("与 HEAD 比对"), QStringLiteral("与暂存区比对"),
-                        QStringLiteral("比较两个修订"), QStringLiteral("提交日志")});
+                        QStringLiteral("比较两个修订"), QStringLiteral("提交日志"),
+                        QStringLiteral("审阅已暂存变更（HEAD → 暂存区）")});
         modeRow->addWidget(mode);
         revisions = new QWidget(q);
         auto *revisionRow = new QHBoxLayout(revisions);
@@ -796,7 +803,7 @@ bool VcsView::isBusy() const { return d->busy; }
 
 void VcsView::setMode(Mode mode)
 {
-    if (mode < Head || mode > History || d->currentMode == mode) return;
+    if (mode < Head || mode > Staged || d->currentMode == mode) return;
     d->currentMode = mode;
     const QSignalBlocker blocker(d->mode);
     d->mode->setCurrentIndex(mode);
