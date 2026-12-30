@@ -74,7 +74,8 @@ int lineSimilarityPercent(const QString &left, const QString &right, const Compa
     // 乘 200 再除和，等价于 `2·LCS/(len左+len右)` 的百分点；用整数运算避免
     // 浮点舍入在不同平台上分毫不同——分值是**判定**的输入，两边差 0.5 就会
     // 让同一对文件在两台机器上一对是修改、一对是增删。
-    return qRound(200.0 * lcs / (a.size() + b.size()));
+    if (lcs == a.size() && lcs == b.size()) return MaximumSimilarity;
+    return qMin(MaximumSimilarity - 1, qRound(200.0 * lcs / (a.size() + b.size())));
 }
 
 bool isSimilarEnough(int similarityPercent, int threshold)
@@ -99,7 +100,7 @@ SimilarityPlan pairSimilarLines(const QVector<Line> &left, int leftStart, int le
     SimilarityPlan plan;
     if (leftCount <= 0 || rightCount <= 0) return plan;
     if (leftStart < 0 || rightStart < 0
-        || leftStart + leftCount > left.size() || rightStart + rightCount > right.size()) {
+        || leftStart > left.size() - leftCount || rightStart > right.size() - rightCount) {
         // 越界的区间是调用方的错，但这里既不崩也不猜：如实报「没算」，
         // 让调用方退回按位配对。抛出异常会把一次比较变成一次崩溃。
         plan.limited = true;
@@ -107,8 +108,7 @@ SimilarityPlan pairSimilarLines(const QVector<Line> &left, int leftStart, int le
     }
 
     const int n = leftCount, m = rightCount;
-    const int cells = n * m;
-    if (cells > similarityPairingMaximumCells()) {
+    if (qint64(n) * m > similarityPairingMaximumCells()) {
         plan.limited = true;
         return plan;
     }
@@ -127,13 +127,13 @@ SimilarityPlan pairSimilarLines(const QVector<Line> &left, int leftStart, int le
     }
     // 所有格子的 LCS 工作量之和恰好是「左侧字符总数 × 右侧字符总数」——
     // 于是这个判断在开算之前就能做完，不需要边跑边数（见 header 的说明）。
-    if (leftCharacters * rightCharacters > similarityPairingBudget()) {
+    if (rightCharacters && leftCharacters > similarityPairingBudget() / rightCharacters) {
         plan.limited = true;
         return plan;
     }
 
     const int limit = clampSimilarityThreshold(threshold);
-    QVector<int> scores(cells, 0);
+    QVector<int> scores(n * m, 0);
     for (int i = 0; i < n; ++i) {
         for (int j = 0; j < m; ++j) {
             const int score = lineSimilarityPercent(leftText[i], rightText[j]);

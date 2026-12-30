@@ -259,10 +259,10 @@ void TextCompareSession::updateStatus()
     const Text::BomVerdict bom = bomVerdict();
     if (bom.differs()) status += QStringLiteral(" • ") + Text::bomConclusionSummary(bom.conclusion);
     if (m_left.codecName() != m_right.codecName()) status += tr(" • Encoding differs (metadata only)");
-    if (m_result.alignmentLimited) status += tr(" • Alignment work limit reached; unmatched range shown as replacement");
+    if (m_result.alignmentLimited) status += tr(" • Alignment work limit reached. Matching lines recovered where possible.");
     // 相似度配对没做成（工作量超限）与对齐受限是两件事，各自有各自的提示：
     // 合成一句会让用户按错误的旋钮去调（见 `Result::similarityPairingLimited`）。
-    if (m_result.similarityPairingLimited) status += tr(" • Similar-line pairing skipped for an oversized change; lines paired by position");
+    if (m_result.similarityPairingLimited) status += tr(" • Large changes use approximate line pairing.");
     if (!m_left.warning().isEmpty()) status += tr(" • Left: %1").arg(m_left.warning());
     if (!m_right.warning().isEmpty()) status += tr(" • Right: %1").arg(m_right.warning());
     if (m_leftReadOnly) status += tr(" • Left read-only");
