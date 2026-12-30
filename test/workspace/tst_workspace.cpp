@@ -1,6 +1,7 @@
 #include "MainWindow.h"
 #include "sessionarea.h"
 #include "textcomparesession.h"
+#include "picturecomparesession.h"
 #include "clioptions.h"
 #include "session.h"
 #include <QClipboard>
@@ -131,6 +132,32 @@ private slots:
         window.openComparison("text", left, right);
         QVERIFY(run(area, "Close other unmodified"));
         QCOMPARE(area->sessionCount(), 1);
+    }
+
+    void swapAlignedPictures()
+    {
+        const QString a = temp.filePath("a.png");
+        const QString b = temp.filePath("b.png");
+        QImage image(8, 6, QImage::Format_ARGB32);
+        image.fill(Qt::green);
+        QVERIFY(image.save(a));
+        QVERIFY(image.save(b));
+        MainWindow window;
+        auto *area = window.findChild<SessionArea *>();
+        auto *first = qobject_cast<PictureCompareSession *>(window.openComparison("picture", a, b));
+        QVERIFY(first);
+        auto options = first->comparisonOptions();
+        options.offset = QPoint(1, -2);
+        QVERIFY(first->setComparisonOptions(options));
+        QVERIFY(run(area, "Swap sides"));
+        auto *second = qobject_cast<PictureCompareSession *>(area->currentSession());
+        QVERIFY(second && second != first);
+        QCOMPARE(second->leftPath(), b);
+        QCOMPARE(second->comparisonOptions().offset, QPoint(-1, 2));
+        options.quarterTurns = 1;
+        QVERIFY(second->setComparisonOptions(options));
+        QVERIFY(!run(area, "Swap sides"));
+        QCOMPARE(area->sessionCount(), 2);
     }
 
     void middleButton()

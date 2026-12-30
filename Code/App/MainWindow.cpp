@@ -844,7 +844,7 @@ void MainWindow::populateTabTools(QMenu *menu)
     menu->addAction(tr("Duplicate comparison"), this, [this, available, source] {
         if (available()) openDocument(source);
     });
-    menu->addAction(tr("Swap sides in new tab"), this, [this, available, source] {
+    auto *swap = menu->addAction(tr("Swap sides in new tab"), this, [this, available, source] {
         if (!available()) return;
         auto reversed = source;
         reversed.title.clear();
@@ -857,8 +857,21 @@ void MainWindow::populateTabTools(QMenu *menu)
         };
         swapSetting("text.leftEncoding", "text.rightEncoding");
         swapSetting("session.leftReadOnly", "session.rightReadOnly");
+        if (source.typeId == "picture" && source.settings.contains("picture.advanced")) {
+            auto advanced = source.settings.value("picture.advanced").toMap();
+            advanced.insert("offsetX", -advanced.value("offsetX").toInt());
+            advanced.insert("offsetY", -advanced.value("offsetY").toInt());
+            reversed.settings.insert("picture.advanced", advanced);
+        }
         openDocument(reversed);
     });
+    if (const auto *picture = qobject_cast<PictureCompareSession *>(session.data())) {
+        const auto options = picture->comparisonOptions();
+        if (options.quarterTurns || options.mirrorX || options.mirrorY || options.matchSize) {
+            swap->setEnabled(false);
+            swap->setStatusTip(tr("Reset the right image transform before swapping sides."));
+        }
+    }
     menu->addAction(tr("Copy input paths"), this, [available, source] {
         if (available()) QApplication::clipboard()->setText(QDir::toNativeSeparators(source.leftPath)
             + QLatin1Char('\n') + QDir::toNativeSeparators(source.rightPath));
@@ -874,9 +887,13 @@ void MainWindow::populateTabTools(QMenu *menu)
         if (readOnly && id != "text") continue;
         views->addAction(entry->type.englishName, this, [this, available, source, id] {
             if (!available()) return;
-            auto document = source;
+            // 新视图使用自身的格式设置，避免跨视图往返时重复应用旧的单侧规则。
+            SessionDocument document;
             document.typeId = id;
-            document.title.clear();
+            document.leftPath = source.leftPath;
+            document.rightPath = source.rightPath;
+            document.settings.insert("session.leftReadOnly", source.settings.value("session.leftReadOnly", false));
+            document.settings.insert("session.rightReadOnly", source.settings.value("session.rightReadOnly", false));
             openDocument(document);
         });
     }

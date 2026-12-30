@@ -1,6 +1,24 @@
 #include "picturecompareview.h"
 #include "picturecomparesession.h"
 
+#include <QActionGroup>
+#include <QApplication>
+#include <QBuffer>
+#include <QClipboard>
+#include <QFile>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QHeaderView>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QInputDialog>
+#include <QMenu>
+#include <QTableWidget>
+#include <QTimer>
+#include <QToolButton>
+#include <algorithm>
 #include <QComboBox>
 #include <QCheckBox>
 #include <QDoubleSpinBox>
@@ -27,6 +45,36 @@
 #include <functional>
 
 namespace LqCompare {
+namespace {
+enum Mode { Paired, Overlay, Difference, Highlight, HeatMap, Xor, Wipe, Blink };
+
+QImage visualization(const QImage &left, const Picture::Result &result, int mode)
+{
+    if (mode != Highlight && mode != HeatMap && mode != Xor) return {};
+    QImage output(result.canvasSize, QImage::Format_ARGB32);
+    if (output.isNull()) return {};
+    const auto &right = result.alignedRight;
+    for (int y = 0; y < output.height(); ++y) {
+        auto *out = reinterpret_cast<QRgb *>(output.scanLine(y));
+        const auto *delta = reinterpret_cast<const QRgb *>(result.differenceImage.constScanLine(y));
+        for (int x = 0; x < output.width(); ++x) {
+            const auto d = delta[x];
+            const int v = qMax(qMax(qRed(d), qGreen(d)), qBlue(d));
+            if (mode == Highlight) out[x] = v ? qRgba(255, 0, 80, 190) : 0;
+            else if (mode == HeatMap) {
+                // 小色差也需要可见，不改变判定和原始差值图。
+                const int heat = qRound(255 * std::sqrt(v / 255.0));
+                out[x] = !v ? d : qRgb(heat, heat / 2, 255 - heat);
+            } else {
+                const QPoint a = QPoint(x, y) - result.leftOrigin, b = QPoint(x, y) - result.rightOrigin;
+                out[x] = left.valid(a) && right.valid(b)
+                    ? (left.pixel(a) ^ right.pixel(b)) | 0xff000000U : d;
+            }
+        }
+    }
+    return output;
+}
+}
 
 // Paint directly from shared original images. Zooming never creates an enormous
 // scaled QImage/QPixmap, and checkerboard painting is limited to the dirty area.
@@ -45,35 +93,74 @@ public:
         resize(qMax(1, int(std::ceil(size.width() * zoom))), qMax(1, int(std::ceil(size.height() * zoom))));
         update();
     }
-    void setMode(int mode) { m_mode = mode; update(); }
+    bool setMode(int mode)
+    {
+        m_mode = mode;
+        m_visual = visualization(m_session->leftDocument().image, m_session->comparison(), mode);
+        update();
+        return !m_visual.isNull() || mode == Paired || mode == Overlay || mode == Difference
+            || mode == Blink || mode == Wipe || m_session->comparison().canvasSize.isEmpty();
+    }
+    void setGrid(bool enabled) { m_grid = enabled; update(); }
+    void setBackground(QColor color) { m_background = color; update(); }
+    void toggleFrame() { m_rightFrame = !m_rightFrame; update(); }
+    void setSelection(const QRect &area) { m_selection = area; update(); }
     void setOpacity(double opacity) { m_opacity = opacity; update(); }
     void setShowRegions(bool show) { m_showRegions = show; update(); }
     std::function<void(double, QPointF)> zoomRequested;
     std::function<void(QPoint)> panRequested;
+    std::function<void(QPoint)> inspected;
+    std::function<void(QRect)> selected;
 protected:
     void paintEvent(QPaintEvent *event) override
     {
         QPainter painter(this);
         const QRect visible = event->rect();
         constexpr int tile = 12;
-        for (int y = visible.top() / tile * tile; y <= visible.bottom(); y += tile)
+        if (m_background.isValid()) painter.fillRect(visible, m_background);
+        else for (int y = visible.top() / tile * tile; y <= visible.bottom(); y += tile)
             for (int x = visible.left() / tile * tile; x <= visible.right(); x += tile)
                 painter.fillRect(QRect(x, y, tile, tile), ((x / tile + y / tile) & 1) ? QColor(207, 211, 215) : QColor(245, 245, 245));
         if (!m_session) return;
         const QImage &left = m_session->leftDocument().image;
-        const QImage &right = m_session->rightDocument().image;
+        const auto &result = m_session->comparison();
+        const QImage &right = result.alignedRight;
         if (left.isNull() || right.isNull()) return;
         painter.scale(m_zoom, m_zoom);
         painter.setRenderHint(QPainter::SmoothPixmapTransform, m_zoom < 1.0);
-        auto draw = [&painter](const QImage &image) { painter.drawImage(QPoint(0, 0), image); };
-        if (m_side == 0) draw(left);
-        else if (m_side == 1) draw(right);
-        else if (m_mode == 2) draw(m_session->comparison().differenceImage);
+        auto drawLeft = [&] { painter.drawImage(result.leftOrigin, left); };
+        auto drawRight = [&] { painter.drawImage(result.rightOrigin, right); };
+        if (m_side == 0) drawLeft();
+        else if (m_side == 1) drawRight();
+        else if (m_mode == Difference) painter.drawImage(QPoint(), result.differenceImage);
+        else if (m_mode == Blink) { if (m_rightFrame) drawRight(); else drawLeft(); }
+        else if (m_mode == Wipe) {
+            const qreal x = result.canvasSize.width() * m_opacity;
+            painter.save();
+            painter.setClipRect(QRectF(0, 0, x, result.canvasSize.height()));
+            drawLeft();
+            painter.setClipRect(QRectF(x, 0, result.canvasSize.width() - x, result.canvasSize.height()));
+            drawRight();
+            painter.restore();
+            painter.setPen(QPen(QColor(255, 88, 24), 0));
+            painter.drawLine(QPointF(x, 0), QPointF(x, result.canvasSize.height()));
+        } else if (!m_visual.isNull()) {
+            if (m_mode == Highlight) drawLeft();
+            painter.drawImage(QPoint(), m_visual);
+        }
         else {
-            draw(left);
+            drawLeft();
             painter.setOpacity(m_opacity);
-            draw(right);
+            drawRight();
             painter.setOpacity(1.0);
+        }
+        if (m_grid && m_zoom >= 6.0) {
+            painter.setPen(QPen(QColor(128, 128, 128, 140), 0));
+            const auto &pixels = visible;
+            for (int x = int(pixels.left() / m_zoom); x <= pixels.right() / m_zoom; ++x)
+                painter.drawLine(x, 0, x, result.canvasSize.height());
+            for (int y = int(pixels.top() / m_zoom); y <= pixels.bottom() / m_zoom; ++y)
+                painter.drawLine(0, y, result.canvasSize.width(), y);
         }
         // The solid edge distinguishes an actually transparent pixel inside the
         // image from a missing pixel outside its extent on the same checkerboard.
@@ -81,8 +168,13 @@ protected:
         QPen rightPen(QColor(0, 130, 195)); rightPen.setCosmetic(true);
         rightPen.setStyle(Qt::DashLine);
         painter.setBrush(Qt::NoBrush);
-        if (m_side != 1) { painter.setPen(leftPen); painter.drawRect(QRectF(0, 0, left.width(), left.height())); }
-        if (m_side != 0) { painter.setPen(rightPen); painter.drawRect(QRectF(0, 0, right.width(), right.height())); }
+        if (m_side != 1) { painter.setPen(leftPen); painter.drawRect(QRectF(result.leftOrigin, left.size())); }
+        if (m_side != 0) { painter.setPen(rightPen); painter.drawRect(QRectF(result.rightOrigin, right.size())); }
+        const auto area = m_session->comparisonOptions().area;
+        if (area.isValid()) {
+            painter.setPen(QPen(QColor(230, 90, 210), 0, Qt::DashLine));
+            painter.drawRect(QRectF(area));
+        }
         if (m_showRegions) {
             const auto &regions = m_session->comparison().regions;
             const int selected = m_session->currentDifference();
@@ -101,6 +193,12 @@ protected:
                 painter.setPen(pen); painter.drawRect(QRectF(regions[selected].bounds));
             }
         }
+        if (m_selection.isValid()) {
+            painter.setPen(QPen(Qt::black, 0));
+            painter.drawRect(QRectF(m_selection));
+            painter.setPen(QPen(Qt::white, 0, Qt::DashLine));
+            painter.drawRect(QRectF(m_selection));
+        }
     }
     void wheelEvent(QWheelEvent *event) override
     {
@@ -118,11 +216,24 @@ protected:
             m_lastGlobal = event->globalPos();
             setCursor(Qt::ClosedHandCursor);
             event->accept();
+        } else if (event->button() == Qt::LeftButton && m_session && !m_session->comparison().canvasSize.isEmpty()) {
+            m_start = canvasPixel(event->pos());
+            m_selecting = true;
+            inspected(m_start);
+            selected(QRect(m_start, m_start));
+            event->accept();
         } else QWidget::mousePressEvent(event);
     }
     void mouseMoveEvent(QMouseEvent *event) override
     {
-        if (!m_dragging) { QWidget::mouseMoveEvent(event); return; }
+        if (!m_dragging) {
+            if (m_session && !m_session->comparison().canvasSize.isEmpty()) {
+                const QPoint point = canvasPixel(event->pos());
+                if (m_selecting) selected(selectionTo(point));
+                inspected(point);
+            }
+            return;
+        }
         const QPoint delta = event->globalPos() - m_lastGlobal;
         m_lastGlobal = event->globalPos();
         if (panRequested) panRequested(delta);
@@ -134,9 +245,32 @@ protected:
             m_dragging = false;
             unsetCursor();
             event->accept();
+        } else if (event->button() == Qt::LeftButton && m_selecting) {
+            m_selecting = false;
+            if (m_session && !m_session->comparison().canvasSize.isEmpty())
+                selected(selectionTo(canvasPixel(event->pos())));
+            event->accept();
         } else QWidget::mouseReleaseEvent(event);
     }
 private:
+    QRect selectionTo(QPoint point) const
+    {
+        return QRect(QPoint(qMin(point.x(), m_start.x()), qMin(point.y(), m_start.y())),
+                     QPoint(qMax(point.x(), m_start.x()), qMax(point.y(), m_start.y())));
+    }
+    QPoint canvasPixel(QPoint pos) const
+    {
+        const auto size = m_session->comparison().canvasSize;
+        return QPoint(qBound(0, int(pos.x() / m_zoom), size.width() - 1),
+                      qBound(0, int(pos.y() / m_zoom), size.height() - 1));
+    }
+    QImage m_visual;
+    QColor m_background;
+    bool m_grid = false;
+    bool m_rightFrame = false;
+    bool m_selecting = false;
+    QPoint m_start;
+    QRect m_selection;
     QPointer<PictureCompareSession> m_session;
     int m_side;
     int m_mode = 1;
@@ -188,6 +322,10 @@ PictureCompareView::PictureCompareView(PictureCompareSession *session, QWidget *
     auto *open = new QPushButton(tr("Compare"), this); open->setObjectName(QStringLiteral("pictureOpen"));
     paths->addWidget(leftBrowse); paths->addWidget(m_leftPath, 1);
     paths->addWidget(rightBrowse); paths->addWidget(m_rightPath, 1); paths->addWidget(open);
+    m_tools = new QToolButton(this);
+    m_tools->setText(tr("Picture tools"));
+    m_tools->setPopupMode(QToolButton::InstantPopup);
+    paths->addWidget(m_tools);
     layout->addLayout(paths);
     auto browse = [this](QLineEdit *field) {
         const QString path = QFileDialog::getOpenFileName(this, tr("Choose image"), field->text(), tr("Images (*);;All files (*)"));
@@ -202,6 +340,7 @@ PictureCompareView::PictureCompareView(PictureCompareSession *session, QWidget *
     auto *controls = new QHBoxLayout;
     m_mode = new QComboBox(this); m_mode->setObjectName(QStringLiteral("pictureMode"));
     m_mode->addItems({tr("Side by side"), tr("Overlay"), tr("Difference image")});
+    m_mode->addItems({tr("Highlight"), tr("Heat map"), tr("RGB XOR"), tr("Wipe"), tr("Blink")});
     controls->addWidget(m_mode);
     m_zoom = new QDoubleSpinBox(this); m_zoom->setObjectName(QStringLiteral("pictureZoom"));
     m_zoom->setRange(1, 1600); m_zoom->setDecimals(1); m_zoom->setSuffix(QStringLiteral("%")); m_zoom->setValue(100);
@@ -209,7 +348,7 @@ PictureCompareView::PictureCompareView(PictureCompareSession *session, QWidget *
     auto *actual = new QPushButton(tr("1:1"), this);
     auto *fit = new QPushButton(tr("Fit"), this);
     controls->addWidget(actual); controls->addWidget(fit);
-    controls->addWidget(new QLabel(tr("Right opacity"), this));
+    controls->addWidget(new QLabel(tr("Blend / divider"), this));
     m_opacity = new QSlider(Qt::Horizontal, this); m_opacity->setObjectName(QStringLiteral("pictureOpacity"));
     m_opacity->setRange(0, 100); m_opacity->setValue(50); m_opacity->setMaximumWidth(110); m_opacity->setEnabled(false);
     controls->addWidget(m_opacity);
@@ -236,7 +375,7 @@ PictureCompareView::PictureCompareView(PictureCompareSession *session, QWidget *
     m_regions = new QComboBox(this); m_regions->setObjectName(QStringLiteral("pictureRegions"));
     m_regions->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     m_regions->setMinimumContentsLength(25); m_regions->setMaxVisibleItems(15);
-    m_regions->setToolTip(tr("Regions in stable top-to-bottom, left-to-right order. Coordinates are zero-based; dimensions and pixel counts refer to original pixels."));
+    m_regions->setToolTip(tr("Original region IDs and zero-based canvas coordinates. Change order and minimum size in Picture tools."));
     navigation->addWidget(m_regions, 1);
     m_connectivity = new QComboBox(this); m_connectivity->setObjectName(QStringLiteral("pictureConnectivity"));
     m_connectivity->addItems({tr("4-neighbor"), tr("8-neighbor")});
@@ -262,25 +401,30 @@ PictureCompareView::PictureCompareView(PictureCompareSession *session, QWidget *
     m_compositeScroll = makeScroll(m_compositeCanvas, m_stack);
     m_leftScroll->setObjectName(QStringLiteral("pictureLeftScroll"));
     m_rightScroll->setObjectName(QStringLiteral("pictureRightScroll"));
+    m_compositeScroll->setObjectName(QStringLiteral("pictureCompositeScroll"));
     splitter->addWidget(m_leftScroll); splitter->addWidget(m_rightScroll);
     splitter->setChildrenCollapsible(false);
     m_stack->addWidget(splitter); m_stack->addWidget(m_compositeScroll);
     layout->addWidget(m_stack, 1);
     m_legend = new QLabel(this); m_legend->setWordWrap(true); layout->addWidget(m_legend);
-    auto *semantics = new QLabel(tr("Read-only • Top-left aligned at original dimensions • Decoded 8-bit RGBA; RGB modes include hidden RGB • No EXIF orientation or color-profile transform • Ctrl+wheel: zoom; middle-drag: pan • Views stay linked"), this);
-    semantics->setWordWrap(true); layout->addWidget(semantics);
+    m_inspector = new QLabel(this);
+    m_inspector->setObjectName("pictureInspector");
+    m_inspector->setWordWrap(true);
+    m_inspector->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    layout->addWidget(m_inspector);
     m_status = new QLabel(this); m_status->setObjectName(QStringLiteral("pictureStatus"));
+    for (auto *label : {m_status, m_inspector, m_leftInfo, m_rightInfo}) label->setTextFormat(Qt::PlainText);
     m_status->setWordWrap(true); m_status->setTextInteractionFlags(Qt::TextSelectableByMouse); layout->addWidget(m_status);
 
     for (auto *scroll : {m_leftScroll, m_rightScroll, m_compositeScroll}) {
         connect(scroll->horizontalScrollBar(), &QScrollBar::valueChanged, this, [this](int value) {
-            if (m_syncing) return;
+            if (m_syncing || !m_linked) return;
             m_syncing = true;
             for (auto *s : {m_leftScroll, m_rightScroll, m_compositeScroll}) s->horizontalScrollBar()->setValue(value);
             m_syncing = false;
         });
         connect(scroll->verticalScrollBar(), &QScrollBar::valueChanged, this, [this](int value) {
-            if (m_syncing) return;
+            if (m_syncing || !m_linked) return;
             m_syncing = true;
             for (auto *s : {m_leftScroll, m_rightScroll, m_compositeScroll}) s->verticalScrollBar()->setValue(value);
             m_syncing = false;
@@ -289,6 +433,8 @@ PictureCompareView::PictureCompareView(PictureCompareSession *session, QWidget *
     const QList<PictureCanvas *> canvases{m_leftCanvas, m_rightCanvas, m_compositeCanvas};
     const QList<QScrollArea *> scrolls{m_leftScroll, m_rightScroll, m_compositeScroll};
     for (int i = 0; i < canvases.size(); ++i) {
+        canvases[i]->inspected = [this](QPoint point) { inspect(point); };
+        canvases[i]->selected = [this](QRect rect) { setSelection(rect); };
         canvases[i]->zoomRequested = [this, scroll = scrolls[i]](double zoom, QPointF point) {
             zoomAt(scroll, zoom, point);
         };
@@ -297,22 +443,25 @@ PictureCompareView::PictureCompareView(PictureCompareSession *session, QWidget *
             scroll->verticalScrollBar()->setValue(scroll->verticalScrollBar()->value() - delta.y());
         };
     }
+    m_blink = new QTimer(this);
+    m_blink->setObjectName("pictureBlinkTimer");
+    m_blink->setInterval(650);
+    connect(m_blink, &QTimer::timeout, this, [this] {
+        if (m_compositeCanvas->isVisible()) m_compositeCanvas->toggleFrame();
+    });
+    buildTools(m_tools);
     connect(m_mode, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int mode) {
         QScrollArea *before = m_stack->currentIndex() == 0 ? m_leftScroll : m_compositeScroll;
         const QPoint position(before->horizontalScrollBar()->value(), before->verticalScrollBar()->value());
         m_syncing = true;
         m_stack->setCurrentIndex(mode == 0 ? 0 : 1);
-        m_compositeCanvas->setMode(mode);
+        updateMode();
         for (auto *s : {m_leftScroll, m_rightScroll, m_compositeScroll}) {
+            if (!m_linked) break;
             s->horizontalScrollBar()->setValue(position.x());
             s->verticalScrollBar()->setValue(position.y());
         }
         m_syncing = false;
-        m_opacity->setEnabled(mode == 1);
-        m_legend->setText(mode == 2
-            ? tr("Difference: black = within tolerance; RGB = absolute channel differences; magenta also shows alpha difference; orange = only left; cyan = only right.")
-            : mode == 1 ? tr("Overlay: the right image is composited over the left using its own alpha × Right opacity. Orange solid / cyan dashed outlines show the original extents.")
-            : tr("Checkerboard = transparent or missing pixels; orange solid / cyan dashed borders mark each original extent. Pixels outside a border are missing and always count as differences."));
     });
     connect(m_zoom, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double percent) { setZoomFactor(percent / 100.0); });
     connect(actual, &QPushButton::clicked, this, [this] { setZoomFactor(1.0); });
@@ -321,11 +470,14 @@ PictureCompareView::PictureCompareView(PictureCompareSession *session, QWidget *
     connect(m_tolerance, QOverload<int>::of(&QSpinBox::valueChanged), this, &PictureCompareView::updateOptions);
     connect(m_alpha, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &PictureCompareView::updateOptions);
     connect(m_connectivity, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &PictureCompareView::updateOptions);
-    connect(m_regions, QOverload<int>::of(&QComboBox::activated), session, &PictureCompareSession::selectDifference);
-    connect(m_firstRegion, &QPushButton::clicked, session, &PictureCompareSession::firstDifference);
-    connect(m_previousRegion, &QPushButton::clicked, session, &PictureCompareSession::previousDifference);
-    connect(m_nextRegion, &QPushButton::clicked, session, &PictureCompareSession::nextDifference);
-    connect(m_lastRegion, &QPushButton::clicked, session, &PictureCompareSession::lastDifference);
+    auto select = [this](int row) {
+        if (m_session) m_session->selectDifference(m_visibleRegions.value(row, -1));
+    };
+    connect(m_regions, QOverload<int>::of(&QComboBox::activated), this, select);
+    connect(m_firstRegion, &QPushButton::clicked, this, [select] { select(0); });
+    connect(m_previousRegion, &QPushButton::clicked, this, [this, select] { select(m_regions->currentIndex() - 1); });
+    connect(m_nextRegion, &QPushButton::clicked, this, [this, select] { select(m_regions->currentIndex() + 1); });
+    connect(m_lastRegion, &QPushButton::clicked, this, [this, select] { select(m_visibleRegions.size() - 1); });
     connect(m_regionBoxes, &QCheckBox::toggled, this, [this](bool show) {
         for (auto *canvas : {m_leftCanvas, m_rightCanvas, m_compositeCanvas}) canvas->setShowRegions(show);
     });
@@ -334,9 +486,8 @@ PictureCompareView::PictureCompareView(PictureCompareSession *session, QWidget *
     connect(session, &PictureCompareSession::pathsChanged, this, [this] { syncAppliedPaths(); });
     connect(session, &CompareSession::statusTextChanged, m_status, &QLabel::setText);
     connect(session, &CompareSession::errorReported, this, [this](const SessionError &error) { m_status->setText(tr("Error: %1").arg(error.message)); });
-    connect(session, &QObject::destroyed, this, [this] { setEnabled(false); });
+    connect(session, &QObject::destroyed, this, [this] { m_blink->stop(); setEnabled(false); });
     syncAppliedPaths(true);
-    m_legend->setText(tr("Checkerboard = transparent or missing pixels; orange solid / cyan dashed borders mark each original extent. Pixels outside a border are missing and always count as differences."));
     refresh();
 }
 
@@ -349,6 +500,7 @@ void PictureCompareView::setZoomFactor(double zoom)
     m_syncing = true;
     for (auto *canvas : {m_leftCanvas, m_rightCanvas, m_compositeCanvas}) canvas->setZoom(zoomFactor());
     m_syncing = false;
+    if (!m_linked) return;
     const auto *source = m_stack->currentIndex() == 0 ? m_leftScroll : m_compositeScroll;
     const int x = source->horizontalScrollBar()->value(), y = source->verticalScrollBar()->value();
     for (auto *scroll : {m_leftScroll, m_rightScroll, m_compositeScroll}) {
@@ -385,6 +537,7 @@ void PictureCompareView::zoomAt(QScrollArea *source, double zoom, const QPointF 
         ? -movement.x() : movement.x();
     horizontal->setValue(horizontal->value() + qRound(horizontalMovement));
     vertical->setValue(vertical->value() + qRound(movement.y()));
+    if (!m_linked) return;
     const int x = horizontal->value(), y = vertical->value();
     for (auto *scroll : {m_leftScroll, m_rightScroll, m_compositeScroll}) {
         if (scroll == source) continue;
@@ -412,21 +565,44 @@ void PictureCompareView::refresh()
     m_leftInfo->setText(tr("Left: %1").arg(metadata(m_session->leftDocument())));
     m_rightInfo->setText(tr("Right: %1").arg(metadata(m_session->rightDocument())));
     const QSignalBlocker toleranceBlocker(m_tolerance), alphaBlocker(m_alpha), connectivityBlocker(m_connectivity);
+    const bool sum = m_session->comparisonOptions().distance == Picture::Distance::Sum;
+    m_tolerance->setMaximum(sum ? 1020 : 255);
+    m_tolerance->setToolTip(tr("A paired pixel differs when its selected distance exceeds this value."));
     m_tolerance->setValue(m_session->comparisonOptions().channelTolerance);
     m_alpha->setCurrentIndex(static_cast<int>(m_session->comparisonOptions().alphaMode));
     m_connectivity->setCurrentIndex(m_session->comparisonOptions().connectivity == Picture::Connectivity::Eight ? 1 : 0);
+    rebuildRegions();
+    m_tools->setEnabled(!m_session->comparison().canvasSize.isEmpty());
+    m_status->setText(m_session->statusText());
+    setSelection({});
+    updateMode();
+    setZoomFactor(zoomFactor());
+}
+
+void PictureCompareView::rebuildRegions()
+{
     const QSignalBlocker regionBlocker(m_regions);
     m_regions->clear();
+    m_visibleRegions.clear();
     const auto &regions = m_session->comparison().regions;
-    for (int i = 0; i < regions.size(); ++i) {
+    for (int i = 0; i < regions.size(); ++i)
+        if (regions[i].pixelCount >= m_minimumPixels) m_visibleRegions.append(i);
+    if (m_sort) std::stable_sort(m_visibleRegions.begin(), m_visibleRegions.end(), [&](int a, int b) {
+        if (m_sort == 1) return regions[a].pixelCount > regions[b].pixelCount;
+        return regions[a].maximumChannelDifference > regions[b].maximumChannelDifference;
+    });
+    m_regions->setPlaceholderText(m_minimumPixels > 1
+        ? tr("%1 regions with at least %2 pixels").arg(m_visibleRegions.size()).arg(m_minimumPixels)
+        : tr("No regions"));
+    for (int i : m_visibleRegions) {
         const auto &region = regions[i];
         m_regions->addItem(tr("%1: (%2, %3), %4 × %5 — %6 pixels, max Δ %7")
             .arg(i + 1).arg(region.bounds.x()).arg(region.bounds.y())
-            .arg(region.bounds.width()).arg(region.bounds.height()).arg(region.pixelCount).arg(region.maximumChannelDifference));
+            .arg(region.bounds.width()).arg(region.bounds.height()).arg(region.pixelCount).arg(region.maximumChannelDifference), i);
     }
+    if (!m_visibleRegions.isEmpty() && !m_visibleRegions.contains(m_session->currentDifference()))
+        m_session->selectDifference(m_visibleRegions.first());
     updateNavigation(m_session->currentDifference());
-    m_status->setText(m_session->statusText());
-    setZoomFactor(zoomFactor());
 }
 
 void PictureCompareView::openPaths()
@@ -458,24 +634,34 @@ void PictureCompareView::syncAppliedPaths(bool explicitSubmit)
 void PictureCompareView::updateOptions()
 {
     if (!m_session) return;
-    Picture::CompareOptions options;
+    auto options = m_session->comparisonOptions();
     options.channelTolerance = m_tolerance->value();
     options.alphaMode = static_cast<Picture::AlphaMode>(m_alpha->currentIndex());
     options.connectivity = m_connectivity->currentIndex() == 1 ? Picture::Connectivity::Eight : Picture::Connectivity::Four;
+    setOptions(options);
+}
+
+void PictureCompareView::setOptions(const Picture::CompareOptions &options)
+{
     QString error;
-    if (!m_session->setComparisonOptions(options, &error)) m_status->setText(tr("Error: %1").arg(error));
+    if (!m_session->setComparisonOptions(options, &error)) {
+        refresh();
+        m_status->setText(tr("Error: %1").arg(error));
+    }
 }
 
 void PictureCompareView::updateNavigation(int index)
 {
-    const int count = m_session ? m_session->comparison().regions.size() : 0;
+    const int count = m_visibleRegions.size();
+    index = m_visibleRegions.indexOf(index);
     const QSignalBlocker blocker(m_regions);
     m_regions->setCurrentIndex(index);
     m_regions->setEnabled(count > 0);
-    m_firstRegion->setEnabled(index > 0);
+    m_exportRegion->setEnabled(index >= 0);
+    m_firstRegion->setEnabled(count && index != 0);
     m_previousRegion->setEnabled(index > 0);
-    m_nextRegion->setEnabled(index >= 0 && index + 1 < count);
-    m_lastRegion->setEnabled(index >= 0 && index + 1 < count);
+    m_nextRegion->setEnabled(index + 1 < count);
+    m_lastRegion->setEnabled(index + 1 < count);
     for (auto *canvas : {m_leftCanvas, m_rightCanvas, m_compositeCanvas}) canvas->update();
 }
 
@@ -523,6 +709,435 @@ void PictureCompareView::focusDifference(int index)
         }
     }
     m_syncing = false;
+}
+
+void PictureCompareView::updateMode()
+{
+    if (!m_session) return;
+    const int mode = m_mode->currentIndex();
+    m_blink->stop();
+    if (!m_compositeCanvas->setMode(mode)) {
+        m_mode->setCurrentIndex(Difference);
+        m_status->setText(tr("Insufficient memory for the selected visualization."));
+        return;
+    }
+    m_opacity->setEnabled(mode == Overlay || mode == Wipe);
+    if (mode == Blink && m_tools->isEnabled()) m_blink->start();
+    const QStringList captions{
+        tr("Orange = left extent. Cyan = right extent. Missing pixels count unless excluded."),
+        tr("Right image over left. Blend controls the right opacity."),
+        tr("Black = within tolerance. RGB = difference. Magenta includes alpha changes. Orange / cyan = left / right only."),
+        tr("Red highlights pixels outside tolerance on the left image."),
+        tr("Blue to orange shows increasing peak differences after tolerance. Missing pixels are at the maximum."),
+        tr("Bitwise RGB XOR of aligned pairs, independent of tolerance, alpha and masks."),
+        tr("Move the divider to reveal left and right on opposite sides."),
+        tr("Alternating aligned images. Change the interval under Picture tools.")
+    };
+    m_legend->setText(captions.value(mode));
+}
+
+void PictureCompareView::inspect(QPoint point)
+{
+    const auto &r = m_session->comparison();
+    auto sample = [](const QImage &image, QPoint pos) {
+        if (!image.valid(pos)) return tr("missing");
+        const QRgb rgba = image.pixel(pos);
+        return QStringLiteral("%1, %2, %3, %4").arg(qRed(rgba)).arg(qGreen(rgba)).arg(qBlue(rgba)).arg(qAlpha(rgba));
+    };
+    QString text = tr("Canvas (%1, %2) • Left RGBA (%3) • Right RGBA (%4)")
+        .arg(point.x()).arg(point.y()).arg(sample(m_session->leftDocument().image, point - r.leftOrigin),
+                                          sample(r.alignedRight, point - r.rightOrigin));
+    if (m_selection.isValid())
+        text += tr(" • Selection (%1, %2) %3 × %4").arg(m_selection.x()).arg(m_selection.y())
+            .arg(m_selection.width()).arg(m_selection.height());
+    m_inspector->setText(text);
+}
+
+void PictureCompareView::setSelection(const QRect &selection)
+{
+    m_selection = selection;
+    for (auto *canvas : {m_leftCanvas, m_rightCanvas, m_compositeCanvas}) canvas->setSelection(selection);
+    if (selection.isValid()) inspect(selection.topLeft());
+    else m_inspector->setText(tr("Drag to select • Hover to inspect • Ctrl+wheel to zoom • Middle-drag to pan • Picture tools for rules and reports"));
+}
+
+void PictureCompareView::zoomTo(const QRect &area)
+{
+    if (!area.isValid()) return;
+    const QSize available = m_stack->currentIndex() == 0
+        ? m_leftScroll->viewport()->size().boundedTo(m_rightScroll->viewport()->size())
+        : m_compositeScroll->viewport()->size();
+    setZoomFactor(qMin((available.width() - 8.0) / area.width(), (available.height() - 8.0) / area.height()));
+    const QScopedValueRollback<bool> syncing(m_syncing, true);
+    const QPointF center = QRectF(area).center() * zoomFactor();
+    for (auto *scroll : {m_leftScroll, m_rightScroll, m_compositeScroll}) {
+        scroll->horizontalScrollBar()->setValue(qRound(center.x()) - scroll->viewport()->width() / 2);
+        scroll->verticalScrollBar()->setValue(qRound(center.y()) - scroll->viewport()->height() / 2);
+    }
+}
+
+void PictureCompareView::buildTools(QToolButton *button)
+{
+    auto *menu = new QMenu(button);
+    button->setMenu(menu);
+    auto action = [this](QMenu *parent, const char *id, const QString &title, auto run) {
+        QAction *item = parent->addAction(title);
+        item->setObjectName(id);
+        connect(item, &QAction::triggered, this, run);
+        return item;
+    };
+    auto modify = [this, action](QMenu *parent, const char *id, const QString &title, auto change) {
+        return action(parent, id, title, [this, change] {
+            auto options = m_session->comparisonOptions();
+            change(options);
+            setOptions(options);
+        });
+    };
+    auto toggle = [this, modify](QMenu *parent, const char *id, const QString &title, bool Picture::CompareOptions::*field) {
+        auto *item = modify(parent, id, title, [field](auto &o) { o.*field = !(o.*field); });
+        item->setCheckable(true);
+        connect(parent, &QMenu::aboutToShow, this, [this, item, field] {
+            item->setChecked(m_session->comparisonOptions().*field);
+        });
+    };
+    auto *align = menu->addMenu(tr("Alignment"));
+    action(align, "pictureSwap", tr("Swap sides"), [this] {
+        if (m_leftPath->text() != m_appliedPaths[0] || m_rightPath->text() != m_appliedPaths[1]) {
+            m_status->setText(tr("Compare or discard the edited paths before swapping."));
+            return;
+        }
+        QString error;
+        if (!m_session->swapSides(&error)) m_status->setText(error);
+    });
+    modify(align, "pictureRotate", tr("Rotate right image 90° clockwise"), [](auto &o) {
+        o.quarterTurns = (o.quarterTurns + 1) % 4;
+        std::swap(o.mirrorX, o.mirrorY);
+    });
+    toggle(align, "pictureFlipX", tr("Flip right horizontally"), &Picture::CompareOptions::mirrorX);
+    toggle(align, "pictureFlipY", tr("Flip right vertically"), &Picture::CompareOptions::mirrorY);
+    toggle(align, "pictureScale", tr("Scale right to left size (nearest pixel)"), &Picture::CompareOptions::matchSize);
+    modify(align, "pictureCenter", tr("Center images"), [this](auto &o) {
+        const QSize delta = m_session->leftDocument().image.size() - m_session->comparison().alignedRight.size();
+        o.offset = QPoint(delta.width() / 2, delta.height() / 2);
+    });
+    auto coordinates = [this](bool offset) {
+        const auto &r = m_session->comparison();
+        const qint64 key = r.differenceImage.cacheKey();
+        const QPoint start = offset ? m_session->comparisonOptions().offset : m_selection.topLeft();
+        auto *dialog = new QDialog(this);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setWindowTitle(offset ? tr("Right offset from left") : tr("Go to canvas pixel"));
+        auto *layout = new QFormLayout(dialog);
+        auto *x = new QSpinBox(dialog);
+        auto *y = new QSpinBox(dialog);
+        x->setRange(offset ? -32767 : 0, offset ? 32767 : r.canvasSize.width() - 1);
+        y->setRange(offset ? -32767 : 0, offset ? 32767 : r.canvasSize.height() - 1);
+        x->setValue(start.x()); y->setValue(start.y());
+        layout->addRow(tr("X"), x); layout->addRow(tr("Y"), y);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dialog);
+        layout->addRow(buttons);
+        connect(buttons, &QDialogButtonBox::accepted, dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+        connect(dialog, &QDialog::accepted, this, [this, x, y, key, offset] {
+            if (!m_session || key != m_session->comparison().differenceImage.cacheKey()) return;
+            const QPoint point(x->value(), y->value());
+            if (offset) {
+                auto o = m_session->comparisonOptions();
+                o.offset = point;
+                setOptions(o);
+            } else {
+                setSelection(QRect(point, point));
+                zoomTo(m_selection);
+            }
+        });
+        dialog->open();
+    };
+    action(align, "pictureOffset", tr("Set signed offset…"), [coordinates] { coordinates(true); });
+    modify(align, "pictureReset", tr("Reset alignment"), [](auto &o) {
+        o.offset = {}; o.quarterTurns = 0;
+        o.mirrorX = o.mirrorY = o.matchSize = false;
+    });
+
+    auto *rules = menu->addMenu(tr("Comparison rules"));
+    auto *metrics = new QActionGroup(rules);
+    const QStringList names{tr("Maximum channel difference"), tr("Sum of channel differences"), tr("Grayscale difference (Qt gray)")};
+    for (int i = 0; i < names.size(); ++i) {
+        auto *metric = modify(rules, "pictureMetric", names[i], [i](auto &o) {
+            o.distance = static_cast<Picture::Distance>(i);
+            if (o.distance != Picture::Distance::Sum) o.channelTolerance = qMin(o.channelTolerance, 255);
+        });
+        metric->setData(i);
+        metric->setCheckable(true);
+        metrics->addAction(metric);
+    }
+    connect(rules, &QMenu::aboutToShow, this, [this, metrics] {
+        metrics->actions().at(int(m_session->comparisonOptions().distance))->setChecked(true);
+    });
+    rules->addSeparator();
+    toggle(rules, "pictureOverlap", tr("Compare only overlapping pixels"), &Picture::CompareOptions::overlapOnly);
+    toggle(rules, "pictureTransparent", tr("Ignore pairs with both alpha values zero"), &Picture::CompareOptions::ignoreTransparent);
+    auto *sample = action(rules, "pictureKey", tr("Ignore pairs matching selected left RGB"), [this] {
+        auto o = m_session->comparisonOptions();
+        const auto p = m_selection.topLeft() - m_session->comparison().leftOrigin;
+        if (!m_selection.isValid() || !m_session->leftDocument().image.valid(p)) {
+            m_status->setText(tr("Select a pixel inside the left image first."));
+            return;
+        }
+        o.ignoreColor = QColor::fromRgb(m_session->leftDocument().image.pixel(p));
+        setOptions(o);
+    });
+    modify(rules, "pictureClearKey", tr("Clear RGB exclusion"), [](auto &o) { o.ignoreColor = {}; });
+    rules->addSeparator();
+    auto *inside = modify(rules, "pictureInside", tr("Compare selection only"), [this](auto &o) {
+        o.area = m_selection; o.insideOnly = true;
+    });
+    auto *outside = modify(rules, "pictureExclude", tr("Exclude selection"), [this](auto &o) {
+        o.area = m_selection; o.insideOnly = false;
+    });
+    modify(rules, "pictureClearScope", tr("Clear rectangle rule"), [](auto &o) { o.area = {}; });
+
+    auto *display = menu->addMenu(tr("Display"));
+    auto *grid = action(display, "pictureGrid", tr("Pixel grid at 600% or above"), [this](bool enabled) {
+        for (auto *canvas : {m_leftCanvas, m_rightCanvas, m_compositeCanvas}) canvas->setGrid(enabled);
+    });
+    grid->setCheckable(true);
+    auto *linked = action(display, "pictureLinked", tr("Link scrolling"), [this](bool enabled) {
+        m_linked = enabled;
+        if (enabled) setZoomFactor(zoomFactor());
+    });
+    linked->setCheckable(true);
+    linked->setChecked(true);
+    action(display, "pictureFitWidth", tr("Fit width"), [this] {
+        const int w = m_stack->currentIndex() == 0
+            ? qMin(m_leftScroll->viewport()->width(), m_rightScroll->viewport()->width())
+            : m_compositeScroll->viewport()->width();
+        setZoomFactor(std::floor(w * 1000.0 / m_session->comparison().canvasSize.width()) / 1000.0);
+    });
+    auto *background = display->addMenu(tr("Transparency background"));
+    auto *backgrounds = new QActionGroup(background);
+    auto color = [this, action, background, backgrounds](const QString &name, QColor value) {
+        auto *item = action(background, "pictureBackground", name, [this, value] {
+            for (auto *canvas : {m_leftCanvas, m_rightCanvas, m_compositeCanvas}) canvas->setBackground(value);
+        });
+        backgrounds->addAction(item);
+        item->setCheckable(true);
+        item->setChecked(!value.isValid());
+    };
+    color(tr("Checkerboard"), {}); color(tr("Black"), Qt::black); color(tr("White"), Qt::white);
+    action(display, "pictureInterval", tr("Blink interval…"), [this] {
+        const QPointer<PictureCompareView> guard(this);
+        bool ok;
+        const int ms = QInputDialog::getInt(this, tr("Blink interval"), tr("Milliseconds per image"),
+                                            m_blink->interval(), 250, 10000, 50, &ok);
+        if (guard && ok) m_blink->setInterval(ms);
+    });
+
+    auto *selection = menu->addMenu(tr("Selection"));
+    action(selection, "pictureGoto", tr("Go to pixel…"), [coordinates] { coordinates(false); });
+    auto *zoom = action(selection, "pictureZoomArea", tr("Zoom to selection"), [this] { zoomTo(m_selection); });
+    auto copy = [this](bool right) {
+        const auto &r = m_session->comparison();
+        const auto &source = right ? r.alignedRight : m_session->leftDocument().image;
+        const auto rect = m_selection.translated(-(right ? r.rightOrigin : r.leftOrigin)).intersected(source.rect());
+        if (rect.isEmpty()) { m_status->setText(tr("Selection misses this image.")); return; }
+        const QImage crop = source.copy(rect);
+        if (crop.isNull()) { m_status->setText(tr("Insufficient memory to copy selection.")); return; }
+        QApplication::clipboard()->setImage(crop);
+    };
+    auto *left = action(selection, "pictureCopyLeft", tr("Copy left crop"), [copy] { copy(false); });
+    auto *right = action(selection, "pictureCopyRight", tr("Copy aligned right crop"), [copy] { copy(true); });
+    auto *clear = action(selection, "pictureClearSelection", tr("Clear selection"), [this] { setSelection({}); });
+    connect(menu, &QMenu::aboutToShow, this, [=] {
+        for (auto *item : {sample, inside, outside, zoom, left, right, clear}) item->setEnabled(m_selection.isValid());
+    });
+
+    auto *regions = menu->addMenu(tr("Region list"));
+    auto *orders = new QActionGroup(regions);
+    const QStringList sorts{tr("Top to bottom"), tr("Largest first"), tr("Strongest first")};
+    for (int i = 0; i < sorts.size(); ++i) {
+        auto *item = action(regions, "pictureOrder", sorts[i], [this, i] { m_sort = i; rebuildRegions(); });
+        item->setData(i);
+        item->setCheckable(true);
+        orders->addAction(item);
+        item->setChecked(i == 0);
+    }
+    action(regions, "pictureMinimum", tr("Minimum pixels in list…"), [this] {
+        const QPointer<PictureCompareView> guard(this);
+        bool ok;
+        const int n = QInputDialog::getInt(this, tr("Region list filter"), tr("Minimum pixels (1 shows all)"),
+                                           m_minimumPixels, 1, 8388608, 1, &ok);
+        if (!guard || !ok || !m_session) return;
+        m_minimumPixels = n;
+        rebuildRegions();
+        m_status->setText(tr("Showing %1 indexed regions of at least %2 pixels. Statistics are unchanged.")
+                          .arg(m_visibleRegions.size()).arg(n));
+    });
+    action(menu, "pictureDetails", tr("Metadata and channel statistics…"), [this] { showDetails(); });
+    auto *output = menu->addMenu(tr("Export to a new file"));
+    auto save = [this, action, output](const QString &title, Report format, const QString &suffix) {
+        auto *item = action(output, "pictureExport", title, [this, format, suffix] {
+            const qint64 key = m_session->comparison().differenceImage.cacheKey();
+            const int region = m_session->currentDifference();
+            const QPointer<PictureCompareView> guard(this);
+            const QString path = QFileDialog::getSaveFileName(this, tr("Choose a new file"), "comparison." + suffix,
+                                                               tr("Report (*.%1)").arg(suffix));
+            if (!guard || path.isEmpty() || !m_session) return;
+            if (key != m_session->comparison().differenceImage.cacheKey() || region != m_session->currentDifference()) {
+                m_status->setText(tr("Comparison changed. Please export again."));
+                return;
+            }
+            QString error;
+            if (exportReport(path, format, &error)) m_status->setText(tr("Exported %1").arg(path));
+            else m_status->setText(error);
+        });
+        item->setData(int(format));
+        if (format == Report::RegionPng) m_exportRegion = item;
+    };
+    save(tr("Difference PNG"), Report::DifferencePng, "png");
+    save(tr("Current region PNG"), Report::RegionPng, "png");
+    save(tr("HTML with previews"), Report::Html, "html");
+    save(tr("JSON region data"), Report::Json, "json");
+}
+
+void PictureCompareView::showDetails()
+{
+    const auto &a = m_session->leftDocument();
+    const auto &b = m_session->rightDocument();
+    auto *dialog = new QDialog(this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowTitle(tr("Image details • Snapshot"));
+    auto *layout = new QVBoxLayout(dialog);
+    auto *changed = new QCheckBox(tr("Show differing properties only"), dialog);
+    layout->addWidget(changed);
+    auto *table = new QTableWidget(0, 3, dialog);
+    table->setObjectName("pictureMetadata");
+    table->setHorizontalHeaderLabels({tr("Property"), tr("Left"), tr("Right")});
+    table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->verticalHeader()->hide();
+    auto row = [table](const QString &name, const QString &left, const QString &right) {
+        int index = table->rowCount();
+        table->insertRow(index);
+        auto *field = new QTableWidgetItem(name);
+        field->setData(Qt::UserRole, left != right || left.isNull() != right.isNull());
+        table->setItem(index, 0, field);
+        table->setItem(index, 1, new QTableWidgetItem(left.isNull() ? tr("(missing)") : left));
+        table->setItem(index, 2, new QTableWidgetItem(right.isNull() ? tr("(missing)") : right));
+    };
+    row(tr("File"), a.path, b.path);
+    row(tr("Format"), QString::fromLatin1(a.format), QString::fromLatin1(b.format));
+    row(tr("Width"), QString::number(a.image.width()), QString::number(b.image.width()));
+    row(tr("Height"), QString::number(a.image.height()), QString::number(b.image.height()));
+    row(tr("Decoded bit depth"), QString::number(a.sourceDepth), QString::number(b.sourceDepth));
+    row(tr("Alpha"), a.hasAlpha ? tr("Yes") : tr("No"), b.hasAlpha ? tr("Yes") : tr("No"));
+    row(tr("Horizontal DPI"), QString::number(a.horizontalDpi), QString::number(b.horizontalDpi));
+    row(tr("Vertical DPI"), QString::number(a.verticalDpi), QString::number(b.verticalDpi));
+    row(tr("Color space"), a.colorSpace, b.colorSpace);
+    auto keys = a.text;
+    for (auto it = b.text.cbegin(); it != b.text.cend(); ++it) keys.insert(it.key(), it.value());
+    for (auto it = keys.cbegin(); it != keys.cend(); ++it)
+        row(tr("Text • %1").arg(it.key()), a.text.value(it.key()), b.text.value(it.key()));
+    connect(changed, &QCheckBox::toggled, table, [table](bool checked) {
+        for (int i = 0; i < table->rowCount(); ++i)
+            table->setRowHidden(i, checked && !table->item(i, 0)->data(Qt::UserRole).toBool());
+    });
+    layout->addWidget(table);
+    const auto &r = m_session->comparison();
+    QString summary = tr("Raw absolute error over %1 in-scope pairs before tolerance and alpha rules (mean / peak)").arg(r.pairedPixels());
+    if (r.pairedPixels()) {
+        QStringList channels;
+        for (int c = 0; c < 4; ++c)
+            channels << tr("%1 %2 / %3").arg(QStringLiteral("RGBA").at(c))
+                .arg(double(r.channelTotals[c]) / r.pairedPixels(), 0, 'f', 3).arg(r.channelPeaks[c]);
+        summary += "\n" + channels.join("     ");
+    }
+    auto *stats = new QLabel(summary, dialog);
+    stats->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    stats->setWordWrap(true);
+    layout->addWidget(stats);
+    layout->addWidget(new QLabel(tr("Decoded 8-bit RGBA. EXIF orientation and color profiles are not applied."), dialog));
+    dialog->resize(750, 460);
+    dialog->show();
+}
+
+bool PictureCompareView::exportReport(const QString &path, Report format, QString *error) const
+{
+    auto fail = [error](const QString &message) {
+        if (error) *error = message;
+        return false;
+    };
+    if (!m_session || m_session->comparison().differenceImage.isNull()) return fail(tr("Open images before exporting."));
+    const auto target = QFileInfo(path).absoluteFilePath();
+    for (const auto &source : {m_session->leftPath(), m_session->rightPath()})
+        if (!target.compare(QFileInfo(source).absoluteFilePath(), Qt::CaseInsensitive))
+            return fail(tr("The report cannot replace a source image."));
+    const auto &r = m_session->comparison();
+    const auto &a = m_session->leftDocument();
+    const auto &b = m_session->rightDocument();
+    auto png = [](const QImage &image) {
+        QBuffer buffer;
+        buffer.open(QIODevice::WriteOnly);
+        if (!image.save(&buffer, "PNG")) return QByteArray();
+        return buffer.data();
+    };
+    QByteArray payload;
+    if (format == Report::DifferencePng) payload = png(r.differenceImage);
+    else if (format == Report::RegionPng) {
+        const int id = m_session->currentDifference();
+        if (!m_visibleRegions.contains(id)) return fail(tr("There is no visible current region."));
+        payload = png(r.differenceImage.copy(r.regions.at(id).bounds));
+    } else if (format == Report::Json) {
+        QJsonArray regions;
+        for (int i = 0; i < r.regions.size(); ++i) {
+            const auto &region = r.regions.at(i);
+            const QRect rect = region.bounds;
+            regions.append(QJsonObject{{"id", i + 1}, {"x", rect.x()}, {"y", rect.y()},
+                {"width", rect.width()}, {"height", rect.height()},
+                {"pixels", region.pixelCount}, {"peak", region.maximumChannelDifference}});
+        }
+        const auto options = m_session->comparisonOptions();
+        const QJsonObject root{{"left", a.path}, {"right", b.path}, {"rules", m_session->rulesSummary()},
+            {"canvasWidth", r.canvasSize.width()}, {"canvasHeight", r.canvasSize.height()},
+            {"connectivity", options.connectivity == Picture::Connectivity::Four ? 4 : 8},
+            {"totalPixels", r.totalPixels}, {"differentPixels", r.differentPixels}, {"excludedPixels", r.excludedPixels},
+            {"leftOnlyPixels", r.leftOnlyPixels}, {"rightOnlyPixels", r.rightOnlyPixels},
+            {"regionCount", r.regionCount}, {"regionsTruncated", r.regionsTruncated}, {"regions", regions}};
+        payload = QJsonDocument(root).toJson();
+    } else if (format == Report::Html) {
+        QString html = QStringLiteral("<!doctype html><meta charset=utf-8><title>Picture comparison</title>"
+            "<style>body{font:16px sans-serif;max-width:900px;margin:auto}img{max-width:100%}"
+            "p{overflow-wrap:anywhere}</style><h1>Picture comparison</h1><p>");
+        html += m_session->statusText().toHtmlEscaped() + "</p>";
+        auto preview = [&](const QString &title, const QImage &image) {
+            // 预览只写像素，避免在 HTML 中附带图片的原始文本块。
+            const QSize bounds(720, 480);
+            QImage small = image.width() > bounds.width() || image.height() > bounds.height()
+                ? image.scaled(bounds, Qt::KeepAspectRatio, Qt::SmoothTransformation) : image;
+            if (small.isNull()) return false;
+            const QImage pixels(small.constBits(), small.width(), small.height(), small.bytesPerLine(), small.format());
+            const QByteArray bytes = png(pixels);
+            if (bytes.isEmpty()) return false;
+            html += "<h2>" + title.toHtmlEscaped() + "</h2><img alt='Preview' src='data:image/png;base64,"
+                + QString::fromLatin1(bytes.toBase64()) + "'>";
+            return true;
+        };
+        if (!preview(tr("Left original"), a.image) || !preview(tr("Right original"), b.image)
+            || !preview(tr("Aligned difference"), r.differenceImage)) return fail(tr("Cannot encode report previews."));
+        html += "<p>" + a.path.toHtmlEscaped() + " &mdash; " + metadata(a).toHtmlEscaped() + "</p>";
+        html += "<p>" + b.path.toHtmlEscaped() + " &mdash; " + metadata(b).toHtmlEscaped() + "</p>";
+        payload = html.toUtf8();
+    }
+    if (payload.isEmpty()) return fail(tr("Failed to encode the image report."));
+    // 独占创建，避免覆盖原图、硬链接、旧报告或在选择路径后新出现的文件。
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly)) return fail(tr("Choose a new file. %1").arg(file.errorString()));
+    if (file.write(payload) != payload.size() || !file.flush()) {
+        const auto reason = file.errorString();
+        file.remove();
+        return fail(reason);
+    }
+    if (error) error->clear();
+    return true;
 }
 
 } // namespace LqCompare

@@ -6,6 +6,7 @@
 #include <QImageReader>
 #include <QObject>
 #include <QtEndian>
+#include <QTransform>
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -242,6 +243,7 @@ bool load(const QString &path, Document *document, QString *error, const Limits 
     if (reader.jumpToNextImage())
         return reject(error, QObject::tr("Multi-frame image %1 is not supported by this view. No first-frame-only comparison was made.").arg(path));
     next.originalSize = decoded.size();
+    for (const auto &key : decoded.textKeys()) next.text.insert(key, decoded.text(key));
     next.sourceDepth = decoded.depth();
     next.hasAlpha = decoded.hasAlphaChannel();
     next.horizontalDpi = decoded.dotsPerMeterX() * 0.0254;
@@ -267,8 +269,12 @@ bool compare(const QImage &left, const QImage &right, Result *result, QString *e
     if (!result) return reject(error, QObject::tr("No comparison output was supplied."));
     if (left.isNull() || right.isNull())
         return reject(error, QObject::tr("Two decoded images are required for comparison."));
-    if (options.channelTolerance < 0 || options.channelTolerance > 255)
-        return reject(error, QObject::tr("Channel tolerance must be between 0 and 255."));
+    if (options.distance != Distance::Maximum && options.distance != Distance::Sum
+        && options.distance != Distance::Luma)
+        return reject(error, QObject::tr("Unknown distance calculation."));
+    const int maximum = options.distance == Distance::Sum ? 1020 : 255;
+    if (options.channelTolerance < 0 || options.channelTolerance > maximum)
+        return reject(error, QObject::tr("Tolerance must be between 0 and %1.").arg(maximum));
     if (options.alphaMode != AlphaMode::Include && options.alphaMode != AlphaMode::Ignore
         && options.alphaMode != AlphaMode::Only)
         return reject(error, QObject::tr("Unknown alpha comparison mode."));
@@ -276,39 +282,73 @@ bool compare(const QImage &left, const QImage &right, Result *result, QString *e
         return reject(error, QObject::tr("Unknown region connectivity mode."));
     if (limits.maximumRegions < 0 || limits.maximumRegions > 65536)
         return reject(error, QObject::tr("The navigation index limit must be between 0 and 65536 regions."));
-    const QSize canvas(qMax(left.width(), right.width()), qMax(left.height(), right.height()));
+    if (options.quarterTurns < 0 || options.quarterTurns > 3
+        || qAbs(qint64(options.offset.x())) > limits.maximumDimension
+        || qAbs(qint64(options.offset.y())) > limits.maximumDimension)
+        return reject(error, QObject::tr("Invalid rotation or image offset."));
+    if (!validateSize(left.size(), limits, error) || !validateSize(right.size(), limits, error)) return false;
+    const QSize oriented = options.quarterTurns % 2 ? right.size().transposed() : right.size();
+    const QRect leftRect(QPoint(), left.size());
+    const QRect rightRect(options.offset, options.matchSize ? left.size() : oriented);
+    const QRect extent = leftRect.united(rightRect);
+    const QSize canvas = extent.size();
     if (!validateSize(canvas, limits, error)) return false;
     // Keeping caller-owned images shared is important for view refreshes.
     const QImage a = left.convertToFormat(QImage::Format_ARGB32);
-    const QImage b = right.convertToFormat(QImage::Format_ARGB32);
+    QImage b = right.convertToFormat(QImage::Format_ARGB32);
+    // 始终从原图重新变换，避免反复切换规则时累积缩放损失。
+    if (options.quarterTurns) b = b.transformed(QTransform().rotate(options.quarterTurns * 90));
+    if (options.mirrorX || options.mirrorY) b = b.mirrored(options.mirrorX, options.mirrorY);
+    if (options.matchSize) b = b.scaled(a.size(), Qt::IgnoreAspectRatio, Qt::FastTransformation);
     if (a.isNull() || b.isNull()) return reject(error, QObject::tr("Insufficient memory for the comparison."));
     Result next;
     next.canvasSize = canvas;
-    const qint64 overlap = qint64(qMin(a.width(), b.width())) * qMin(a.height(), b.height());
-    next.leftOnlyPixels = qint64(a.width()) * a.height() - overlap;
-    next.rightOnlyPixels = qint64(b.width()) * b.height() - overlap;
-    next.totalPixels = qint64(a.width()) * a.height() + qint64(b.width()) * b.height() - overlap;
+    next.alignedRight = b;
+    next.leftOrigin = -extent.topLeft();
+    next.rightOrigin = next.leftOrigin + options.offset;
     next.differenceImage = QImage(canvas, QImage::Format_ARGB32);
     if (next.differenceImage.isNull()) return reject(error, QObject::tr("Insufficient memory for the difference image."));
     int minX = canvas.width(), minY = canvas.height(), maxX = -1, maxY = -1;
     for (int y = 0; y < canvas.height(); ++y) {
-        const QRgb *rowA = y < a.height() ? reinterpret_cast<const QRgb *>(a.constScanLine(y)) : nullptr;
-        const QRgb *rowB = y < b.height() ? reinterpret_cast<const QRgb *>(b.constScanLine(y)) : nullptr;
+        const int ay = y - next.leftOrigin.y(), by = y - next.rightOrigin.y();
+        const QRgb *rowA = ay >= 0 && ay < a.height() ? reinterpret_cast<const QRgb *>(a.constScanLine(ay)) : nullptr;
+        const QRgb *rowB = by >= 0 && by < b.height() ? reinterpret_cast<const QRgb *>(b.constScanLine(by)) : nullptr;
         QRgb *out = reinterpret_cast<QRgb *>(next.differenceImage.scanLine(y));
         for (int x = 0; x < canvas.width(); ++x) {
-            const bool hasA = rowA && x < a.width(), hasB = rowB && x < b.width();
+            const int ax = x - next.leftOrigin.x(), bx = x - next.rightOrigin.x();
+            const bool hasA = rowA && ax >= 0 && ax < a.width(), hasB = rowB && bx >= 0 && bx < b.width();
+            out[x] = 0;
+            if (!hasA && !hasB) continue;
+            const QRgb pa = hasA ? rowA[ax] : 0, pb = hasB ? rowB[bx] : 0;
+            if ((options.overlapOnly && (!hasA || !hasB))
+                || (options.area.isValid() && options.area.contains(x, y) != options.insideOnly)
+                || (hasA && hasB && options.ignoreTransparent && !qAlpha(pa) && !qAlpha(pb))
+                || (hasA && hasB && options.ignoreColor.isValid()
+                    && ((pa | 0xff000000U) == options.ignoreColor.rgb() || (pb | 0xff000000U) == options.ignoreColor.rgb()))) {
+                ++next.excludedPixels;
+                continue;
+            }
+            ++next.totalPixels;
             bool different = false;
-            if (!hasA && !hasB) out[x] = qRgba(0, 0, 0, 0);
-            else if (!hasA || !hasB) {
+            if (!hasA || !hasB) {
+                if (hasA) ++next.leftOnlyPixels;
+                else ++next.rightOnlyPixels;
                 out[x] = hasA ? qRgb(255, 160, 0) : qRgb(0, 200, 255);
                 different = true;
             } else {
-                const QRgb pa = rowA[x], pb = rowB[x];
-                const int dr = options.alphaMode == AlphaMode::Only ? 0 : std::abs(qRed(pa) - qRed(pb));
-                const int dg = options.alphaMode == AlphaMode::Only ? 0 : std::abs(qGreen(pa) - qGreen(pb));
-                const int db = options.alphaMode == AlphaMode::Only ? 0 : std::abs(qBlue(pa) - qBlue(pb));
-                const int da = options.alphaMode == AlphaMode::Ignore ? 0 : std::abs(qAlpha(pa) - qAlpha(pb));
-                different = qMax(qMax(dr, dg), qMax(db, da)) > options.channelTolerance;
+                const int delta[] = {std::abs(qRed(pa) - qRed(pb)), std::abs(qGreen(pa) - qGreen(pb)),
+                                     std::abs(qBlue(pa) - qBlue(pb)), std::abs(qAlpha(pa) - qAlpha(pb))};
+                for (int c = 0; c < 4; ++c) {
+                    next.channelTotals[c] += delta[c];
+                    next.channelPeaks[c] = qMax(next.channelPeaks[c], delta[c]);
+                }
+                int dr = delta[0], dg = delta[1], db = delta[2];
+                if (options.alphaMode == AlphaMode::Only) dr = dg = db = 0;
+                else if (options.distance == Distance::Luma) dr = dg = db = std::abs(qGray(pa) - qGray(pb));
+                const int da = options.alphaMode == AlphaMode::Ignore ? 0 : delta[3];
+                const int distance = options.distance == Distance::Sum ? dr + dg + db + da
+                    : qMax(qMax(dr, dg), qMax(db, da));
+                different = distance > options.channelTolerance;
                 out[x] = different ? qRgb(qMax(dr, da), dg, qMax(db, da)) : qRgb(0, 0, 0);
             }
             if (different) {

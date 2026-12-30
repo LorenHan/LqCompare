@@ -1,7 +1,9 @@
 #ifndef LQCOMPARE_PICTUREDIFF_H
 #define LQCOMPARE_PICTUREDIFF_H
 
+#include <QColor>
 #include <QImage>
+#include <QMap>
 #include <QRect>
 #include <QString>
 #include <QVector>
@@ -23,14 +25,25 @@ struct Limits {
 
 enum class AlphaMode { Include, Ignore, Only };
 enum class Connectivity { Four, Eight };
+enum class Distance { Maximum, Sum, Luma };
 
 struct CompareOptions {
-    // A pixel differs iff at least one selected channel exceeds this threshold.
-    // The comparison uses decoded, straight 8-bit RGBA, including hidden RGB in
-    // fully transparent pixels. No color-profile or EXIF transform is applied.
+    // 默认按各通道最大差值判断，包含透明像素隐藏的 RGB。阈值只对有对应像素的区域生效。
     int channelTolerance = 0;
     AlphaMode alphaMode = AlphaMode::Include;
     Connectivity connectivity = Connectivity::Four;
+    Distance distance = Distance::Maximum;
+    bool ignoreTransparent = false;
+    QColor ignoreColor;
+    bool overlapOnly = false;
+    // 区域规则使用对齐后画布的坐标，空矩形表示不限制。
+    QRect area;
+    bool insideOnly = false;
+    int quarterTurns = 0;
+    bool mirrorX = false;
+    bool mirrorY = false;
+    bool matchSize = false;
+    QPoint offset;
 };
 
 struct Document {
@@ -43,6 +56,7 @@ struct Document {
     double horizontalDpi = 0;
     double verticalDpi = 0;
     QString colorSpace;
+    QMap<QString, QString> text;
 };
 
 struct Region {
@@ -55,7 +69,13 @@ struct Region {
 
 struct Result {
     QSize canvasSize;
-    qint64 totalPixels = 0; // union of the two extents; excludes missing on both
+    QPoint leftOrigin;
+    QPoint rightOrigin;
+    QImage alignedRight;
+    qint64 excludedPixels = 0;
+    qint64 channelTotals[4] = {};
+    int channelPeaks[4] = {};
+    qint64 totalPixels = 0; // 排除掩码后的并集，双方都缺失的位置不参与统计。
     qint64 differentPixels = 0;
     qint64 leftOnlyPixels = 0;
     qint64 rightOnlyPixels = 0;
@@ -69,6 +89,7 @@ struct Result {
     qint64 regionCount = 0;
     bool regionsTruncated = false;
     double differencePercent() const;
+    qint64 pairedPixels() const { return totalPixels - leftOnlyPixels - rightOnlyPixels; }
 };
 
 bool load(const QString &path, Document *document, QString *error = nullptr,

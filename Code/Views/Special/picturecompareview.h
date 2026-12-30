@@ -3,6 +3,7 @@
 
 #include <QWidget>
 #include <QPointer>
+#include "picturediff.h"
 
 class QComboBox;
 class QCheckBox;
@@ -15,6 +16,9 @@ class QScrollArea;
 class QSlider;
 class QSpinBox;
 class QStackedWidget;
+class QMenu;
+class QTimer;
+class QToolButton;
 
 namespace LqCompare {
 class PictureCompareSession;
@@ -25,6 +29,8 @@ class PictureCompareView : public QWidget {
 public:
     explicit PictureCompareView(PictureCompareSession *session, QWidget *parent = nullptr);
     double zoomFactor() const;
+    enum class Report { DifferencePng, RegionPng, Html, Json };
+    bool exportReport(const QString &path, Report format, QString *error = nullptr) const;
 public slots:
     void setZoomFactor(double zoom);
     void fitToWindow();
@@ -36,6 +42,14 @@ private:
     void updateOptions();
     void updateNavigation(int index);
     void zoomAt(QScrollArea *source, double zoom, const QPointF &canvasPoint);
+    void buildTools(QToolButton *button);
+    void setOptions(const Picture::CompareOptions &options);
+    void rebuildRegions();
+    void inspect(QPoint point);
+    void setSelection(const QRect &selection);
+    void zoomTo(const QRect &area);
+    void updateMode();
+    void showDetails();
     QPointer<PictureCompareSession> m_session;
     QString m_appliedPaths[2];
     QLineEdit *m_leftPath;
@@ -48,6 +62,7 @@ private:
     QComboBox *m_alpha;
     QComboBox *m_connectivity;
     QComboBox *m_regions;
+    QAction *m_exportRegion = nullptr;
     QCheckBox *m_regionBoxes;
     QPushButton *m_firstRegion;
     QPushButton *m_previousRegion;
@@ -63,6 +78,14 @@ private:
     PictureCanvas *m_leftCanvas;
     PictureCanvas *m_rightCanvas;
     PictureCanvas *m_compositeCanvas;
+    QLabel *m_inspector;
+    QToolButton *m_tools;
+    QTimer *m_blink;
+    QVector<int> m_visibleRegions;
+    int m_sort = 0;
+    int m_minimumPixels = 1;
+    QRect m_selection;
+    bool m_linked = true;
     bool m_syncing = false;
 };
 }

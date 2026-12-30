@@ -19,6 +19,8 @@ public:
     Picture::CompareOptions comparisonOptions() const { return m_options; }
     bool setPaths(const QString &left, const QString &right, QString *error = nullptr);
     bool setComparisonOptions(const Picture::CompareOptions &options, QString *error = nullptr);
+    bool swapSides(QString *error = nullptr);
+    QString rulesSummary() const;
     int currentDifference() const { return m_currentDifference; }
     void selectDifference(int index);
 
@@ -43,6 +45,7 @@ protected:
 
 private:
     bool loadPair(const QString &left, const QString &right, QString *error);
+    void storeOptions();
     void updateTitle();
     void updateStatus();
     QString m_leftPath;
