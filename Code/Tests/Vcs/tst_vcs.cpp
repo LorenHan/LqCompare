@@ -13,6 +13,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QThread>
+#include <algorithm>
 #include <cstdio>
 #include <functional>
 #include <thread>
@@ -274,6 +275,8 @@ private slots:
     void stagedDeletionRetainsPhysicalWorkingFile();
     void conflictsExposeCorrectStages();
     void logPagingFiltersReferencesAndBlame();
+    void logAuthorFilterMatchesDisplayedRawIdentity_data();
+    void logAuthorFilterMatchesDisplayedRawIdentity();
     void queriesDoNotChangeRepository();
     void invalidPathsAndBinaryContent();
     void workingTreeDoesNotFollowExternalSymlinks();
@@ -875,6 +878,153 @@ void VcsTests::logPagingFiltersReferencesAndBlame()
     VERIFY_RESULT(graph);
     QCOMPARE(graph.value.size(), 3);
     QCOMPARE(graph.value.first().parents, QStringList{second});
+}
+
+void VcsTests::logAuthorFilterMatchesDisplayedRawIdentity_data()
+{
+    QTest::addColumn<bool>("mailmapEnabled");
+    QTest::newRow("mailmap-enabled") << true;
+    QTest::newRow("mailmap-disabled-control") << false;
+}
+
+void VcsTests::logAuthorFilterMatchesDisplayedRawIdentity()
+{
+    QFETCH(bool, mailmapEnabled);
+    QVERIFY2(!QStandardPaths::findExecutable("git").isEmpty(), "Real Git required for mailmap fixture");
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    GitFixture fixture(temporary.path());
+    VERIFY_FIXTURE(fixture.init());
+    const QString path = QStringLiteral("scope/report.txt");
+    const QString outside = QStringLiteral("outside.txt");
+    const QString oldName = QStringLiteral("Old Engineer");
+    const QString oldEmail = QStringLiteral("old@example.invalid");
+    const QString newName = QStringLiteral("New Engineer");
+    const QString newEmail = QStringLiteral("new@example.invalid");
+    const QString otherName = QStringLiteral("Unmapped Engineer");
+    const QString otherEmail = QStringLiteral("unmapped@example.invalid");
+    const QString literal = QStringLiteral("review.[7]");
+    const QByteArray mailmap = "New Engineer <new@example.invalid> Old Engineer <old@example.invalid>\n";
+    const auto makeCommit = [&](const QString &name, const QString &email, const QString &body,
+                                const QString &file, const QByteArray &bytes) -> QString {
+        if (!fixture.write(file, bytes) || !fixture.command({"add", "--", file})
+            || !fixture.command({"commit", "-q", "--author=" + name + " <" + email + ">",
+                                 "-m", "Ordinary summary", "-m", body})) return {};
+        const QByteArray head = fixture.run({"rev-parse", "HEAD"});
+        return fixture.success ? QString::fromLatin1(head).trimmed() : QString();
+    };
+    const QString seed = makeCommit("Seed Author", "seed@example.invalid", "Baseline", path, "base bytes\n");
+    VERIFY_FIXTURE(!seed.isEmpty());
+    const QString a = makeCommit(oldName, oldEmail, "Body " + literal, path, "alias A\n");
+    VERIFY_FIXTURE(!a.isEmpty());
+    const QString b = makeCommit(oldName, oldEmail, "Body " + literal, path, "alias B\n");
+    VERIFY_FIXTURE(!b.isEmpty());
+    VERIFY_FIXTURE(!makeCommit(oldName, oldEmail, "Body reviewX7", path, "wrong body\n").isEmpty());
+    VERIFY_FIXTURE(!makeCommit(oldName, oldEmail, "Body " + literal, outside, "outside scope\n").isEmpty());
+    const QString unmapped = makeCommit(otherName, otherEmail, "Body " + literal, path, "unmapped bytes\n");
+    VERIFY_FIXTURE(!unmapped.isEmpty());
+    VERIFY_FIXTURE(fixture.write(".mailmap", mailmap));
+    VERIFY_FIXTURE(fixture.command({"config", "mailmap.file", temporary.filePath(".mailmap")}));
+    VERIFY_FIXTURE(fixture.command({"config", "log.mailmap", mailmapEnabled ? "true" : "false"}));
+
+    // Prove this real Git runtime reads our synthetic mailmap, and the
+    // explicit raw/mapped reference queries differ before product testing.
+    const QByteArray mapped = fixture.run({"check-mailmap", oldName + " <" + oldEmail + ">"});
+    VERIFY_FIXTURE(fixture.success);
+    QCOMPARE(mapped.trimmed(), (newName + " <" + newEmail + ">").toUtf8());
+    const QByteArray expectedHashes = (b + '\n' + a).toLatin1();
+    const auto cliQuery = [&](const QString &mailmapOption, const QString &author) {
+        QStringList args{"log", "--fixed-strings", "--format=%H"};
+        if (!mailmapOption.isEmpty()) args << mailmapOption;
+        args << "--author=" + author << "--grep=" + literal << unmapped << "--" << "scope";
+        return fixture.run(args).trimmed();
+    };
+    const QByteArray rawCli = cliQuery("--no-mailmap", oldName);
+    VERIFY_FIXTURE(fixture.success);
+    QCOMPARE(rawCli, expectedHashes);
+    const QByteArray mappedCli = cliQuery("--use-mailmap", newName);
+    VERIFY_FIXTURE(fixture.success);
+    QCOMPARE(mappedCli, expectedHashes);
+    const QByteArray replacedCli = cliQuery("--use-mailmap", oldName);
+    VERIFY_FIXTURE(fixture.success);
+    QVERIFY(replacedCli.isEmpty());
+    const QByteArray configCli = cliQuery(QString(), oldName);
+    VERIFY_FIXTURE(fixture.success);
+    QCOMPARE(configCli, mailmapEnabled ? QByteArray() : expectedHashes);
+    const QByteArray head = fixture.run({"rev-parse", "HEAD"});
+    VERIFY_FIXTURE(fixture.success);
+    const QByteArray index = fixture.run({"ls-files", "--stage", "-z"});
+    VERIFY_FIXTURE(fixture.success);
+    const QByteArray status = fixture.run({"status", "--porcelain=v1", "-z"});
+    VERIFY_FIXTURE(fixture.success);
+    const QByteArray indexBytes = readBytes(temporary.filePath(".git/index"));
+    const QByteArray configBytes = readBytes(temporary.filePath(".git/config"));
+    QVERIFY(!indexBytes.isEmpty() && !configBytes.isEmpty());
+
+    GitBackend backend;
+    const auto repo = backend.detectRepo(fixture.root);
+    VERIFY_RESULT(repo);
+    LogQuery query;
+    query.revision = unmapped;
+    query.path = "scope";
+    const auto unfiltered = backend.log(repo.value, query);
+    VERIFY_RESULT(unfiltered);
+    QCOMPARE(unfiltered.value.size(), 5);
+    auto displayed = std::find_if(unfiltered.value.cbegin(), unfiltered.value.cend(),
+        [&](const Commit &commit) { return commit.id == b; });
+    QVERIFY(displayed != unfiltered.value.cend());
+    QCOMPARE(displayed->author, oldName);
+    QCOMPARE(displayed->email, oldEmail);
+    QCOMPARE(displayed->subject, QString("Ordinary summary"));
+    QVERIFY(displayed->message.contains(literal));
+
+    // Searching exactly what the log displays must find the same original
+    // commit, whether repository mailmap canonicalization is on or off.
+    query.message = literal;
+    query.limit = 1;
+    for (const QString &author : {displayed->author, displayed->email}) {
+        query.author = author;
+        for (int skip = 0; skip <= 2; ++skip) {
+            query.skip = skip;
+            const auto page = backend.log(repo.value, query);
+            VERIFY_RESULT(page);
+            QCOMPARE(page.value.size(), skip < 2 ? 1 : 0);
+            if (skip < 2) {
+                const Commit &commit = page.value.first();
+                QCOMPARE(commit.id, skip == 0 ? b : a);
+                QCOMPARE(commit.author, displayed->author);
+                QCOMPARE(commit.email, displayed->email);
+                QVERIFY(commit.message.contains(literal));
+            }
+        }
+    }
+    query.limit = 100;
+    query.skip = 0;
+    for (const QString &author : {newName, newEmail, oldName.toUpper()}) {
+        query.author = author;
+        const auto missing = backend.log(repo.value, query);
+        VERIFY_RESULT(missing);
+        QVERIFY(missing.value.isEmpty());
+    }
+    query.author = otherEmail;
+    const auto other = backend.log(repo.value, query);
+    VERIFY_RESULT(other);
+    QCOMPARE(other.value.size(), 1);
+    QCOMPARE(other.value.first().id, unmapped);
+    QCOMPARE(other.value.first().author, otherName);
+    QCOMPARE(other.value.first().email, otherEmail);
+
+    QCOMPARE(readBytes(temporary.filePath(path)), QByteArray("unmapped bytes\n"));
+    QCOMPARE(readBytes(temporary.filePath(outside)), QByteArray("outside scope\n"));
+    QCOMPARE(readBytes(temporary.filePath(".mailmap")), mailmap);
+    QCOMPARE(readBytes(temporary.filePath(".git/config")), configBytes);
+    QCOMPARE(readBytes(temporary.filePath(".git/index")), indexBytes);
+    QCOMPARE(fixture.run({"rev-parse", "HEAD"}), head);
+    VERIFY_FIXTURE(fixture.success);
+    QCOMPARE(fixture.run({"ls-files", "--stage", "-z"}), index);
+    VERIFY_FIXTURE(fixture.success);
+    QCOMPARE(fixture.run({"status", "--porcelain=v1", "-z"}), status);
+    VERIFY_FIXTURE(fixture.success);
 }
 
 void VcsTests::queriesDoNotChangeRepository()

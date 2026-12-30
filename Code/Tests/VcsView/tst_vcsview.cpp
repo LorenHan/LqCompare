@@ -1598,6 +1598,219 @@ private slots:
         QCOMPARE(after, statusBefore);
     }
 
+    void historyAuthorFilterMatchesDisplayedRawIdentity_data()
+    {
+        QTest::addColumn<bool>("mailmapEnabled");
+        QTest::addColumn<bool>("byEmail");
+        QTest::newRow("mailmap-enabled-name") << true << false;
+        QTest::newRow("mailmap-enabled-email") << true << true;
+        QTest::newRow("mailmap-disabled-name-control") << false << false;
+        QTest::newRow("mailmap-disabled-email-control") << false << true;
+    }
+
+    void historyAuthorFilterMatchesDisplayedRawIdentity()
+    {
+        QFETCH(bool, mailmapEnabled);
+        QFETCH(bool, byEmail);
+        const QString git = QStandardPaths::findExecutable(QStringLiteral("git"));
+        QVERIFY2(!git.isEmpty(), "Real Git required for mailmap fixture");
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        ViewGitFixture fixture(git, directory.path());
+        QVERIFY2(fixture.init(), qPrintable(fixture.error));
+        QVERIFY(QDir(directory.path()).mkdir("scope"));
+        const QString path = QStringLiteral("scope/report.txt");
+        const QString outside = QStringLiteral("outside.txt");
+        const QString oldName = QStringLiteral("Old Engineer");
+        const QString oldEmail = QStringLiteral("old@example.invalid");
+        const QString newName = QStringLiteral("New Engineer");
+        const QString newEmail = QStringLiteral("new@example.invalid");
+        const QString otherName = QStringLiteral("Unmapped Engineer");
+        const QString otherEmail = QStringLiteral("unmapped@example.invalid");
+        const QString literal = QStringLiteral("review.[7]");
+        const QByteArray mailmap = "New Engineer <new@example.invalid> Old Engineer <old@example.invalid>\n";
+        const auto write = [&](const QString &name, const QByteArray &bytes) {
+            QFile file(directory.filePath(name));
+            return file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(bytes) == bytes.size();
+        };
+        const auto makeCommit = [&](const QString &name, const QString &email, const QString &body,
+                                    const QString &file, const QByteArray &bytes) -> QByteArray {
+            if (!write(file, bytes) || !fixture.command({"add", "--", file})
+                || !fixture.command({"commit", "-q", "--author=" + name + " <" + email + ">",
+                                     "-m", "Ordinary summary", "-m", body})) return {};
+            QByteArray head;
+            if (!fixture.command({"rev-parse", "HEAD"}, &head)) return {};
+            return head.trimmed();
+        };
+        QVERIFY2(!makeCommit("Seed Author", "seed@example.invalid", "Baseline",
+                             path, "base bytes\n").isEmpty(), qPrintable(fixture.error));
+        const QByteArray a = makeCommit(oldName, oldEmail, "Body " + literal, path, "alias A\n");
+        QVERIFY2(!a.isEmpty(), qPrintable(fixture.error));
+        const QByteArray b = makeCommit(oldName, oldEmail, "Body " + literal, path, "alias B\n");
+        QVERIFY2(!b.isEmpty(), qPrintable(fixture.error));
+        QVERIFY2(!makeCommit(oldName, oldEmail, "Body reviewX7", path, "wrong body\n").isEmpty(),
+                 qPrintable(fixture.error));
+        QVERIFY2(!makeCommit(oldName, oldEmail, "Body " + literal, outside, "outside scope\n").isEmpty(),
+                 qPrintable(fixture.error));
+        const QByteArray unmapped = makeCommit(otherName, otherEmail, "Body " + literal, path, "unmapped bytes\n");
+        QVERIFY2(!unmapped.isEmpty(), qPrintable(fixture.error));
+        QVERIFY(write(".mailmap", mailmap));
+        QVERIFY2(fixture.command({"config", "mailmap.file", directory.filePath(".mailmap")}), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"config", "log.mailmap", mailmapEnabled ? "true" : "false"}), qPrintable(fixture.error));
+        QByteArray mapped;
+        QVERIFY2(fixture.command({"check-mailmap", oldName + " <" + oldEmail + ">"}, &mapped), qPrintable(fixture.error));
+        QCOMPARE(mapped.trimmed(), (newName + " <" + newEmail + ">").toUtf8());
+        QByteArray rawCli, mappedCli, configCli;
+        const auto cliQuery = [&](const QString &option, const QString &author, QByteArray *output) {
+            QStringList args{"log", "--fixed-strings", "--format=%H"};
+            if (!option.isEmpty()) args << option;
+            args << "--author=" + author << "--grep=" + literal << QString::fromLatin1(unmapped) << "--" << "scope";
+            return fixture.command(args, output);
+        };
+        QVERIFY2(cliQuery("--no-mailmap", oldName, &rawCli), qPrintable(fixture.error));
+        QCOMPARE(rawCli.trimmed(), b + '\n' + a);
+        QVERIFY2(cliQuery("--use-mailmap", newName, &mappedCli), qPrintable(fixture.error));
+        QCOMPARE(mappedCli.trimmed(), b + '\n' + a);
+        QVERIFY2(cliQuery(QString(), oldName, &configCli), qPrintable(fixture.error));
+        QCOMPARE(configCli.trimmed(), mailmapEnabled ? QByteArray() : b + '\n' + a);
+        QByteArray head, index, statusBefore;
+        QVERIFY2(fixture.command({"rev-parse", "HEAD"}, &head), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"ls-files", "--stage", "-z"}, &index), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"status", "--porcelain=v1", "-z"}, &statusBefore), qPrintable(fixture.error));
+        const QByteArray indexBytes = readFile(directory.filePath(".git/index"));
+        const QByteArray configBytes = readFile(directory.filePath(".git/config"));
+        QVERIFY(!indexBytes.isEmpty() && !configBytes.isEmpty());
+
+        VcsView view(directory.filePath("scope"));
+        view.setMode(VcsView::History);
+        view.resize(1050, 650);
+        view.show();
+        view.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&view));
+        auto *history = view.findChild<QTreeWidget *>("vcsCommits");
+        auto *files = view.findChild<QTreeWidget *>("vcsChanges");
+        auto *details = view.findChild<QPlainTextEdit *>("vcsCommitDetails");
+        auto *compare = view.findChild<QPushButton *>("vcsCompare");
+        auto *more = view.findChild<QPushButton *>("vcsLoadMore");
+        auto *authorEdit = view.findChild<QLineEdit *>("vcsHistoryAuthorFilter");
+        auto *messageEdit = view.findChild<QLineEdit *>("vcsHistoryMessageFilter");
+        auto *apply = view.findChild<QPushButton *>("vcsApplyHistoryFilters");
+        auto *summary = view.findChild<QLabel *>("vcsHistoryFilterStatus");
+        auto *statusLabel = view.findChild<QLabel *>("vcsStatus");
+        QVERIFY(history && files && details && compare && more && authorEdit
+                && messageEdit && apply && summary && statusLabel);
+        QTRY_COMPARE_WITH_TIMEOUT(history->topLevelItemCount(), 5, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        const auto findCommit = [&](const QByteArray &sha) {
+            for (int row = 0; row < history->topLevelItemCount(); ++row)
+                if (history->topLevelItem(row)->toolTip(0) == QString::fromLatin1(sha))
+                    return history->topLevelItem(row);
+            return static_cast<QTreeWidgetItem *>(nullptr);
+        };
+        const auto chooseCommit = [&](QTreeWidgetItem *item) {
+            if (!item) return false;
+            history->scrollToItem(item, QAbstractItemView::EnsureVisible);
+            const QRect rect = history->visualItemRect(item).intersected(history->viewport()->rect());
+            if (rect.isEmpty() || history->itemAt(rect.center()) != item) return false;
+            QTest::mouseClick(history->viewport(), Qt::LeftButton, Qt::NoModifier, rect.center());
+            return history->currentItem() == item && item->isSelected();
+        };
+        auto *original = findCommit(b);
+        QVERIFY(original && chooseCommit(original));
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(files->topLevelItemCount(), 1, 10000);
+        QCOMPARE(original->text(1), oldName);
+        QCOMPARE(original->toolTip(1), oldName + " <" + oldEmail + ">");
+        QVERIFY(details->toPlainText().contains(original->toolTip(1)));
+        QVERIFY(details->toPlainText().contains(literal));
+        QVERIFY(details->toPlainText().contains(QString::fromLatin1(b)));
+        const QString displayedName = original->text(1);
+        const QString displayedEmail = original->toolTip(1).section('<', 1, 1).section('>', 0, 0);
+        QCOMPARE(displayedEmail, oldEmail);
+        const auto edit = [](QLineEdit *field, const QString &text) {
+            QTest::mouseClick(field, Qt::LeftButton);
+            if (!field->hasFocus()) return false;
+            QTest::keySequence(field, QKeySequence::SelectAll);
+            if (text.isEmpty()) QTest::keyClick(field, Qt::Key_Backspace);
+            else QTest::keyClicks(field, text);
+            return field->text() == text;
+        };
+
+        // Exactly the author actually displayed to the user must be a
+        // usable literal author query under either Git configuration.
+        QVERIFY(edit(authorEdit, byEmail ? displayedEmail : displayedName));
+        QVERIFY(edit(messageEdit, literal));
+        QCOMPARE(history->topLevelItemCount(), 5);
+        QVERIFY(history->currentItem() == original && summary->text().contains(QStringLiteral("未应用")));
+        QTest::mouseClick(apply, Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        QCOMPARE(history->topLevelItemCount(), 2);
+        QVERIFY(findCommit(b) && findCommit(a));
+        QCOMPARE(history->topLevelItem(0)->toolTip(0), QString::fromLatin1(b));
+        QCOMPARE(history->topLevelItem(1)->toolTip(0), QString::fromLatin1(a));
+        QVERIFY(chooseCommit(findCommit(b)));
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        QCOMPARE(history->currentItem()->text(1), displayedName);
+        QCOMPARE(history->currentItem()->toolTip(1), displayedName + " <" + displayedEmail + ">");
+        QVERIFY(details->toPlainText().contains(QString::fromLatin1(b)));
+        QVERIFY(details->toPlainText().contains(QString::fromLatin1(a)));
+        QVERIFY(details->toPlainText().contains(literal));
+        QCOMPARE(files->topLevelItemCount(), 1);
+        QCOMPARE(files->topLevelItem(0)->text(2), path);
+        QVERIFY(compare->isEnabled() && !more->isEnabled());
+        QVERIFY(summary->text().contains(QStringLiteral("已加载 2 条")));
+        QVERIFY(!summary->text().contains(QStringLiteral("未应用")));
+        QSignalSpy comparisons(&view, &VcsView::compareRequested);
+        QTest::mouseClick(compare, Qt::LeftButton);
+        QTRY_COMPARE_WITH_TIMEOUT(comparisons.size(), 1, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        const auto snapshot = qvariant_cast<Comparison>(comparisons.first().at(0));
+        QVERIFY(snapshot.lifetime);
+        QCOMPARE(readFile(snapshot.leftPath), QByteArray("alias A\n"));
+        QCOMPARE(readFile(snapshot.rightPath), QByteArray("alias B\n"));
+        QVERIFY(snapshot.leftLabel.contains(QString::fromLatin1(a.left(12))));
+        QVERIFY(snapshot.rightLabel.contains(QString::fromLatin1(b.left(12))));
+
+        // The canonical but undisplayed alias is not a raw identity match;
+        // stale commit details or comparison targets must not survive.
+        QVERIFY(edit(authorEdit, byEmail ? newEmail : newName));
+        QTest::mouseClick(apply, Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        QCOMPARE(history->topLevelItemCount(), 0);
+        QCOMPARE(files->topLevelItemCount(), 0);
+        QVERIFY(details->toPlainText().isEmpty());
+        QVERIFY(!compare->isEnabled() && !more->isEnabled());
+        QVERIFY(statusLabel->text().contains(QStringLiteral("没有匹配")));
+        QCOMPARE(comparisons.size(), 1);
+        QVERIFY(edit(authorEdit, otherEmail));
+        QTest::mouseClick(apply, Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        QCOMPARE(history->topLevelItemCount(), 1);
+        QCOMPARE(history->currentItem()->toolTip(0), QString::fromLatin1(unmapped));
+        QCOMPARE(history->currentItem()->text(1), otherName);
+        QVERIFY(details->toPlainText().contains(otherEmail));
+        QVERIFY(compare->isEnabled());
+        QVERIFY(edit(authorEdit, QString()) && edit(messageEdit, QString()));
+        QTest::mouseClick(apply, Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        QCOMPARE(history->topLevelItemCount(), 5);
+        QVERIFY(findCommit(b) && findCommit(a));
+        QCOMPARE(comparisons.size(), 1);
+
+        QCOMPARE(readFile(directory.filePath(path)), QByteArray("unmapped bytes\n"));
+        QCOMPARE(readFile(directory.filePath(outside)), QByteArray("outside scope\n"));
+        QCOMPARE(readFile(directory.filePath(".mailmap")), mailmap);
+        QCOMPARE(readFile(directory.filePath(".git/config")), configBytes);
+        QCOMPARE(readFile(directory.filePath(".git/index")), indexBytes);
+        QByteArray after;
+        QVERIFY2(fixture.command({"rev-parse", "HEAD"}, &after), qPrintable(fixture.error));
+        QCOMPARE(after, head);
+        QVERIFY2(fixture.command({"ls-files", "--stage", "-z"}, &after), qPrintable(fixture.error));
+        QCOMPARE(after, index);
+        QVERIFY2(fixture.command({"status", "--porcelain=v1", "-z"}, &after), qPrintable(fixture.error));
+        QCOMPARE(after, statusBefore);
+    }
+
     void changeListFiltersAppliedResults_data()
     {
         QTest::addColumn<int>("mode");

@@ -645,7 +645,7 @@ public:
         historyAuthorFilter->setObjectName(QStringLiteral("vcsHistoryAuthorFilter"));
         historyAuthorFilter->setAccessibleName(QStringLiteral("提交作者筛选"));
         historyAuthorFilter->setPlaceholderText(QStringLiteral("作者姓名或邮箱"));
-        historyAuthorFilter->setToolTip(QStringLiteral("在 Git 提交作者（姓名或邮箱）中按字面匹配，区分大小写。"));
+        historyAuthorFilter->setToolTip(QStringLiteral("按提交记录中的原始作者姓名或邮箱进行字面匹配，区分大小写，不使用 .mailmap 别名。"));
         historyAuthorFilter->setClearButtonEnabled(true);
         historyLayout->addWidget(historyAuthorFilter);
         auto *historyFilterRow = new QHBoxLayout;

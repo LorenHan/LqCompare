@@ -335,7 +335,10 @@ Result<QVector<Commit>> GitBackend::log(const Repository &repo, const LogQuery &
     Result<QVector<Commit>> result;
     auto revision = resolveRevision(repo, query.revision, cancel);
     if (!revision.ok()) { result.error = revision.error; return result; }
+    // Keep the author matcher consistent with the raw author fields
+    // (%an, %ae) displayed by the log, regardless of log.mailmap config.
     QStringList args{QStringLiteral("log"), QStringLiteral("-z"), QStringLiteral("--date-order"), QStringLiteral("--no-show-signature"),
+                     QStringLiteral("--no-mailmap"),
                      QStringLiteral("--format=%H%x00%P%x00%an%x00%ae%x00%aI%x00%D%x00%B"),
                      QStringLiteral("--max-count=%1").arg(std::clamp(query.limit, 1, 1000)), QStringLiteral("--skip=%1").arg(std::max(0, query.skip)),
                      QStringLiteral("--fixed-strings")};
