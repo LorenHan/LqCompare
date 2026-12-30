@@ -29,6 +29,7 @@
 #include <QPushButton>
 #include <QPlainTextEdit>
 #include <QScrollBar>
+#include <QScopedValueRollback>
 #include <QSet>
 #include <QSignalBlocker>
 #include <QSortFilterProxyModel>
@@ -368,6 +369,12 @@ public:
     void setStatusFilter(int filter) { m_filter = filter; invalidateFilter(); }
     void setHideExcluded(bool hide) { m_hideExcluded = hide; invalidateFilter(); }
     void setHideEmpty(bool hide) { m_hideEmpty = hide; invalidateFilter(); }
+    void setPathFilter(const QString &text)
+    {
+        if (m_pathFilter == text) return;
+        m_pathFilter = text;
+        invalidateFilter();
+    }
     bool matchesOwnFilters(const QModelIndex &proxyIndex) const
     {
         const auto source = mapToSource(proxyIndex);
@@ -398,6 +405,11 @@ protected:
     {
         const QModelIndex index = sourceModel()->index(row, 0, parent);
         const int status = index.data(FolderTreeModel::StatusRole).toInt();
+        // This is a literal filter of the already scanned relative
+        // identity, not a wildcard, display spelling or scan mask.
+        if (!m_pathFilter.isEmpty()
+            && !index.data(FolderTreeModel::PathRole).toString().contains(m_pathFilter, Qt::CaseInsensitive))
+            return false;
         if (m_hideExcluded && !index.data(FolderTreeModel::InComparisonRole).toBool())
             return false;
         if (m_hideEmpty && index.data(FolderTreeModel::DirectoryRole).toBool()
@@ -411,6 +423,7 @@ protected:
 
 private:
     int m_filter = -1;
+    QString m_pathFilter;
     bool m_hideExcluded = true;
     bool m_hideEmpty = false;
 };
@@ -636,6 +649,20 @@ FolderCompareView::FolderCompareView(QWidget *parent) : QWidget(parent)
     displayToolbar->addWidget(collapse);
     layout->addLayout(displayToolbar);
 
+    // Keep the existing display toolbar's controls at their native widths.
+    auto *pathToolbar = new QHBoxLayout;
+    auto *pathLabel = new QLabel(tr("显示路径："), this);
+    m_pathFilter = new QLineEdit(this);
+    m_pathFilter->setObjectName(QStringLiteral("folderPathFilter"));
+    m_pathFilter->setClearButtonEnabled(true);
+    m_pathFilter->setPlaceholderText(tr("按相对路径筛选当前结果…"));
+    m_pathFilter->setToolTip(tr("仅筛选已扫描条目的原始相对路径，不区分大小写；空格和特殊字符按字面匹配。"
+                               "不会重新扫描。显示数含上下文目录，仅直接匹配项参与差异定位和批量差异选择。"));
+    pathLabel->setBuddy(m_pathFilter);
+    pathToolbar->addWidget(pathLabel);
+    pathToolbar->addWidget(m_pathFilter, 1);
+    layout->addLayout(pathToolbar);
+
     m_model = new FolderTreeModel(this);
     m_filterModel = new FolderFilterModel(this);
     m_filterModel->setSourceModel(m_model);
@@ -726,6 +753,7 @@ FolderCompareView::FolderCompareView(QWidget *parent) : QWidget(parent)
     connect(selectDifferences, &QPushButton::clicked, this, &FolderCompareView::selectAllDifferences);
     connect(m_compareSelected, &QPushButton::clicked, this, &FolderCompareView::compareSelectedFiles);
     connect(resetDisplay, &QPushButton::clicked, this, &FolderCompareView::resetDisplayFilters);
+    connect(m_pathFilter, &QLineEdit::textChanged, this, &FolderCompareView::applyPathFilter);
     connect(m_filter, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
         setStatusFilter(m_filter->currentData().toInt());
     });
@@ -1109,6 +1137,7 @@ void FolderCompareView::setOptions(const Folder::Options &options)
 
 void FolderCompareView::activate(const QModelIndex &index)
 {
+    if (!m_pathFilter->text().isEmpty() && !m_filterModel->matchesOwnFilters(index)) return;
     const auto *entry = m_model->entry(m_filterModel->mapToSource(index));
     if (entry && entry->canCompareAsText())
         emit compareFilesRequested(entry->left.info.path, entry->right.info.path);
@@ -1175,9 +1204,59 @@ void FolderCompareView::compareSelectedFiles()
     emit compareFilesRequested(left, right);
 }
 
+void FolderCompareView::applyPathFilter(const QString &text)
+{
+    // Preserve surviving exact source identities in both independent
+    // selection models. A proxy row removed by filtering must not turn
+    // into a selection of its new neighbour or an ancestor kept only as
+    // context. Never expand a branch or select a fresh match.
+    struct Selection {
+        QTreeView *tree;
+        QList<QPersistentModelIndex> rows;
+        QPersistentModelIndex current;
+    };
+    Selection previous[2] = {{m_leftTree, {}, {}}, {m_rightTree, {}, {}}};
+    for (auto &side : previous) {
+        for (const auto &index : side.tree->selectionModel()->selectedRows())
+            side.rows.append(m_filterModel->mapToSource(index));
+        side.current = m_filterModel->mapToSource(side.tree->currentIndex());
+    }
+    {
+        const QScopedValueRollback<bool> filtering(m_applyingPathFilter, true);
+        m_filterModel->setPathFilter(text);
+        for (const auto &side : previous) {
+            auto *selectionModel = side.tree->selectionModel();
+            QItemSelection selection;
+            QSet<QModelIndex> expectedRows, actualRows;
+            for (const auto &source : side.rows) {
+                const auto index = m_filterModel->mapFromSource(source);
+                if (index.isValid() && m_filterModel->matchesOwnFilters(index)) {
+                    expectedRows.insert(index);
+                    selection.select(index, index);
+                }
+            }
+            for (const auto &index : selectionModel->selectedRows()) actualRows.insert(index);
+            if (actualRows != expectedRows)
+                selectionModel->select(selection, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+
+            auto current = m_filterModel->mapFromSource(side.current);
+            if (selectionModel->currentIndex() != current) {
+                // Native current-index restoration can scroll and expand
+                // the parents of a collapsed child. Leave such a newly
+                // displaced current index empty rather than opening a tree.
+                for (auto parent = current.parent(); parent.isValid(); parent = parent.parent()) {
+                    if (!side.tree->isExpanded(parent)) { current = QModelIndex(); break; }
+                }
+                selectionModel->setCurrentIndex(current, QItemSelectionModel::NoUpdate);
+            }
+        }
+    }
+    updateCount();
+}
+
 void FolderCompareView::updateCount()
 {
-    if (!m_count)
+    if (!m_count || m_applyingPathFilter)
         return;
     updateCompareSelectedAvailability();
     int visible = 0;
@@ -1390,6 +1469,7 @@ void FolderCompareView::selectAllDifferences()
 
 void FolderCompareView::resetDisplayFilters()
 {
+    m_pathFilter->clear();
     m_filter->setCurrentIndex(0);
     m_hideExcluded->setChecked(false);
     m_hideEmpty->setChecked(false);

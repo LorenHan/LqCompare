@@ -124,6 +124,7 @@ private:
     QString selectedFilePath(const QTreeView *tree, bool left) const;
     void updateCompareSelectedAvailability();
     void compareSelectedFiles();
+    void applyPathFilter(const QString &text);
     void updateCount();
     // 把档位写进两个控件，并决定深度控件是否可改。
     // `fromUser` 为真时（用户真的选了档位）才把档位确定的深度写回控件；
@@ -162,6 +163,7 @@ private:
     QPlainTextEdit *m_scanMask;
     QLabel *m_maskError;
     QComboBox *m_filter;
+    QLineEdit *m_pathFilter = nullptr;
     QPushButton *m_cancel;
     QPushButton *m_compareSelected = nullptr;
     QLabel *m_status;
@@ -172,6 +174,7 @@ private:
     FolderFilterModel *m_filterModel;
     bool m_hasResult = false;
     bool m_rightActive = false;
+    bool m_applyingPathFilter = false;
     // 与 m_recursionTier / m_maximumDepth 同样的处理：视图目前没有对应的控件，
     // 但要**原样保留**「只比较前 N 字节」的值。若 options() 不把它带回来，
     // 任何一次「读视图选项 → 写回会话」都会把用户设好的预算静默重置成 0（关闭）。
