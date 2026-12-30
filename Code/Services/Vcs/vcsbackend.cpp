@@ -512,12 +512,29 @@ Result<FileContent> GitBackend::catFile(const Repository &repo, const QString &p
 }
 Result<Comparison> Backend::compare(const Repository &repo, const QString &leftPath, const Source &left,
                                     const QString &rightPath, const Source &right, const std::atomic_bool *cancel) const {
+    return compareImpl(repo, leftPath, left, rightPath, right, cancel, false);
+}
+
+Result<Comparison> Backend::compareStagedDeletion(const Repository &repo, const QString &leftPath, const Source &left,
+                                                   const QString &rightPath, const std::atomic_bool *cancel) const {
+    return compareImpl(repo, leftPath, left, rightPath, Source::index(0), cancel, true);
+}
+
+Result<Comparison> Backend::compareImpl(const Repository &repo, const QString &leftPath, const Source &left,
+                                        const QString &rightPath, const Source &right, const std::atomic_bool *cancel,
+                                        bool requireRightAbsent) const {
     Result<Comparison> result;
     auto a = catFile(repo, leftPath, left, cancel);
     if (!a.ok()) { result.error = a.error; return result; }
     auto b = catFile(repo, rightPath, right, cancel);
     if (!b.ok()) { result.error = b.error; return result; }
     if (cancelled(cancel)) { result.error = fail(ErrorCode::Cancelled, QStringLiteral("比较已取消")); return result; }
+    // Validate the same FileContent that would become the right snapshot,
+    // not a separate preflight read or a zero-byte size check.
+    if (requireRightAbsent && b.value.exists) {
+        result.error = fail(ErrorCode::StaleSource, QStringLiteral("暂存区中的文件已不再处于删除状态，请刷新变更列表后再比较。"));
+        return result;
+    }
     auto lifetime = QSharedPointer<QTemporaryDir>::create(QDir::tempPath() + QStringLiteral("/lqcompare-vcs-XXXXXX"));
     if (!lifetime->isValid()) { result.error = fail(ErrorCode::Io, QStringLiteral("无法创建 Git 比较快照目录")); return result; }
     auto writeSnapshot = [&](const QString &name, const QByteArray &bytes, QString *destination) {

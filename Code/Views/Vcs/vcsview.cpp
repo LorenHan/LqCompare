@@ -552,17 +552,24 @@ public:
         }
         Source sourceA = left, sourceB = right;
         const QString state = change.status.trimmed();
+        // The staged list can be older than the actual index. A staged
+        // deletion must read stage 0 and prove absence, not synthesize it.
+        const bool stagedDeletion = currentMode == Staged && state.startsWith('D')
+            && sourceB.kind == SourceKind::Index && sourceB.stage == 0;
         if (state.startsWith('A') || state.startsWith('?')) sourceA = Source::empty();
-        if (state.startsWith('D')) sourceB = Source::empty();
+        if (state.startsWith('D') && !stagedDeletion) sourceB = Source::empty();
         const QString pathA = change.oldPath.isEmpty() ? change.path : change.oldPath;
         const QString pathB = change.path;
         const Repository repo = repository;
         const QString labelA = sourceA.kind == SourceKind::Empty ? QStringLiteral("空版本（新增文件）") : leftLabel;
-        const QString labelB = sourceB.kind == SourceKind::Empty ? QStringLiteral("空版本（已删除文件）") : rightLabel;
+        const QString labelB = stagedDeletion || sourceB.kind == SourceKind::Empty
+            ? QStringLiteral("空版本（已删除文件）") : rightLabel;
         run(QStringLiteral("正在读取只读比较快照…"),
-            [repo, pathA, pathB, sourceA, sourceB, labelA, labelB](const Backend &backend, RepositoryCache &, const std::atomic_bool *cancel) {
+            [repo, pathA, pathB, sourceA, sourceB, labelA, labelB, stagedDeletion](const Backend &backend, RepositoryCache &, const std::atomic_bool *cancel) {
                 WorkResult result;
-                const auto comparison = backend.compare(repo, pathA, sourceA, pathB, sourceB, cancel);
+                const auto comparison = stagedDeletion
+                    ? backend.compareStagedDeletion(repo, pathA, sourceA, pathB, cancel)
+                    : backend.compare(repo, pathA, sourceA, pathB, sourceB, cancel);
                 result.error = comparison.error;
                 result.comparison = comparison.value;
                 if (comparison.ok()) {

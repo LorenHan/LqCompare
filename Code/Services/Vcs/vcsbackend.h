@@ -11,7 +11,7 @@
 
 namespace LqCompare { namespace Vcs {
 enum class ErrorCode { None, Unavailable, NotRepository, NoHead, InvalidRevision, AmbiguousRevision,
-                       InvalidPath, Conflict, Unsupported, Process, Timeout, Cancelled, TooLarge, Io };
+                       InvalidPath, Conflict, Unsupported, Process, Timeout, Cancelled, TooLarge, Io, StaleSource };
 struct Error {
     ErrorCode code = ErrorCode::None;
     QString message;
@@ -81,6 +81,14 @@ public:
                                                  const std::atomic_bool *cancel = nullptr) const { return log(repo, query, cancel); }
     Result<Comparison> compare(const Repository &, const QString &leftPath, const Source &left,
                                const QString &rightPath, const Source &right, const std::atomic_bool *cancel = nullptr) const;
+    // Use actual stage 0 for a selected staged-deletion row, and require
+    // that the captured index entry really is absent before making snapshots.
+    Result<Comparison> compareStagedDeletion(const Repository &, const QString &leftPath, const Source &left,
+                                            const QString &rightPath, const std::atomic_bool *cancel = nullptr) const;
+private:
+    Result<Comparison> compareImpl(const Repository &, const QString &leftPath, const Source &left,
+                                  const QString &rightPath, const Source &right, const std::atomic_bool *cancel,
+                                  bool requireRightAbsent) const;
 };
 class GitBackend final : public Backend {
 public:

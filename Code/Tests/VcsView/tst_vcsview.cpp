@@ -1096,6 +1096,238 @@ private slots:
         QCOMPARE(after, status);
     }
 
+    void stagedDeletionRequiresCurrentIndexAbsence_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::newRow("still-deleted-physical-absent-control") << 0;
+        QTest::newRow("still-deleted-working-file-recreated-control") << 1;
+        QTest::newRow("unstaged-after-list-physical-absent") << 2;
+        QTest::newRow("unstaged-after-list-working-file-recreated") << 3;
+        QTest::newRow("restaged-real-zero-byte-blob") << 4;
+        QTest::newRow("restaged-replacement-different-working-bytes") << 5;
+    }
+
+    void stagedDeletionRequiresCurrentIndexAbsence()
+    {
+        QFETCH(int, mode);
+        const QString git = QStandardPaths::findExecutable(QStringLiteral("git"));
+        QVERIFY2(!git.isEmpty(), "Real Git required for stale staged-deletion fixture");
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        ViewGitFixture fixture(git, directory.path());
+        QVERIFY2(fixture.init(), qPrintable(fixture.error));
+        QVERIFY(QDir(directory.path()).mkdir("scope"));
+        const QString path = QStringLiteral("scope/removed.txt");
+        const QString control = QStringLiteral("scope/unchanged.txt");
+        const QByteArray original("committed deletion candidate\n");
+        const QByteArray controlBytes("keep this unrelated source unchanged\n");
+        const auto write = [&](const QString &name, const QByteArray &bytes) {
+            QFile file(directory.filePath(name));
+            return file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(bytes) == bytes.size();
+        };
+        QVERIFY(write(path, original));
+        QVERIFY(write(control, controlBytes));
+        QVERIFY2(fixture.command({"add", "--", path, control}), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"commit", "-q", "-m", "Baseline"}), qPrintable(fixture.error));
+        QByteArray originalHead;
+        QVERIFY2(fixture.command({"rev-parse", "HEAD"}, &originalHead), qPrintable(fixture.error));
+        QVERIFY2(!originalHead.trimmed().isEmpty(), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"rm", "--", path}), qPrintable(fixture.error));
+        QByteArray stagedBeforeList, entryBeforeList;
+        QVERIFY2(fixture.command({"diff", "--cached", "--name-status", "--", path}, &stagedBeforeList),
+                 qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"ls-files", "--stage", "-z", "--", path}, &entryBeforeList),
+                 qPrintable(fixture.error));
+        QCOMPARE(stagedBeforeList.trimmed(), QByteArray("D\t") + path.toUtf8());
+        QVERIFY(entryBeforeList.isEmpty() && !QFileInfo::exists(directory.filePath(path)));
+
+        VcsView view(directory.filePath("scope"));
+        view.resize(1050, 650);
+        view.show();
+        view.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&view));
+        auto *combo = view.findChild<QComboBox *>("vcsMode");
+        auto *files = view.findChild<QTreeWidget *>("vcsChanges");
+        auto *compare = view.findChild<QPushButton *>("vcsCompare");
+        auto *refresh = view.findChild<QPushButton *>("vcsRefresh");
+        auto *direction = view.findChild<QLabel *>("vcsDirection");
+        auto *statusLabel = view.findChild<QLabel *>("vcsStatus");
+        QVERIFY(combo && files && compare && refresh && direction && statusLabel);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        const int stagedRow = combo->findText(QStringLiteral("审阅已暂存变更（HEAD → 暂存区）"), Qt::MatchExactly);
+        QVERIFY(stagedRow >= 0 && chooseVcsFilterComboItem(combo, stagedRow));
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        QCOMPARE(view.mode(), VcsView::Staged);
+        QCOMPARE(files->topLevelItemCount(), 1);
+        QVERIFY(direction->text().contains(QString::fromLatin1(originalHead.trimmed().left(12))));
+        QVERIFY(direction->text().contains(QStringLiteral("暂存区")));
+        QVERIFY(!direction->text().contains(QStringLiteral("工作副本")));
+        const auto chooseFile = [&](QTreeWidgetItem *item) {
+            if (!item || item->isHidden()) return false;
+            files->scrollToItem(item, QAbstractItemView::EnsureVisible);
+            const QRect rect = files->visualItemRect(item).intersected(files->viewport()->rect());
+            if (rect.isEmpty() || files->itemAt(rect.center()) != item) return false;
+            QTest::mouseClick(files->viewport(), Qt::LeftButton, Qt::NoModifier, rect.center());
+            return files->currentItem() == item && item->isSelected() && compare->isEnabled();
+        };
+        auto *staleRow = files->topLevelItem(0);
+        QVERIFY(staleRow);
+        QCOMPARE(staleRow->text(0), QStringLiteral("删除"));
+        QCOMPARE(staleRow->text(2), path);
+        QVERIFY(chooseFile(staleRow));
+
+        // Deliberate ordinary external Git-client actions occur only on
+        // this fixture repository AFTER the real view loaded the D row.
+        // The application must not replace them or use working-tree bytes.
+        QByteArray expectedWorking, expectedIndex;
+        if (mode == 1 || mode == 3) {
+            expectedWorking = "working file recreated independently\n";
+            QVERIFY(write(path, expectedWorking));
+        }
+        if (mode == 2 || mode == 3) {
+            QVERIFY2(fixture.command({"restore", "--staged", "--", path}), qPrintable(fixture.error));
+            expectedIndex = original;
+        } else if (mode == 4 || mode == 5) {
+            expectedIndex = mode == 4 ? QByteArray() : QByteArray("staged replacement bytes\n");
+            QVERIFY(write(path, expectedIndex)); // even a zero-byte file has an actual Index0 entry
+            QVERIFY2(fixture.command({"add", "--", path}), qPrintable(fixture.error));
+            expectedWorking = expectedIndex;
+            if (mode == 5) {
+                expectedWorking = "later working bytes, not staged\n";
+                QVERIFY(write(path, expectedWorking));
+            }
+        }
+        const bool stale = mode >= 2;
+        const bool replacement = mode >= 4;
+        const bool workingExists = mode == 1 || mode == 3 || replacement;
+        QByteArray cached, targetIndex;
+        QVERIFY2(fixture.command({"diff", "--cached", "--name-status", "--", path}, &cached),
+                 qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"ls-files", "--stage", "-z", "--", path}, &targetIndex),
+                 qPrintable(fixture.error));
+        if (!stale) {
+            QCOMPARE(cached.trimmed(), QByteArray("D\t") + path.toUtf8());
+            QVERIFY(targetIndex.isEmpty());
+        } else {
+            QCOMPARE(cached.trimmed(), replacement ? QByteArray("M\t") + path.toUtf8() : QByteArray());
+            QVERIFY(targetIndex.contains(QByteArray(" 0\t") + path.toUtf8() + '\0'));
+            QByteArray actualIndex;
+            QVERIFY2(fixture.command({"show", QStringLiteral(":0:") + path}, &actualIndex), qPrintable(fixture.error));
+            QCOMPARE(actualIndex, expectedIndex);
+        }
+        QCOMPARE(QFileInfo::exists(directory.filePath(path)), workingExists);
+        if (workingExists) QCOMPARE(readFile(directory.filePath(path)), expectedWorking);
+        QCOMPARE(readFile(directory.filePath(control)), controlBytes);
+
+        // Snapshot the exact post-fixture repository before the user clicks
+        // Compare. Fixture status itself may refresh index stat metadata,
+        // so capture the physical index after all setup commands.
+        QByteArray head, index, porcelain;
+        QVERIFY2(fixture.command({"rev-parse", "HEAD"}, &head), qPrintable(fixture.error));
+        QCOMPARE(head, originalHead);
+        QVERIFY2(fixture.command({"ls-files", "--stage", "-z"}, &index), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"status", "--porcelain=v1", "-z"}, &porcelain), qPrintable(fixture.error));
+        QByteArray indexBytes = readFile(directory.filePath(".git/index"));
+        const QByteArray configBytes = readFile(directory.filePath(".git/config"));
+        QVERIFY(!indexBytes.isEmpty() && !configBytes.isEmpty());
+        const auto verifyRepository = [&]() {
+            // Check the physical index BEFORE invoking any more fixture Git.
+            QCOMPARE(readFile(directory.filePath(".git/index")), indexBytes);
+            QCOMPARE(readFile(directory.filePath(".git/config")), configBytes);
+            QCOMPARE(QFileInfo::exists(directory.filePath(path)), workingExists);
+            if (workingExists) QCOMPARE(readFile(directory.filePath(path)), expectedWorking);
+            QCOMPARE(readFile(directory.filePath(control)), controlBytes);
+            QByteArray after;
+            QVERIFY2(fixture.command({"rev-parse", "HEAD"}, &after), qPrintable(fixture.error));
+            QCOMPARE(after, head);
+            QVERIFY2(fixture.command({"ls-files", "--stage", "-z"}, &after), qPrintable(fixture.error));
+            QCOMPARE(after, index);
+            QVERIFY2(fixture.command({"status", "--porcelain=v1", "-z"}, &after), qPrintable(fixture.error));
+            QCOMPARE(after, porcelain);
+            QVERIFY2(fixture.command({"diff", "--cached", "--name-status", "--", path}, &after),
+                     qPrintable(fixture.error));
+            QCOMPARE(after, cached);
+            // Subsequent product actions are checked against the physical
+            // index left by these deliberate fixture verification commands.
+            indexBytes = readFile(directory.filePath(".git/index"));
+        };
+
+        // No view refresh has occurred. This is the original visible D
+        // row and the actual bound button a user would now operate.
+        QCOMPARE(files->topLevelItemCount(), 1);
+        QVERIFY(files->currentItem() == staleRow && staleRow->isSelected() && !staleRow->isHidden());
+        QCOMPARE(staleRow->text(0), QStringLiteral("删除"));
+        QCOMPARE(staleRow->text(2), path);
+        QVERIFY(compare->isEnabled() && !view.isBusy());
+        QSignalSpy errors(&view, &VcsView::errorOccurred);
+        QSignalSpy comparisons(&view, &VcsView::compareRequested);
+        QTest::mouseClick(compare, Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy() && (errors.count() || comparisons.count()), 10000);
+        verifyRepository();
+        if (QTest::currentTestFailed()) return;
+        if (!comparisons.isEmpty()) {
+            const auto observed = qvariant_cast<Comparison>(comparisons.first().at(0));
+            QVERIFY(observed.lifetime);
+            qInfo() << "Actual staged D selected snapshot" << "stale" << stale
+                    << "left" << readFile(observed.leftPath)
+                    << "right" << readFile(observed.rightPath) << "rightLabel" << observed.rightLabel;
+        }
+        if (!stale) {
+            QCOMPARE(errors.count(), 0);
+            QCOMPARE(comparisons.count(), 1);
+            const auto snapshot = qvariant_cast<Comparison>(comparisons.first().at(0));
+            QVERIFY(snapshot.lifetime);
+            QCOMPARE(readFile(snapshot.leftPath), original);
+            QCOMPARE(readFile(snapshot.rightPath), QByteArray());
+            QVERIFY(snapshot.leftLabel.contains(QStringLiteral("HEAD")) && snapshot.leftLabel.endsWith(path));
+            QVERIFY(snapshot.rightLabel.contains(QStringLiteral("已删除文件")) && snapshot.rightLabel.endsWith(path));
+            QVERIFY(!snapshot.rightLabel.contains(QStringLiteral("工作副本")));
+            return;
+        }
+
+        // The old behavior silently succeeds with a synthetic empty right
+        // side here, even though real Git has a stage-0 entry. A valid
+        // zero-byte entry is not the same as an absent index entry.
+        QCOMPARE(comparisons.count(), 0);
+        QCOMPARE(errors.count(), 1);
+        const QString error = errors.first().at(0).toString();
+        QVERIFY2(error.contains(QStringLiteral("暂存")) && error.contains(QStringLiteral("刷新")), qPrintable(error));
+        QCOMPARE(statusLabel->text(), error);
+        QVERIFY(files->currentItem() == staleRow && staleRow->isSelected());
+        QCOMPARE(staleRow->text(0), QStringLiteral("删除"));
+
+        // The ordinary explicit Refresh is the recovery boundary, not an
+        // unrequested different-file comparison or an app index mutation.
+        QVERIFY(refresh->isEnabled());
+        QTest::mouseClick(refresh, Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        QCOMPARE(view.mode(), VcsView::Staged);
+        QCOMPARE(comparisons.count(), 0);
+        QCOMPARE(files->topLevelItemCount(), replacement ? 1 : 0);
+        if (!replacement) {
+            QVERIFY(!compare->isEnabled());
+        } else {
+            auto *actual = files->topLevelItem(0);
+            QVERIFY(actual);
+            QCOMPARE(actual->text(0), QStringLiteral("修改"));
+            QCOMPARE(actual->text(2), path);
+            QVERIFY(chooseFile(actual));
+            QTest::mouseClick(compare, Qt::LeftButton);
+            QTRY_COMPARE_WITH_TIMEOUT(comparisons.count(), 1, 10000);
+            QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+            const auto snapshot = qvariant_cast<Comparison>(comparisons.first().at(0));
+            QVERIFY(snapshot.lifetime);
+            QCOMPARE(readFile(snapshot.leftPath), original);
+            QCOMPARE(readFile(snapshot.rightPath), expectedIndex);
+            QVERIFY(snapshot.leftLabel.contains(QStringLiteral("HEAD")) && snapshot.leftLabel.endsWith(path));
+            QVERIFY(snapshot.rightLabel.contains(QStringLiteral("暂存区")) && snapshot.rightLabel.endsWith(path));
+            QVERIFY(!snapshot.rightLabel.contains(QStringLiteral("已删除文件")));
+            QVERIFY(!snapshot.rightLabel.contains(QStringLiteral("工作副本")));
+        }
+        QCOMPARE(errors.count(), 1);
+        verifyRepository();
+    }
+
     void stagedModeRejectsRealUnmergedIndex()
     {
         const QString git = QStandardPaths::findExecutable(QStringLiteral("git"));
