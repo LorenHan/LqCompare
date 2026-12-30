@@ -17,9 +17,11 @@
 #include <QPointer>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QScrollBar>
 #include <QSignalBlocker>
 #include <QSplitter>
+#include <QStyle>
 #include <QTimer>
 #include <QTreeWidget>
 #include <QVBoxLayout>
@@ -31,6 +33,56 @@ namespace {
 using namespace Vcs;
 using CancelToken = QSharedPointer<std::atomic_bool>;
 constexpr int PageSize = 100;
+
+// QSplitter negotiates minimum sizes, not height-for-width geometry.
+// Publish the wrapped label height at the layout's own minimum width so
+// the History panel cannot advertise a size that clips its controls.
+class HistoryMinimumLayout final : public QVBoxLayout {
+public:
+    explicit HistoryMinimumLayout(QWidget *parent, bool wrappedMinimum = true)
+        : QVBoxLayout(parent), m_wrappedMinimum(wrappedMinimum) {}
+
+    void setWrappedMinimum(bool enabled)
+    {
+        if (m_wrappedMinimum == enabled) return;
+        m_wrappedMinimum = enabled;
+        invalidate();
+    }
+
+    QSize minimumSize() const override
+    {
+        QSize result = QVBoxLayout::minimumSize();
+        if (m_wrappedMinimum && hasHeightForWidth())
+            result.setHeight(qMax(result.height(), QVBoxLayout::minimumHeightForWidth(result.width())));
+        return result;
+    }
+
+private:
+    bool m_wrappedMinimum;
+};
+
+// The normal scroll-area minimum need not leave room for even one full row.
+// Reserve two actual commit rows, the native header, frame and the possible
+// horizontal scrollbar, using the active font/style instead of screen pixels.
+class HistoryTreeWidget final : public QTreeWidget {
+public:
+    using QTreeWidget::QTreeWidget;
+
+    QSize minimumSizeHint() const override
+    {
+        QSize result = QTreeWidget::minimumSizeHint();
+        int rowHeight = sizeHintForRow(0);
+        if (rowHeight <= 0) {
+            rowHeight = fontMetrics().lineSpacing()
+                + 2 * style()->pixelMetric(QStyle::PM_FocusFrameVMargin, nullptr, this);
+        }
+        const int headerHeight = header()->isHidden() ? 0 : header()->sizeHint().height();
+        const int scrollHeight = horizontalScrollBarPolicy() == Qt::ScrollBarAlwaysOff
+            ? 0 : horizontalScrollBar()->sizeHint().height();
+        result.setHeight(qMax(result.height(), 2 * rowHeight + headerHeight + 2 * frameWidth() + scrollHeight));
+        return result;
+    }
+};
 
 struct Scope {
     QString path;
@@ -59,6 +111,35 @@ Scope pathScope(const Repository &repo, const QString &path)
     QString relative = QDir::fromNativeSeparators(QDir(canonicalRoot.isEmpty() ? repo.root : canonicalRoot).relativeFilePath(absolute));
     if (relative == QStringLiteral(".")) relative.clear();
     return {relative, info.isDir() || path.endsWith('/') || path.endsWith('\\')};
+}
+
+// Bind history picks to the actual loaded path scope and repository, not
+// merely to whatever text is currently present in the editable path field.
+struct HistoryRevisionContext {
+    QString requestedPath, root, gitDirectory, commonDirectory;
+    Scope scope;
+    bool isValid() const { return !requestedPath.isEmpty() && !root.isEmpty(); }
+};
+
+QString canonicalIdentity(const QString &path)
+{
+    if (path.isEmpty()) return {};
+    const QFileInfo info(path);
+    const QString canonical = info.canonicalFilePath();
+    return QDir::fromNativeSeparators(QDir::cleanPath(canonical.isEmpty() ? info.absoluteFilePath() : canonical));
+}
+
+HistoryRevisionContext historyRevisionContext(const Repository &repo, const Scope &scope, const QString &path)
+{
+    return {path, canonicalIdentity(repo.root), canonicalIdentity(repo.gitDirectory),
+        canonicalIdentity(repo.commonDirectory), scope};
+}
+
+bool sameHistoryRevisionContext(const HistoryRevisionContext &a, const HistoryRevisionContext &b)
+{
+    return a.isValid() && b.isValid() && a.requestedPath == b.requestedPath
+        && a.root == b.root && a.gitDirectory == b.gitDirectory && a.commonDirectory == b.commonDirectory
+        && a.scope.path == b.scope.path && a.scope.directory == b.scope.directory;
 }
 
 QVector<Change> scopedChanges(const QVector<Change> &changes, const Scope &scope)
@@ -95,6 +176,7 @@ struct WorkResult {
     QVector<Commit> commits;
     QVector<Reference> references;
     LogQuery historyQuery;
+    HistoryRevisionContext historyContext;
     Source left, right;
     QString leftLabel, rightLabel;
     Comparison comparison;
@@ -124,6 +206,7 @@ public:
     ~Private() { if (token) token->store(true); }
 
     VcsView *q;
+    HistoryMinimumLayout *mainLayout = nullptr;
     QSharedPointer<Backend> backend;
     QSharedPointer<RepositoryCache> cache;
     CancelToken token;
@@ -140,9 +223,11 @@ public:
     // copies the exact query which produced the currently applied result.
     QString submittedHistoryAuthor, submittedHistoryMessage;
     LogQuery appliedHistoryQuery;
+    HistoryRevisionContext appliedHistoryContext;
     QLineEdit *historyAuthorFilter = nullptr, *historyMessageFilter = nullptr;
     QPushButton *applyHistoryFiltersButton = nullptr;
-    QLabel *historyFilterStatus = nullptr;
+    QPushButton *historyUseLeft = nullptr, *historyUseRight = nullptr, *historyCompareRevisions = nullptr;
+    QLabel *historyFilterStatus = nullptr, *historyRevisionDraftSummary = nullptr;
     QLineEdit *path = nullptr, *leftRevision = nullptr, *rightRevision = nullptr;
     QPushButton *browseLeftReference = nullptr, *browseRightReference = nullptr;
     QPointer<QLineEdit> referenceTarget;
@@ -158,9 +243,27 @@ public:
     QProgressBar *progress = nullptr;
     QWidget *revisions = nullptr, *historyPanel = nullptr;
 
+    // A wrapped label change can alter the splitter's minimum without
+    // resizing the window yet. Propagate the new hint from the History panel
+    // to the root layout before it negotiates the actual window minimum.
+    // Do not activate the inner layout at its old, potentially too-small
+    // geometry first, and leave the other four modes' sizing alone.
+    void refreshHistoryMinimum()
+    {
+        if (currentMode != History || !q->isVisible()) return;
+        historyPanel->layout()->invalidate();
+        historyPanel->updateGeometry();
+        historyPanel->parentWidget()->updateGeometry(); // the splitter
+        mainLayout->invalidate();
+        mainLayout->activate();
+        q->updateGeometry();
+    }
+
     void setStatus(const QString &message)
     {
+        const bool changed = status->text() != message;
         status->setText(message);
+        if (changed) refreshHistoryMinimum();
         emit q->statusChanged(message);
     }
 
@@ -194,11 +297,94 @@ public:
             summary += QStringLiteral(" · 有未应用筛选");
             fullText += QStringLiteral("\n输入已更改；应用后才会重新查询。继续加载使用当前已应用条件。");
         }
+        const bool changed = historyFilterStatus->text() != summary;
         historyFilterStatus->setText(summary);
         // The exact applied/requested text remains inspectable even when
         // the compact summary elides a long value. Escape literal inputs.
         historyFilterStatus->setToolTip(QStringLiteral("<qt>%1</qt>")
             .arg(fullText.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br/>"))));
+        if (changed) refreshHistoryMinimum();
+    }
+
+    bool historyDraftReady() const
+    {
+        return available && currentMode == History && repositoryReady && !busy
+            && appliedHistoryContext.isValid() && path->text() == appliedHistoryContext.requestedPath
+            && scope.path == appliedHistoryContext.scope.path && scope.directory == appliedHistoryContext.scope.directory;
+    }
+
+    QString selectedHistoryCommitId() const
+    {
+        auto *item = history->currentItem();
+        const auto selected = history->selectedItems();
+        if (!item || item->isHidden() || selected.size() != 1 || selected.first() != item) return {};
+        bool valid = false;
+        const int index = item->data(0, Qt::UserRole).toInt(&valid);
+        if (!valid || index < 0 || index >= commits.size()) return {};
+        const QString id = commits.at(index).id;
+        static const QRegularExpression fullId(QStringLiteral("^(?:[0-9a-f]{40}|[0-9a-f]{64})$"));
+        return fullId.match(id).hasMatch() && item->toolTip(0) == id ? id : QString();
+    }
+
+    void updateHistoryRevisionControls()
+    {
+        const QString draftLeft = leftRevision->text(), draftRight = rightRevision->text();
+        const QFontMetrics metrics(historyRevisionDraftSummary->font());
+        QString summary = QStringLiteral("左修订：%1\n右修订：%2")
+            .arg(metrics.elidedText(draftLeft, Qt::ElideRight, 230),
+                 metrics.elidedText(draftRight, Qt::ElideRight, 230));
+        QString full = QStringLiteral("左修订：%1\n右修订：%2\n只填写修订草稿，点击比较左右修订才应用。")
+            .arg(draftLeft, draftRight);
+        if (currentMode == History && repositoryReady
+            && (!appliedHistoryContext.isValid() || path->text() != appliedHistoryContext.requestedPath)) {
+            const QString pending = QStringLiteral("路径或仓库已变化，请刷新日志。");
+            summary += QStringLiteral("\n") + pending;
+            full += QStringLiteral("\n") + pending;
+        }
+        const bool changed = historyRevisionDraftSummary->text() != summary;
+        historyRevisionDraftSummary->setText(summary);
+        historyRevisionDraftSummary->setToolTip(QStringLiteral("<qt>%1</qt>")
+            .arg(full.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br/>"))));
+        const bool ready = historyDraftReady();
+        const bool canPick = ready && !selectedHistoryCommitId().isEmpty();
+        historyUseLeft->setEnabled(canPick);
+        historyUseRight->setEnabled(canPick);
+        historyCompareRevisions->setEnabled(ready && !draftLeft.trimmed().isEmpty() && !draftRight.trimmed().isEmpty());
+        if (changed) refreshHistoryMinimum();
+    }
+
+    bool verifyHistoryDraftContext()
+    {
+        if (!historyDraftReady()) return false;
+        // Recheck filesystem canonical identity only on explicit action,
+        // without a backend query or changing the existing history result.
+        const QString requestedPath = path->text();
+        const auto current = historyRevisionContext(repository, pathScope(repository, requestedPath), requestedPath);
+        if (sameHistoryRevisionContext(appliedHistoryContext, current)) return true;
+        appliedHistoryContext = {};
+        updateHistoryRevisionControls();
+        setStatus(QStringLiteral("路径或仓库已变化，请刷新日志后再选择修订。"));
+        return false;
+    }
+
+    void chooseHistoryRevision(QLineEdit *target)
+    {
+        if ((target != leftRevision && target != rightRevision) || !historyDraftReady()) return;
+        const QString id = selectedHistoryCommitId();
+        if (id.isEmpty() || !verifyHistoryDraftContext()) return;
+        target->setText(id); // Draft only; don't refresh or replace the parent comparison.
+    }
+
+    void compareHistoryRevisions()
+    {
+        if (leftRevision->text().trimmed().isEmpty() || rightRevision->text().trimmed().isEmpty()
+            || !verifyHistoryDraftContext()) return;
+        const auto expected = appliedHistoryContext;
+        // This is an explicit new comparison. Re-detect and check the
+        // actual repository/path against the loaded history context in the
+        // worker before resolving/reading either revision.
+        cache->invalidate(expected.requestedPath);
+        changeMode(Revisions, expected);
     }
 
     void updateReferenceControls()
@@ -211,6 +397,7 @@ public:
     void updateControls()
     {
         updateReferenceControls();
+        updateHistoryRevisionControls();
         const QString unavailable = QStringLiteral("未检测到 git 可执行文件");
         mode->setEnabled(available);
         revisions->setEnabled(available);
@@ -320,6 +507,7 @@ public:
         if (referenceTarget && (edited == path || edited == referenceTarget.data()))
             stop(true);
         updateReferenceControls();
+        updateHistoryRevisionControls();
     }
 
     void showReferencePicker(QLineEdit *target, quint64 requestGeneration,
@@ -551,7 +739,10 @@ public:
     {
         leftLabel = a;
         rightLabel = b;
-        description->setText(a + QStringLiteral(" → ") + b + QStringLiteral(" · 只读比较，双击文件打开"));
+        const QString text = a + QStringLiteral(" → ") + b + QStringLiteral(" · 只读比较，双击文件打开");
+        const bool changed = description->text() != text;
+        description->setText(text);
+        if (changed) refreshHistoryMinimum();
     }
 
     void populateHistory(const QVector<Commit> &page, bool append)
@@ -570,13 +761,14 @@ public:
             item->setToolTip(2, commit.date.toLocalTime().toString(Qt::ISODate));
             item->setToolTip(3, commit.message);
         }
+        history->updateGeometry();
         hasMore = page.size() == PageSize;
         loadMoreButton->setText(hasMore ? QStringLiteral("加载更多（已加载 %1 条）").arg(commits.size())
                                         : QStringLiteral("已加载全部 %1 条提交").arg(commits.size()));
         updateControls();
     }
 
-    void refresh(bool submitHistoryDraft = false)
+    void refresh(bool submitHistoryDraft = false, HistoryRevisionContext expectedHistoryContext = {})
     {
         started = true;
         available = true; // An explicit refresh also retries unavailable backends.
@@ -588,9 +780,11 @@ public:
         const QString requestedAuthor = submittedHistoryAuthor;
         const QString requestedMessage = submittedHistoryMessage;
         repositoryReady = false;
+        appliedHistoryContext = {};
         hasMore = false;
         populateFiles({});
         { const QSignalBlocker blocker(history); history->clear(); commits.clear(); }
+        history->updateGeometry();
         details->clear();
         if (requestedMode == History) {
             description->setText(QStringLiteral("选择提交查看相对第一个父提交的变更；根提交相对空版本。"));
@@ -607,7 +801,7 @@ public:
             return;
         }
         run(QStringLiteral("正在读取 Git 仓库…"),
-            [requestedPath, requestedMode, revisionA, revisionB, requestedAuthor, requestedMessage]
+            [requestedPath, requestedMode, revisionA, revisionB, requestedAuthor, requestedMessage, expectedHistoryContext]
             (const Backend &backend, RepositoryCache &cache, const std::atomic_bool *cancel) {
                 WorkResult result;
                 result.error = backend.availability();
@@ -618,12 +812,19 @@ public:
                 if (!detected.ok()) { result.error = detected.error; return result; }
                 result.repository = detected.value;
                 result.scope = pathScope(result.repository, requestedPath);
+                if (expectedHistoryContext.isValid()
+                    && !sameHistoryRevisionContext(expectedHistoryContext,
+                        historyRevisionContext(result.repository, result.scope, requestedPath))) {
+                    result.error = {ErrorCode::StaleSource, QStringLiteral("路径或仓库已变化，请重新加载日志后再比较修订。"), {}};
+                    return result;
+                }
                 if ((requestedMode == Head || requestedMode == History || requestedMode == Staged)
                     && !result.repository.hasHead) {
                     result.error = {ErrorCode::NoHead, {}, {}};
                     return result;
                 }
                 if (requestedMode == History) {
+                    result.historyContext = historyRevisionContext(result.repository, result.scope, requestedPath);
                     LogQuery query;
                     query.revision = result.repository.head.isEmpty() ? QStringLiteral("HEAD") : result.repository.head;
                     query.path = result.scope.path;
@@ -672,6 +873,7 @@ public:
                 repositoryReady = true;
                 if (requestedMode == History) {
                     appliedHistoryQuery = result.historyQuery;
+                    appliedHistoryContext = result.historyContext;
                     populateHistory(result.commits, false);
                     if (history->topLevelItemCount()) history->setCurrentItem(history->topLevelItem(0));
                     else setStatus(appliedHistoryQuery.author.isEmpty() && appliedHistoryQuery.message.isEmpty()
@@ -787,6 +989,16 @@ public:
             });
     }
 
+    void changeMode(Mode requestedMode, const HistoryRevisionContext &expected = {})
+    {
+        if (requestedMode < Head || requestedMode > Staged || currentMode == requestedMode) return;
+        currentMode = requestedMode;
+        const QSignalBlocker blocker(mode);
+        mode->setCurrentIndex(requestedMode);
+        configureMode();
+        refresh(false, expected);
+    }
+
     void configureMode()
     {
         revisions->setVisible(currentMode == Revisions);
@@ -798,11 +1010,13 @@ public:
         else if (currentMode == Index) description->setText(QStringLiteral("暂存区（Index）→ 工作副本 · 只读比较"));
         else if (currentMode == Staged) description->setText(QStringLiteral("HEAD → 暂存区（Index） · 只读比较"));
         else description->setText(QStringLiteral("左侧修订 → 右侧修订 · 直接比较两个提交，只读"));
+        mainLayout->setWrappedMinimum(currentMode == History);
     }
 
     void buildUi(const QString &initialPath)
     {
-        auto *layout = new QVBoxLayout(q);
+        mainLayout = new HistoryMinimumLayout(q, false);
+        auto *layout = mainLayout;
         auto *pathRow = new QHBoxLayout;
         pathRow->addWidget(new QLabel(QStringLiteral("仓库路径"), q));
         path = new QLineEdit(initialPath, q);
@@ -859,7 +1073,7 @@ public:
 
         auto *splitter = new QSplitter(Qt::Horizontal, q);
         historyPanel = new QWidget(splitter);
-        auto *historyLayout = new QVBoxLayout(historyPanel);
+        auto *historyLayout = new HistoryMinimumLayout(historyPanel);
         historyLayout->setContentsMargins(0, 0, 0, 0);
         historyAuthorFilter = new QLineEdit(historyPanel);
         historyAuthorFilter->setObjectName(QStringLiteral("vcsHistoryAuthorFilter"));
@@ -886,7 +1100,7 @@ public:
         historyFilterStatus->setTextFormat(Qt::PlainText);
         historyFilterStatus->setWordWrap(true);
         historyLayout->addWidget(historyFilterStatus);
-        history = new QTreeWidget(historyPanel);
+        history = new HistoryTreeWidget(historyPanel);
         history->setObjectName(QStringLiteral("vcsCommits"));
         history->setHeaderLabels({QStringLiteral("修订"), QStringLiteral("作者"), QStringLiteral("日期"), QStringLiteral("消息")});
         history->setRootIsDecorated(false);
@@ -898,6 +1112,26 @@ public:
         loadMoreButton = new QPushButton(QStringLiteral("加载更多"), historyPanel);
         loadMoreButton->setObjectName(QStringLiteral("vcsLoadMore"));
         historyLayout->addWidget(loadMoreButton);
+
+        auto *historyRevisionRow = new QHBoxLayout;
+        historyUseLeft = new QPushButton(QStringLiteral("设为左修订"), historyPanel);
+        historyUseLeft->setObjectName(QStringLiteral("vcsHistoryUseLeftRevision"));
+        historyUseLeft->setToolTip(QStringLiteral("将当前日志提交的完整哈希填入左修订草稿，不立即比较。"));
+        historyRevisionRow->addWidget(historyUseLeft);
+        historyUseRight = new QPushButton(QStringLiteral("设为右修订"), historyPanel);
+        historyUseRight->setObjectName(QStringLiteral("vcsHistoryUseRightRevision"));
+        historyUseRight->setToolTip(QStringLiteral("将当前日志提交的完整哈希填入右修订草稿，不立即比较。"));
+        historyRevisionRow->addWidget(historyUseRight);
+        historyCompareRevisions = new QPushButton(QStringLiteral("比较左右修订"), historyPanel);
+        historyCompareRevisions->setObjectName(QStringLiteral("vcsHistoryCompareRevisions"));
+        historyCompareRevisions->setToolTip(QStringLiteral("在当前日志路径中直接比较下方显示的左右修订草稿。"));
+        historyRevisionRow->addWidget(historyCompareRevisions);
+        historyLayout->addLayout(historyRevisionRow);
+        historyRevisionDraftSummary = new QLabel(historyPanel);
+        historyRevisionDraftSummary->setObjectName(QStringLiteral("vcsHistoryRevisionDraftSummary"));
+        historyRevisionDraftSummary->setTextFormat(Qt::PlainText);
+        historyRevisionDraftSummary->setWordWrap(true);
+        historyLayout->addWidget(historyRevisionDraftSummary);
 
         auto *rightPanel = new QWidget(splitter);
         auto *rightLayout = new QVBoxLayout(rightPanel);
@@ -998,7 +1232,14 @@ public:
         QObject::connect(applyHistoryFiltersButton, &QPushButton::clicked, q, submitHistoryFilters);
         QObject::connect(historyAuthorFilter, &QLineEdit::returnPressed, q, submitHistoryFilters);
         QObject::connect(historyMessageFilter, &QLineEdit::returnPressed, q, submitHistoryFilters);
-        QObject::connect(history, &QTreeWidget::itemSelectionChanged, q, [this] { selectCommit(); });
+        QObject::connect(history, &QTreeWidget::itemSelectionChanged, q, [this] {
+            selectCommit();
+            updateHistoryRevisionControls();
+        });
+        QObject::connect(history, &QTreeWidget::currentItemChanged, q, [this] { updateHistoryRevisionControls(); });
+        QObject::connect(historyUseLeft, &QPushButton::clicked, q, [this] { chooseHistoryRevision(leftRevision); });
+        QObject::connect(historyUseRight, &QPushButton::clicked, q, [this] { chooseHistoryRevision(rightRevision); });
+        QObject::connect(historyCompareRevisions, &QPushButton::clicked, q, [this] { compareHistoryRevisions(); });
         QObject::connect(loadMoreButton, &QPushButton::clicked, q, [this] { loadMore(); });
         QObject::connect(history->verticalScrollBar(), &QScrollBar::valueChanged, q, [this](int value) {
             if (value > 0 && value == history->verticalScrollBar()->maximum()) loadMore();
@@ -1027,16 +1268,8 @@ bool VcsView::isBusy() const { return d->busy; }
 
 void VcsView::setMode(Mode mode)
 {
-    if (mode < Head || mode > Staged || d->currentMode == mode) return;
-    d->currentMode = mode;
-    const QSignalBlocker blocker(d->mode);
-    d->mode->setCurrentIndex(mode);
-    d->configureMode();
-    // 切模式**不丢**探测缓存：同一个仓库、同一个路径，只是在问它另一个问题，
-    // 重探一次要起一个 git 进程（VCS-001 第 4 条）。用户显式按「重新查询」
-    // 才丢缓存，见 `VcsView::refresh()`。走 `d->refresh()` 而不是 `refresh()`，
-    // 差的就是这一处失效。
-    d->refresh();
+    // 普通切模式仍保留探测缓存；只有明确的刷新/已选日志修订比较重新探测。
+    d->changeMode(mode);
 }
 
 void VcsView::setPath(const QString &path)

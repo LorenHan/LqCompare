@@ -4,6 +4,7 @@
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QFont>
 #include <QFile>
 #include <QFileInfo>
 #include <QInputMethodEvent>
@@ -16,6 +17,7 @@
 #include <QPushButton>
 #include <QProcess>
 #include <QProcessEnvironment>
+#include <QRegion>
 #include <QSemaphore>
 #include <QStandardPaths>
 #include <QThreadPool>
@@ -408,6 +410,49 @@ bool chooseStoredReference(QTreeWidget *tree, const QString &name)
     if (rect.isEmpty() || tree->itemAt(rect.center()) != item) return false;
     QTest::mouseClick(tree->viewport(), Qt::LeftButton, Qt::NoModifier, rect.center());
     return tree->currentItem() == item && item->isSelected() && !item->isHidden();
+}
+
+bool chooseHistoryCommit(QTreeWidget *history, const QString &id)
+{
+    if (!history || !history->isVisible() || !history->isEnabled()) return false;
+    for (int row = 0; row < history->topLevelItemCount(); ++row) {
+        auto *item = history->topLevelItem(row);
+        if (item->toolTip(0) != id || item->isHidden()) continue;
+        history->scrollToItem(item, QAbstractItemView::EnsureVisible);
+        const QRect hit = history->visualItemRect(item).intersected(history->viewport()->rect());
+        if (hit.isEmpty() || history->itemAt(hit.center()) != item) return false;
+        QTest::mouseClick(history->viewport(), Qt::LeftButton, Qt::NoModifier, hit.center());
+        const auto selected = history->selectedItems();
+        return selected.size() == 1 && selected.first() == item && history->currentItem() == item;
+    }
+    return false;
+}
+
+bool typeVcsDraftField(QLineEdit *field, const QString &value)
+{
+    if (!field || !field->isVisible() || !field->isEnabled()) return false;
+    QWidget *owner = field->window();
+    if (!owner) return false;
+    QTest::mouseClick(field, Qt::LeftButton);
+    QApplication::processEvents();
+    if (owner->focusWidget() != field) return false;
+    if (QApplication::activeWindow() != owner) {
+        owner->activateWindow();
+        if (!QTest::qWaitForWindowActive(owner)) return false;
+    }
+    if (!field->hasFocus()) return false;
+    QTest::keySequence(field, QKeySequence::SelectAll);
+    if (value.isEmpty()) QTest::keyClick(field, Qt::Key_Backspace);
+    else QTest::keyClicks(field, value);
+    return field->text() == value;
+}
+
+bool historyDraftSummaryShows(QLabel *summary, const QString &left, const QString &right)
+{
+    if (!summary || !summary->isVisible()) return false;
+    const QString full = summary->text() + QLatin1Char('\n') + summary->toolTip();
+    return summary->text().contains(QStringLiteral("左")) && summary->text().contains(QStringLiteral("右"))
+        && full.contains(left) && full.contains(right);
 }
 
 QByteArray readFile(const QString &path)
@@ -818,6 +863,10 @@ private slots:
         backend->setChanges({change("M")});
         VcsView view(directory.path(), backend);
         view.setMode(VcsView::Mode::History);
+        view.resize(1250, 750);
+        view.show();
+        view.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&view));
         auto *list = view.findChild<QTreeWidget *>("vcsCommits");
         auto *more = view.findChild<QPushButton *>("vcsLoadMore");
         QVERIFY(list && more);
@@ -830,13 +879,20 @@ private slots:
         QTreeWidgetItem *selected = list->currentItem();
         QVERIFY(selected);
         QVERIFY(more->isEnabled());
-        QTest::mouseClick(more, Qt::LeftButton);
+        QVERIFY(more->isVisibleTo(&view));
+        const QPoint clickPoint = more->rect().center();
+        QVERIFY(more->rect().contains(clickPoint));
+        QVERIFY(more->visibleRegion().contains(clickPoint));
+        QVERIFY(view.childAt(more->mapTo(&view, clickPoint)) == more);
+        QSignalSpy clicks(more, &QPushButton::clicked);
+        QTest::mouseClick(more, Qt::LeftButton, Qt::NoModifier, clickPoint);
+        QCOMPARE(clicks.size(), 1);
         QTRY_COMPARE(list->topLevelItemCount(), 105);
         QTRY_VERIFY(!view.isBusy());
         QCOMPARE(backend->logCalls().size(), 2);
         QCOMPARE(backend->logCalls().last().skip, 100);
         QCOMPARE(backend->logCalls().last().limit, 100);
-        QCOMPARE(list->currentItem(), selected);
+        QVERIFY(list->currentItem() == selected);
         QCOMPARE(backend->diffCalls().size(), 1);
         QVERIFY(!more->isEnabled());
         const QString screenshot = qEnvironmentVariable("LQCOMPARE_VCS_SCREENSHOT_PATH");
@@ -846,6 +902,162 @@ private slots:
             QTest::qWait(50);
             QVERIFY(view.grab().save(screenshot));
         }
+    }
+
+    void historyCompactLayoutProvidesTwoCompleteRows_data()
+    {
+        QTest::addColumn<bool>("largerFont");
+        QTest::addColumn<bool>("request640x480");
+        QTest::newRow("advertised-minimum") << false << false;
+        QTest::newRow("compact-640x480-request") << false << true;
+        QTest::newRow("advertised-minimum-larger-font") << true << false;
+    }
+
+    void historyCompactLayoutProvidesTwoCompleteRows()
+    {
+        QFETCH(bool, largerFont);
+        QFETCH(bool, request640x480);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        auto backend = QSharedPointer<FakeBackend>::create();
+        backend->setRoot(directory.path());
+        QVector<Commit> entries;
+        for (int i = 0; i < 105; ++i)
+            entries.append(commit(QStringLiteral("%1").arg(i + 1, 40, 16, QLatin1Char('0')),
+                                  {QString(40, 'f')}));
+        backend->setCommits(entries);
+        backend->setChanges({change("M")});
+        VcsView view(directory.path(), backend);
+        if (largerFont) {
+            QFont font = view.font();
+            if (font.pixelSize() > 0) font.setPixelSize(font.pixelSize() + 4);
+            else font.setPointSizeF(qMax(14.0, font.pointSizeF() + 4.0));
+            view.setFont(font);
+        }
+        view.setMode(VcsView::History);
+        view.resize(1250, 750);
+        view.show();
+        view.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&view));
+        auto *list = view.findChild<QTreeWidget *>("vcsCommits");
+        auto *more = view.findChild<QPushButton *>("vcsLoadMore");
+        auto *apply = view.findChild<QPushButton *>("vcsApplyHistoryFilters");
+        auto *path = view.findChild<QLineEdit *>("vcsPath");
+        auto *left = view.findChild<QLineEdit *>("vcsLeftRevision");
+        auto *right = view.findChild<QLineEdit *>("vcsRightRevision");
+        auto *useLeft = view.findChild<QPushButton *>("vcsHistoryUseLeftRevision");
+        auto *useRight = view.findChild<QPushButton *>("vcsHistoryUseRightRevision");
+        auto *compare = view.findChild<QPushButton *>("vcsHistoryCompareRevisions");
+        auto *summary = view.findChild<QLabel *>("vcsHistoryRevisionDraftSummary");
+        QVERIFY(list && more && apply && path && left && right);
+        const bool hasPicks = useLeft || useRight || compare || summary;
+        if (hasPicks) QVERIFY(useLeft && useRight && compare && summary);
+        QTRY_COMPARE(list->topLevelItemCount(), 100);
+        QTRY_VERIFY(!view.isBusy());
+        QCOMPARE(backend->logCalls().size(), 1);
+        QCOMPARE(backend->diffCalls().size(), 1);
+        auto *first = list->topLevelItem(0);
+        auto *second = list->topLevelItem(1);
+        QVERIFY(first && second && list->currentItem() == first && first->isSelected());
+
+        const auto resizeToCompact = [&] {
+            QApplication::processEvents();
+            const QSize minimum = view.minimumSizeHint().expandedTo(view.minimumSize());
+            const QSize requested = request640x480 ? QSize(640, 480) : minimum;
+            view.resize(requested);
+            QApplication::processEvents();
+            qInfo() << "History compact requested/actual/minimum" << requested << view.size()
+                    << view.minimumSizeHint() << view.minimumSize()
+                    << "rows viewport" << list->viewport()->rect()
+                    << "first/second" << list->visualItemRect(first) << list->visualItemRect(second);
+            return minimum.isValid() && !minimum.isEmpty()
+                && view.size() == requested.expandedTo(view.minimumSize())
+                && view.isVisible() && view.isActiveWindow();
+        };
+        const auto fullyVisible = [&](QWidget *widget, bool actionable) {
+            if (!widget || !widget->isVisibleTo(&view) || widget->rect().isEmpty()) return false;
+            const QRect mapped(widget->mapTo(&view, QPoint()), widget->size());
+            return view.rect().contains(mapped)
+                && QRegion(widget->rect()).subtracted(widget->visibleRegion()).isEmpty()
+                && (!actionable || (widget->isEnabled() && view.childAt(mapped.center()) == widget));
+        };
+        const auto summaryFits = [&] {
+            return !hasPicks || (fullyVisible(summary, false)
+                && summary->height() >= qMax(summary->minimumSizeHint().height(),
+                                              summary->heightForWidth(summary->width()))
+                && historyDraftSummaryShows(summary, left->text(), right->text()));
+        };
+        const auto fullRowHit = [&](QTreeWidgetItem *item) {
+            const QRect full = list->visualItemRect(item);
+            const QRect hit = full.intersected(list->viewport()->rect());
+            if (hit.isEmpty() || hit.height() != full.height()
+                || list->itemAt(hit.center()) != item
+                || view.childAt(list->viewport()->mapTo(&view, hit.center())) != list->viewport()) return QRect();
+            return hit;
+        };
+        const auto twoRowsFit = [&] { return !fullRowHit(first).isEmpty() && !fullRowHit(second).isEmpty(); };
+        QVERIFY(resizeToCompact());
+        QVERIFY2(twoRowsFit(), "At the compact/minimum window size, two whole History rows must be visible and directly hit-testable");
+        QVERIFY(fullyVisible(more, true) && fullyVisible(apply, true));
+        if (hasPicks) {
+            QVERIFY(fullyVisible(useLeft, true) && fullyVisible(useRight, true)
+                    && fullyVisible(compare, true) && summaryFits());
+            QSignalSpy picked(useLeft, &QPushButton::clicked);
+            QTest::mouseClick(useLeft, Qt::LeftButton, Qt::NoModifier, useLeft->rect().center());
+            QCOMPARE(picked.size(), 1);
+            QCOMPARE(left->text(), entries[0].id);
+            QCOMPARE(backend->logCalls().size(), 1);
+            QCOMPARE(backend->diffCalls().size(), 1);
+            QVERIFY(resizeToCompact() && twoRowsFit() && summaryFits());
+        }
+        const QRect target = fullRowHit(second);
+        QVERIFY(!target.isEmpty());
+        QTest::mouseClick(list->viewport(), Qt::LeftButton, Qt::NoModifier, target.center());
+        QTRY_VERIFY(!view.isBusy());
+        QVERIFY(list->currentItem() == second);
+        QVERIFY(second->isSelected());
+        QCOMPARE(backend->diffCalls().size(), 2);
+        QCOMPARE(backend->diffCalls().last().right.revision, entries[1].id);
+        if (hasPicks) {
+            QVERIFY(fullyVisible(useRight, true));
+            QSignalSpy picked(useRight, &QPushButton::clicked);
+            QTest::mouseClick(useRight, Qt::LeftButton, Qt::NoModifier, useRight->rect().center());
+            QCOMPARE(picked.size(), 1);
+            QCOMPARE(left->text(), entries[0].id);
+            QCOMPARE(right->text(), entries[1].id);
+            QCOMPARE(backend->logCalls().size(), 1);
+            QCOMPARE(backend->diffCalls().size(), 2);
+            QVERIFY(resizeToCompact() && twoRowsFit() && summaryFits());
+        }
+        QVERIFY(fullyVisible(more, true));
+        QSignalSpy clicks(more, &QPushButton::clicked);
+        QTest::mouseClick(more, Qt::LeftButton, Qt::NoModifier, more->rect().center());
+        QCOMPARE(clicks.size(), 1);
+        QTRY_COMPARE(list->topLevelItemCount(), 105);
+        QTRY_VERIFY(!view.isBusy());
+        QCOMPARE(backend->logCalls().size(), 2);
+        QCOMPARE(backend->logCalls().last().skip, 100);
+        QCOMPARE(backend->logCalls().last().limit, 100);
+        QCOMPARE(backend->diffCalls().size(), 2);
+        QVERIFY(list->currentItem() == second);
+        QVERIFY(second->isSelected() && !more->isEnabled());
+        if (hasPicks) {
+            // An ordinary unapplied path adds a third, explanatory summary
+            // line; it must fit at the freshly advertised minimum as well.
+            QVERIFY(typeVcsDraftField(path, directory.filePath("unapplied draft")));
+            QVERIFY(!useLeft->isEnabled() && !useRight->isEnabled() && !compare->isEnabled());
+            QVERIFY(resizeToCompact() && twoRowsFit() && summaryFits());
+            QVERIFY(summary->text().contains(QStringLiteral("请刷新日志")));
+            QVERIFY(typeVcsDraftField(path, directory.path()));
+            QVERIFY(resizeToCompact() && twoRowsFit() && summaryFits());
+            QVERIFY(fullyVisible(compare, true));
+            QCOMPARE(left->text(), entries[0].id);
+            QCOMPARE(right->text(), entries[1].id);
+            QCOMPARE(backend->logCalls().size(), 2);
+            QCOMPARE(backend->diffCalls().size(), 2);
+            QVERIFY(list->currentItem() == second);
+        }
+        QVERIFY(!backend->calledOnGui.load());
     }
 
     void revisionReferenceBrowserUsesExactStoredNames_data()
@@ -2225,6 +2437,386 @@ private slots:
         QCOMPARE(after, index);
         QVERIFY2(fixture.command({"status", "--porcelain=v1", "-z"}, &after), qPrintable(fixture.error));
         QCOMPARE(after, status);
+    }
+
+    void historyCommitSelectionsUseExactRevisionDrafts_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::newRow("nonadjacent-history-commits-old-to-new") << 0;
+        QTest::newRow("explicit-reverse-side-selection-not-chronological-sort") << 1;
+        QTest::newRow("same-selected-commit-direct-empty-result") << 2;
+        QTest::newRow("unapplied-path-draft-mismatch-and-recovery") << 3;
+        QTest::newRow("existing-parent-history-and-manual-direct-control") << 4;
+    }
+
+    void historyCommitSelectionsUseExactRevisionDrafts()
+    {
+        QFETCH(int, mode);
+        const QString git = QStandardPaths::findExecutable(QStringLiteral("git"));
+        if (git.isEmpty()) QSKIP("Real Git fixture skipped: git executable unavailable");
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        ViewGitFixture fixture(git, directory.path());
+        QVERIFY2(fixture.init(), qPrintable(fixture.error));
+        QVERIFY(QDir(directory.path()).mkdir("scope"));
+        QVERIFY(QDir(directory.path()).mkdir("outside"));
+        const QString file = QStringLiteral("scope/report.txt");
+        const QString outside = QStringLiteral("outside/other.txt");
+        const QByteArray oldBytes("older endpoint bytes\n"), middleBytes("middle parent bytes\n"),
+            newBytes("newer endpoint bytes\n");
+        const auto write = [&](const QString &name, const QByteArray &bytes) {
+            QFile output(directory.filePath(name));
+            return output.open(QIODevice::WriteOnly | QIODevice::Truncate) && output.write(bytes) == bytes.size();
+        };
+        const auto makeCommit = [&](const QByteArray &bytes, const QByteArray &outsideBytes, const QString &message) {
+            QByteArray head;
+            if (!write(file, bytes) || !write(outside, outsideBytes)
+                || !fixture.command({"add", "--", file, outside})
+                || !fixture.command({"commit", "-q", "-m", message})
+                || !fixture.command({"rev-parse", "HEAD"}, &head)) return QString();
+            return QString::fromLatin1(head).trimmed();
+        };
+        const QString a = makeCommit(oldBytes, "outside old\n", QStringLiteral("Older revision"));
+        QVERIFY2(!a.isEmpty(), qPrintable(fixture.error));
+        const QString b = makeCommit(middleBytes, "outside middle\n", QStringLiteral("Middle parent"));
+        QVERIFY2(!b.isEmpty() && b != a, qPrintable(fixture.error));
+        const QString c = makeCommit(newBytes, "outside new\n", QStringLiteral("Newer revision"));
+        QVERIFY2(!c.isEmpty() && c != a && c != b, qPrintable(fixture.error));
+        const QByteArray working("working tree not a selected revision\n");
+        QVERIFY(write(file, working));
+        QByteArray head, refs, index, porcelain, remote;
+        QVERIFY2(fixture.command({"rev-parse", "HEAD"}, &head), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"show-ref"}, &refs), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"ls-files", "--stage", "-z"}, &index), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"status", "--porcelain=v1", "-z"}, &porcelain), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"remote"}, &remote), qPrintable(fixture.error));
+        QVERIFY(remote.trimmed().isEmpty());
+        const QByteArray headBytes = readFile(directory.filePath(".git/HEAD"));
+        const QByteArray indexBytes = readFile(directory.filePath(".git/index"));
+        const QByteArray configBytes = readFile(directory.filePath(".git/config"));
+        QVERIFY(!headBytes.isEmpty() && !indexBytes.isEmpty() && !configBytes.isEmpty());
+        const auto unchanged = [&] {
+            QByteArray after;
+            return readFile(directory.filePath(file)) == working
+                && readFile(directory.filePath(outside)) == QByteArray("outside new\n")
+                && readFile(directory.filePath(".git/HEAD")) == headBytes
+                && readFile(directory.filePath(".git/index")) == indexBytes
+                && readFile(directory.filePath(".git/config")) == configBytes
+                && fixture.command({"rev-parse", "HEAD"}, &after) && after == head
+                && fixture.command({"show-ref"}, &after) && after == refs
+                && fixture.command({"ls-files", "--stage", "-z"}, &after) && after == index
+                && fixture.command({"status", "--porcelain=v1", "-z"}, &after) && after == porcelain;
+        };
+
+        const QString requestedPath = directory.filePath("scope");
+        VcsView view(requestedPath);
+        view.setMode(VcsView::History);
+        view.resize(1250, 750);
+        view.show();
+        view.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&view));
+        auto *history = view.findChild<QTreeWidget *>("vcsCommits");
+        auto *files = view.findChild<QTreeWidget *>("vcsChanges");
+        auto *details = view.findChild<QPlainTextEdit *>("vcsCommitDetails");
+        auto *direction = view.findChild<QLabel *>("vcsDirection");
+        auto *compare = view.findChild<QPushButton *>("vcsCompare");
+        auto *refresh = view.findChild<QPushButton *>("vcsRefresh");
+        auto *left = view.findChild<QLineEdit *>("vcsLeftRevision");
+        auto *right = view.findChild<QLineEdit *>("vcsRightRevision");
+        auto *path = view.findChild<QLineEdit *>("vcsPath");
+        auto *modeCombo = view.findChild<QComboBox *>("vcsMode");
+        QVERIFY(history && files && details && direction && compare && refresh && left && right && path && modeCombo);
+        QTRY_COMPARE_WITH_TIMEOUT(history->topLevelItemCount(), 3, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        QVERIFY(chooseHistoryCommit(history, c));
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        QCOMPARE(files->topLevelItemCount(), 1);
+        QCOMPARE(files->topLevelItem(0)->text(2), file);
+        QVERIFY(details->toPlainText().contains(c) && direction->text().contains(b.left(12)));
+        QSignalSpy comparisons(&view, &VcsView::compareRequested);
+        QSignalSpy errors(&view, &VcsView::errorOccurred);
+        // Existing actual native single-commit / first-parent workflow must
+        // continue to work before any new two-revision control is exercised.
+        QVERIFY(compare->isEnabled());
+        QTest::mouseClick(compare, Qt::LeftButton);
+        QTRY_COMPARE_WITH_TIMEOUT(comparisons.size(), 1, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        const auto parent = qvariant_cast<Comparison>(comparisons.first().at(0));
+        QVERIFY(parent.lifetime);
+        QCOMPARE(readFile(parent.leftPath), middleBytes);
+        QCOMPARE(readFile(parent.rightPath), newBytes);
+        QVERIFY(parent.leftLabel.contains(b.left(12)) && parent.rightLabel.contains(c.left(12)));
+        QVERIFY(unchanged());
+
+        QString wantedLeft, wantedRight;
+        if (mode == 4) {
+            // Existing manual entry / direct-revision comparison control.
+            QVERIFY(chooseVcsFilterComboItem(modeCombo, int(VcsView::Revisions)));
+            QTRY_VERIFY(!view.isBusy());
+            wantedLeft = a;
+            wantedRight = c;
+            QVERIFY(typeVcsDraftField(left, wantedLeft) && typeVcsDraftField(right, wantedRight));
+            QTest::mouseClick(refresh, Qt::LeftButton);
+        } else {
+            auto *useLeft = view.findChild<QPushButton *>("vcsHistoryUseLeftRevision");
+            auto *useRight = view.findChild<QPushButton *>("vcsHistoryUseRightRevision");
+            auto *compareDraft = view.findChild<QPushButton *>("vcsHistoryCompareRevisions");
+            auto *summary = view.findChild<QLabel *>("vcsHistoryRevisionDraftSummary");
+            QVERIFY2(useLeft && useRight && compareDraft && summary && useLeft->isVisible() && useRight->isVisible()
+                     && compareDraft->isVisible() && summary->isVisible(),
+                     "Missing actual History use-left/use-right and explicit compare draft controls");
+            QVERIFY(historyDraftSummaryShows(summary, left->text(), right->text()));
+            wantedLeft = mode == 1 ? c : mode == 2 ? b : a;
+            wantedRight = mode == 1 ? a : mode == 2 ? b : c;
+            const QString initialRight = right->text();
+            QVERIFY(chooseHistoryCommit(history, wantedLeft));
+            QTRY_VERIFY(!view.isBusy());
+            QCOMPARE(files->topLevelItemCount(), 1);
+            QVERIFY(details->toPlainText().contains(wantedLeft) && useLeft->isEnabled());
+            const auto *leftHistorySelection = history->currentItem();
+            const auto *leftParentRow = files->currentItem();
+            const QString leftParentDirection = direction->text();
+            const QString leftParentDetails = details->toPlainText();
+            QTest::mouseClick(useLeft, Qt::LeftButton);
+            QVERIFY(!view.isBusy() && view.mode() == VcsView::History);
+            QCOMPARE(left->text(), wantedLeft);
+            QCOMPARE(right->text(), initialRight);
+            QVERIFY(historyDraftSummaryShows(summary, wantedLeft, initialRight));
+            QVERIFY(history->currentItem() == leftHistorySelection && leftHistorySelection->isSelected()
+                     && files->currentItem() == leftParentRow);
+            QCOMPARE(direction->text(), leftParentDirection);
+            QCOMPARE(details->toPlainText(), leftParentDetails);
+            QCOMPARE(comparisons.size(), 1);
+
+            if (mode == 3) {
+                // A different existing directory inside the same repository
+                // is still a different *unapplied* path scope.
+                QVERIFY(typeVcsDraftField(path, directory.filePath("outside")));
+                QVERIFY(!view.isBusy() && view.mode() == VcsView::History);
+                QVERIFY(!useLeft->isEnabled() && !useRight->isEnabled() && !compareDraft->isEnabled());
+                QVERIFY(history->currentItem() == leftHistorySelection && files->currentItem() == leftParentRow);
+                QCOMPARE(left->text(), wantedLeft);
+                QCOMPARE(right->text(), initialRight);
+                QCOMPARE(direction->text(), leftParentDirection);
+                QCOMPARE(details->toPlainText(), leftParentDetails);
+                QCOMPARE(comparisons.size(), 1);
+                QVERIFY(typeVcsDraftField(path, requestedPath));
+                QVERIFY(useLeft->isEnabled() && useRight->isEnabled());
+                QCOMPARE(left->text(), wantedLeft);
+                QCOMPARE(right->text(), initialRight);
+            }
+            QVERIFY(chooseHistoryCommit(history, wantedRight));
+            QTRY_VERIFY(!view.isBusy());
+            QCOMPARE(files->topLevelItemCount(), 1);
+            QVERIFY(details->toPlainText().contains(wantedRight) && useRight->isEnabled());
+            auto *rightHistorySelection = history->currentItem();
+            auto *rightParentRow = files->currentItem();
+            const QString rightParentDirection = direction->text();
+            const QString rightParentDetails = details->toPlainText();
+            QTest::mouseClick(useRight, Qt::LeftButton);
+            QVERIFY(!view.isBusy() && view.mode() == VcsView::History);
+            QCOMPARE(left->text(), wantedLeft);
+            QCOMPARE(right->text(), wantedRight);
+            QVERIFY(historyDraftSummaryShows(summary, wantedLeft, wantedRight));
+            QVERIFY(history->currentItem() == rightHistorySelection && rightHistorySelection->isSelected()
+                     && files->currentItem() == rightParentRow);
+            QCOMPARE(direction->text(), rightParentDirection);
+            QCOMPARE(details->toPlainText(), rightParentDetails);
+            QCOMPARE(comparisons.size(), 1);
+            QCOMPARE(path->text(), requestedPath);
+            QVERIFY(compareDraft->isEnabled());
+            QTest::mouseClick(compareDraft, Qt::LeftButton);
+            QCOMPARE(view.mode(), VcsView::Revisions);
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        QCOMPARE(view.mode(), VcsView::Revisions);
+        QCOMPARE(left->text(), wantedLeft);
+        QCOMPARE(right->text(), wantedRight);
+        QCOMPARE(path->text(), requestedPath);
+        QVERIFY(direction->text().contains(wantedLeft) && direction->text().contains(wantedRight));
+        if (mode == 2) {
+            QCOMPARE(files->topLevelItemCount(), 0);
+            QVERIFY(!compare->isEnabled());
+            QCOMPARE(comparisons.size(), 1);
+        } else {
+            QCOMPARE(files->topLevelItemCount(), 1);
+            QCOMPARE(files->topLevelItem(0)->text(2), file);
+            QVERIFY(compare->isEnabled());
+            QTest::mouseClick(compare, Qt::LeftButton);
+            QTRY_COMPARE_WITH_TIMEOUT(comparisons.size(), 2, 10000);
+            QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+            const auto snapshot = qvariant_cast<Comparison>(comparisons.last().at(0));
+            QVERIFY(snapshot.lifetime);
+            QCOMPARE(readFile(snapshot.leftPath), mode == 1 ? newBytes : oldBytes);
+            QCOMPARE(readFile(snapshot.rightPath), mode == 1 ? oldBytes : newBytes);
+            QVERIFY(snapshot.leftLabel.contains(wantedLeft.left(12)) && snapshot.rightLabel.contains(wantedRight.left(12)));
+            QVERIFY(snapshot.leftLabel.endsWith(file) && snapshot.rightLabel.endsWith(file));
+        }
+        QCOMPARE(errors.size(), 0);
+        QVERIFY(unchanged());
+    }
+
+    void historyRevisionDraftPicksDoNotQueryOrUseStaleRows_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::newRow("manual-drafts-and-applied-history-filters-retained") << 0;
+        QTest::newRow("parent-diff-in-flight-disables-history-picks") << 1;
+        QTest::newRow("pagination-retains-picked-side-and-exact-later-id") << 2;
+    }
+
+    void historyRevisionDraftPicksDoNotQueryOrUseStaleRows()
+    {
+        QFETCH(int, mode);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        auto backend = QSharedPointer<FakeBackend>::create();
+        backend->setRoot(directory.path());
+        backend->setChanges({change("M", "file.txt")});
+        const QString first(40, 'a'), second(40, 'b'), third(40, 'c');
+        QVector<Commit> entries;
+        if (mode == 2) {
+            for (int i = 0; i < 105; ++i) {
+                const QString id = QStringLiteral("%1").arg(i + 1, 40, 16, QLatin1Char('0'));
+                entries.append(commit(id, {QString(40, 'f')}));
+            }
+        } else {
+            auto newest = commit(first, {second});
+            newest.author = QStringLiteral("Bob");
+            auto middle = commit(second, {third});
+            middle.author = QStringLiteral("Alice");
+            auto oldest = commit(third);
+            oldest.author = QStringLiteral("Alice");
+            entries = {newest, middle, oldest};
+        }
+        backend->setCommits(entries);
+        VcsView view(directory.path(), backend);
+        view.setMode(mode == 0 ? VcsView::Revisions : VcsView::History);
+        view.resize(1250, 750);
+        view.show();
+        view.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&view));
+        auto *history = view.findChild<QTreeWidget *>("vcsCommits");
+        auto *files = view.findChild<QTreeWidget *>("vcsChanges");
+        auto *details = view.findChild<QPlainTextEdit *>("vcsCommitDetails");
+        auto *direction = view.findChild<QLabel *>("vcsDirection");
+        auto *left = view.findChild<QLineEdit *>("vcsLeftRevision");
+        auto *right = view.findChild<QLineEdit *>("vcsRightRevision");
+        auto *path = view.findChild<QLineEdit *>("vcsPath");
+        auto *combo = view.findChild<QComboBox *>("vcsMode");
+        auto *author = view.findChild<QLineEdit *>("vcsHistoryAuthorFilter");
+        auto *apply = view.findChild<QPushButton *>("vcsApplyHistoryFilters");
+        auto *more = view.findChild<QPushButton *>("vcsLoadMore");
+        QVERIFY(history && files && details && direction && left && right && path && combo && author && apply && more);
+        QTRY_VERIFY(!view.isBusy());
+        if (mode == 0) {
+            QVERIFY(typeVcsDraftField(left, QStringLiteral("manual-left-draft")));
+            QVERIFY(typeVcsDraftField(right, QStringLiteral("manual-right-draft")));
+            QVERIFY(chooseVcsFilterComboItem(combo, int(VcsView::History)));
+        }
+        QTRY_COMPARE(history->topLevelItemCount(), mode == 2 ? 100 : 3);
+        QTRY_VERIFY(!view.isBusy());
+        QCOMPARE(files->topLevelItemCount(), 1);
+        auto *useLeft = view.findChild<QPushButton *>("vcsHistoryUseLeftRevision");
+        auto *useRight = view.findChild<QPushButton *>("vcsHistoryUseRightRevision");
+        auto *compareDraft = view.findChild<QPushButton *>("vcsHistoryCompareRevisions");
+        auto *summary = view.findChild<QLabel *>("vcsHistoryRevisionDraftSummary");
+        QVERIFY2(useLeft && useRight && compareDraft && summary && useLeft->isVisible() && useRight->isVisible()
+                 && compareDraft->isVisible() && summary->isVisible(),
+                 "Missing actual History revision draft pick controls");
+        QVERIFY(historyDraftSummaryShows(summary, left->text(), right->text()));
+        QSignalSpy comparisons(&view, &VcsView::compareRequested);
+        QSignalSpy errors(&view, &VcsView::errorOccurred);
+        const auto pick = [&](QPushButton *button, const QString &id, bool pickingLeft) {
+            const auto *historyRow = history->currentItem();
+            if (!historyRow || !historyRow->isSelected() || historyRow->toolTip(0) != id || !button->isEnabled()) return false;
+            const auto *fileRow = files->currentItem();
+            const QString oldDetails = details->toPlainText(), oldDirection = direction->text();
+            const QString other = (pickingLeft ? right : left)->text();
+            const int logs = backend->logCalls().size(), diff = backend->diffCalls().size();
+            const int reads = backend->contentCalls().size(), detections = backend->detectCalls();
+            QTest::mouseClick(button, Qt::LeftButton);
+            return !view.isBusy() && view.mode() == VcsView::History
+                && (pickingLeft ? left : right)->text() == id
+                && (pickingLeft ? right : left)->text() == other
+                && historyDraftSummaryShows(summary, left->text(), right->text())
+                && history->currentItem() == historyRow && historyRow->isSelected()
+                && files->currentItem() == fileRow && details->toPlainText() == oldDetails
+                && direction->text() == oldDirection && backend->logCalls().size() == logs
+                && backend->diffCalls().size() == diff && backend->contentCalls().size() == reads
+                && backend->detectCalls() == detections && comparisons.isEmpty();
+        };
+
+        if (mode == 0) {
+            QCOMPARE(left->text(), QStringLiteral("manual-left-draft"));
+            QCOMPARE(right->text(), QStringLiteral("manual-right-draft"));
+            QVERIFY(chooseHistoryCommit(history, third));
+            QTRY_VERIFY(!view.isBusy());
+            QVERIFY(pick(useLeft, third, true));
+            QCOMPARE(right->text(), QStringLiteral("manual-right-draft"));
+
+            // A submitted no-hit query leaves no loaded row to pick; the
+            // previously chosen left draft remains available for later use.
+            QVERIFY(typeVcsDraftField(author, QStringLiteral("no-such-fixture-author")));
+            QTest::mouseClick(apply, Qt::LeftButton);
+            QTRY_VERIFY(!view.isBusy());
+            QCOMPARE(history->topLevelItemCount(), 0);
+            QVERIFY(history->selectedItems().isEmpty() && !useLeft->isEnabled() && !useRight->isEnabled());
+            QCOMPARE(left->text(), third);
+            QCOMPARE(right->text(), QStringLiteral("manual-right-draft"));
+            QVERIFY(historyDraftSummaryShows(summary, left->text(), right->text()));
+            QVERIFY(typeVcsDraftField(author, QStringLiteral("Bob")));
+            QTest::mouseClick(apply, Qt::LeftButton);
+            QTRY_COMPARE(history->topLevelItemCount(), 1);
+            QTRY_VERIFY(!view.isBusy());
+            QVERIFY(chooseHistoryCommit(history, first));
+            QVERIFY(pick(useRight, first, false));
+            QCOMPARE(left->text(), third);
+            QCOMPARE(right->text(), first);
+        } else if (mode == 1) {
+            struct Release {
+                QSharedPointer<FakeBackend> backend;
+                ~Release() { backend->releaseBlocked.store(true); QThreadPool::globalInstance()->waitForDone(); }
+            } release{backend};
+            const QString originalLeft = left->text(), originalRight = right->text();
+            backend->blockNextDiff.store(true);
+            QVERIFY(chooseHistoryCommit(history, second));
+            QTRY_VERIFY(backend->blockedEntered.load());
+            QVERIFY(view.isBusy());
+            QVERIFY(!useLeft->isEnabled() && !useRight->isEnabled() && !compareDraft->isEnabled());
+            QCOMPARE(left->text(), originalLeft);
+            QCOMPARE(right->text(), originalRight);
+            backend->releaseBlocked.store(true);
+            QTRY_VERIFY(!view.isBusy());
+            QVERIFY(backend->blockedExited.load());
+            QVERIFY(pick(useLeft, second, true));
+            QVERIFY(typeVcsDraftField(path, directory.filePath("different unsubmitted path")));
+            QVERIFY(!useLeft->isEnabled() && !useRight->isEnabled() && !compareDraft->isEnabled());
+            QCOMPARE(left->text(), second);
+            QCOMPARE(right->text(), originalRight);
+            QVERIFY(typeVcsDraftField(path, directory.path()));
+            QVERIFY(useLeft->isEnabled() && useRight->isEnabled());
+            QVERIFY(pick(useRight, second, false));
+        } else {
+            const QString leftId = entries.first().id, rightId = entries.last().id;
+            QVERIFY(chooseHistoryCommit(history, leftId));
+            QTRY_VERIFY(!view.isBusy());
+            QVERIFY(pick(useLeft, leftId, true));
+            QVERIFY(more->isEnabled());
+            QTest::mouseClick(more, Qt::LeftButton);
+            QTRY_COMPARE(history->topLevelItemCount(), 105);
+            QTRY_VERIFY(!view.isBusy());
+            QCOMPARE(left->text(), leftId);
+            QVERIFY(chooseHistoryCommit(history, rightId));
+            QTRY_VERIFY(!view.isBusy());
+            QVERIFY(pick(useRight, rightId, false));
+            QCOMPARE(left->text(), leftId);
+            QCOMPARE(right->text(), rightId);
+            QCOMPARE(backend->logCalls().last().skip, 100);
+        }
+        QCOMPARE(view.mode(), VcsView::History);
+        QVERIFY(comparisons.isEmpty() && errors.isEmpty());
+        QVERIFY(!backend->calledOnGui.load());
+        QVERIFY(backend->referenceRoots().isEmpty());
     }
 
     void historyFiltersUseAppliedQueryAndPagination_data()
