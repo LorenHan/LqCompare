@@ -14,9 +14,11 @@ class QPushButton;
 class QCheckBox;
 class QShortcut;
 class QSpinBox;
+class QTableView;
 
 namespace LqCompare {
 class TextCompareSession;
+class ModifiedLinesModel;
 
 class TextPane : public QPlainTextEdit {
     Q_OBJECT
@@ -40,6 +42,7 @@ public:
     void paintGutter(QPaintEvent *event);
 signals:
     void activated();
+    void viewportResized();
 protected:
     void resizeEvent(QResizeEvent *event) override;
     void focusInEvent(QFocusEvent *event) override;
@@ -78,9 +81,11 @@ signals:
 private:
     bool findTextWithMode(const QString &text, bool backward, bool caseSensitive, bool wholeWords);
     void refresh();
+    void refreshReview();
     void refreshActions();
     void syncHorizontalScroll(int source);
     void highlight();
+    void selectModifiedRow(int difference);
     void locate(int difference);
     void save(bool left, bool saveAs);
     void showError(const QString &message);
@@ -102,6 +107,10 @@ private:
     QPushButton *m_copyToRight = nullptr;
     QPushButton *m_copyToLeft = nullptr;
     QLabel *m_summary = nullptr;
+    QLabel *m_lineCounts = nullptr;
+    QCheckBox *m_focusEdits = nullptr;
+    QTableView *m_modifications = nullptr;
+    ModifiedLinesModel *m_modifiedLines = nullptr;
     QCheckBox *m_ignoreCase = nullptr;
     QCheckBox *m_ignoreEol = nullptr;
     QCheckBox *m_ignoreFinal = nullptr;

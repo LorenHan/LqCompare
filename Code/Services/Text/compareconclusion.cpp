@@ -149,9 +149,9 @@ QStringList validateBomPolicyTable(const QVector<BomPolicyDescriptor> &table,
 QString bomPolicyLabel(BomPolicy policy)
 {
     switch (policy) {
-    case BomPolicy::Ignore: return QObject::tr("忽略 BOM 差异");
-    case BomPolicy::TreatAsDifference: return QObject::tr("BOM 差异视为差异");
-    case BomPolicy::Automatic: return QObject::tr("按编码自动判定");
+    case BomPolicy::Ignore: return QObject::tr("Ignore BOM");
+    case BomPolicy::TreatAsDifference: return QObject::tr("Compare BOM");
+    case BomPolicy::Automatic: return QObject::tr("BOM by encoding");
     }
     return QString();
 }
@@ -309,9 +309,9 @@ QStringList validateBomSavePolicyTable(const QVector<BomSavePolicyDescriptor> &t
 QString bomSavePolicyLabel(BomSavePolicy policy)
 {
     switch (policy) {
-    case BomSavePolicy::Preserve: return QObject::tr("保存时保留原 BOM 状态");
-    case BomSavePolicy::AlwaysWrite: return QObject::tr("保存时强制写入 BOM");
-    case BomSavePolicy::NeverWrite: return QObject::tr("保存时不写入 BOM");
+    case BomSavePolicy::Preserve: return QObject::tr("Preserve BOM");
+    case BomSavePolicy::AlwaysWrite: return QObject::tr("Always write BOM");
+    case BomSavePolicy::NeverWrite: return QObject::tr("Never write BOM");
     }
     return QString();
 }

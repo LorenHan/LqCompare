@@ -34,7 +34,13 @@ public:
     /// 因此各自成块的两个非相同段**不可能**下标连续——这条判据不需要再引入
     /// 「行号是否相邻」之类的第二套口径。
     ///
-    int differenceCount() const { return m_differenceRuns.size(); }
+    // 聚焦修改时，每一对修改行都是独立的导航和复制目标。
+    int differenceCount() const { return m_focusModifications ? m_modifiedRows.size() : m_differenceRuns.size(); }
+    bool focusModifications() const { return m_focusModifications; }
+    void setFocusModifications(bool enabled);
+    const QVector<int> &modifiedRows() const { return m_modifiedRows; }
+    int differenceIndexAtRow(int row) const;
+    bool lineEndingDiffers(const Text::Row &row) const;
     /// 第 `index` 处改动在 `comparison().blocks` 里的下标区间；越界返回 -1。
     int differenceFirstBlock(int index) const;
     int differenceLastBlock(int index) const;
@@ -43,7 +49,7 @@ public:
     /// 找位置——一处改动的第二块在那个列表里同样有位置，于是光标一进第二块
     /// 就会跳到另一处去。
     int differenceIndexOfBlock(int block) const;
-    void setNavigationAnchor(int row) { m_navigationAnchor = row; }
+    void setNavigationAnchor(int row);
     bool isRefreshingRules() const { return m_refreshingRules; }
 
     bool setPaths(const QString &left, const QString &right, QString *error = nullptr);
@@ -114,6 +120,7 @@ public slots:
 
 signals:
     void comparisonChanged();
+    void focusModificationsChanged();
     void currentDifferenceChanged(int index);
     void pathsChanged();
     void readOnlyChanged();
@@ -161,6 +168,8 @@ private:
     bool m_refreshingRules = false;
     /// 每一处改动对应的块下标区间（闭区间），见 `differenceCount()`。
     QVector<Text::DifferenceRun> m_differenceRuns;
+    QVector<int> m_modifiedRows;
+    bool m_focusModifications = false;
     QVector<BufferState> m_undo;
     QVector<BufferState> m_redo;
     bool m_leftReadOnly = false;

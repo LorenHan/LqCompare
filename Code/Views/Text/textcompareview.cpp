@@ -1,10 +1,13 @@
 #include "textcompareview.h"
+#include "intraline.h"
 #include "linesimilarity.h"
 #include "textcomparesession.h"
 #include "confirmedsavepath.h"
 #include "saveapproval.h"
 #include "edittools.h"
 
+#include <QAbstractTableModel>
+#include <QCache>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
@@ -12,6 +15,7 @@
 #include <QFileDialog>
 #include <QFontDatabase>
 #include <QHBoxLayout>
+#include <QHeaderView>
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
@@ -27,6 +31,7 @@
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
+#include <QTableView>
 #include <QTextBlock>
 #include <QTextOption>
 #include <QVBoxLayout>
@@ -115,6 +120,80 @@ QString TextCompareView::whitespaceLabel(Text::Whitespace mode)
     return TextCompareView::tr("Exact whitespace");
 }
 
+// 主窗格和修改列表共用同一组字符边界，只计算可见行，滚动时复用最近的结果。
+class ModifiedLinesModel : public QAbstractTableModel {
+public:
+    ModifiedLinesModel(TextCompareSession *session, QObject *parent)
+        : QAbstractTableModel(parent), m_session(session) {}
+
+    void refresh()
+    {
+        beginResetModel();
+        m_cache.clear();
+        m_count = m_session->modifiedRows().size();
+        endResetModel();
+    }
+    int rowCount(const QModelIndex &parent = {}) const override { return parent.isValid() ? 0 : m_count; }
+    int columnCount(const QModelIndex &parent = {}) const override { return parent.isValid() ? 0 : 4; }
+    QVariant headerData(int section, Qt::Orientation orientation, int role) const override
+    {
+        if (orientation != Qt::Horizontal || role != Qt::DisplayRole) return {};
+        switch (section) {
+        case 0: return tr("Left line");
+        case 1: return tr("Before");
+        case 2: return tr("Right line");
+        case 3: return tr("After");
+        }
+        return {};
+    }
+    const Text::InlineResult &changesAt(int alignedRow) const
+    {
+        if (auto *found = m_cache.object(alignedRow)) return *found;
+        const auto &row = m_session->comparison().rows.at(alignedRow);
+        auto *result = new Text::InlineResult(Text::inlineChanges(
+            m_session->leftDocument().lines().at(row.leftLine).text,
+            m_session->rightDocument().lines().at(row.rightLine).text));
+        m_cache.insert(alignedRow, result);
+        return *result;
+    }
+    QVariant data(const QModelIndex &index, int role) const override
+    {
+        if (!index.isValid() || role != Qt::DisplayRole) return {};
+        const int aligned = m_session->modifiedRows().at(index.row());
+        const auto &row = m_session->comparison().rows.at(aligned);
+        if (index.column() == 0) return row.leftLine + 1;
+        if (index.column() == 2) return row.rightLine + 1;
+        const bool left = index.column() == 1;
+        const auto &line = left ? m_session->leftDocument().lines().at(row.leftLine)
+                                : m_session->rightDocument().lines().at(row.rightLine);
+        const auto &diff = changesAt(aligned);
+        QStringList parts;
+        if (diff.limited) parts << tr("Approx.");
+        for (const auto &change : diff.changes) {
+            const int start = left ? change.leftStart : change.rightStart;
+            const int length = left ? change.leftLength : change.rightLength;
+            QString value = length ? displayLine(line.text.mid(start, length)) : QStringLiteral("∅");
+            value.replace(QLatin1Char(' '), QChar(0x00b7));
+            value.replace(QLatin1Char('\t'), QChar(0x2192));
+            parts << tr("Col %1  %2").arg(start + 1).arg(value);
+        }
+        if (m_session->lineEndingDiffers(row)) {
+            switch (line.eol) {
+            case Text::Eol::CRLF: parts << QStringLiteral("CRLF"); break;
+            case Text::Eol::LF: parts << QStringLiteral("LF"); break;
+            case Text::Eol::CR: parts << QStringLiteral("CR"); break;
+            case Text::Eol::None: parts << tr("No newline"); break;
+            }
+        }
+        return parts.join(QStringLiteral("    |    "));
+    }
+
+private:
+    TextCompareSession *m_session;
+    int m_count = 0;
+    mutable QCache<int, Text::InlineResult> m_cache{256};
+};
+
 TextPane::TextPane(QWidget *parent) : QPlainTextEdit(parent), m_gutter(new Gutter(this))
 {
     setReadOnly(true);
@@ -145,7 +224,12 @@ void TextPane::updateGutter()
     m_gutter->setGeometry(rect.left(), rect.top(), m_gutterWidth, rect.height());
     m_gutter->update();
 }
-void TextPane::resizeEvent(QResizeEvent *event) { QPlainTextEdit::resizeEvent(event); updateGutter(); }
+void TextPane::resizeEvent(QResizeEvent *event)
+{
+    QPlainTextEdit::resizeEvent(event);
+    updateGutter();
+    emit viewportResized();
+}
 void TextPane::focusInEvent(QFocusEvent *event) { QPlainTextEdit::focusInEvent(event); emit activated(); }
 QMimeData *TextPane::createMimeDataFromSelection() const
 {
@@ -183,7 +267,9 @@ void TextPane::paintGutter(QPaintEvent *event)
 {
     QPainter painter(m_gutter);
     painter.fillRect(event->rect(), palette().alternateBase());
-    painter.setPen(palette().color(QPalette::Disabled, QPalette::Text));
+    auto numberColor = palette().color(QPalette::Text);
+    numberColor.setAlpha(180);
+    painter.setPen(numberColor);
     QTextBlock block = firstVisibleBlock();
     while (block.isValid()) {
         const QRectF geometry = blockBoundingGeometry(block).translated(contentOffset());
@@ -391,6 +477,45 @@ TextCompareView::TextCompareView(TextCompareSession *session, QWidget *parent)
             m_panes[side]->horizontalScrollBar()->setValue(horizontal[side]);
         }
     });
+    auto *review = new QHBoxLayout;
+    m_focusEdits = new QCheckBox(tr("Focus edits"), this);
+    m_focusEdits->setObjectName(QStringLiteral("focusModifications"));
+    m_focusEdits->setToolTip(tr("Review and copy one modified line at a time. F7 and F8 skip additions and deletions."));
+    m_lineCounts = new QLabel(this);
+    m_lineCounts->setObjectName(QStringLiteral("textLineCounts"));
+    review->addWidget(m_focusEdits);
+    review->addWidget(m_lineCounts);
+    review->addStretch();
+    layout->addLayout(review);
+    m_modifications = new QTableView(this);
+    m_modifications->setObjectName(QStringLiteral("modifiedLines"));
+    m_modifications->setAccessibleName(tr("Modified lines"));
+    m_modifications->setToolTip(tr("Select a row to review the original text. Columns use UTF-16 positions. "
+                                  "∅ marks an empty span. A dot marks a space and an arrow marks a tab."));
+    m_modifiedLines = new ModifiedLinesModel(session, m_modifications);
+    m_modifications->setModel(m_modifiedLines);
+    m_modifications->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_modifications->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_modifications->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_modifications->setWordWrap(false);
+    m_modifications->setAlternatingRowColors(true);
+    m_modifications->verticalHeader()->hide();
+    m_modifications->verticalHeader()->setDefaultSectionSize(fontMetrics().height() + 8);
+    m_modifications->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    m_modifications->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
+    m_modifications->setMaximumHeight((fontMetrics().height() + 8) * 6);
+    layout->addWidget(m_modifications);
+    connect(m_focusEdits, &QCheckBox::toggled, session, &TextCompareSession::setFocusModifications);
+    connect(session, &TextCompareSession::focusModificationsChanged, this, &TextCompareView::refreshReview);
+    connect(m_modifications, &QTableView::doubleClicked, this, [this](const QModelIndex &index) {
+        locate(index.row());
+    });
+    connect(m_modifications->selectionModel(), &QItemSelectionModel::currentRowChanged,
+            this, [this](const QModelIndex &current) {
+        if (current.isValid() && m_session->focusModifications()
+                && current.row() != m_session->currentDifference())
+            m_session->selectDifference(current.row());
+    });
     m_summary = new QLabel(this);
     m_summary->setWordWrap(true);
     m_summary->setObjectName(QStringLiteral("textComparisonSummary"));
@@ -417,6 +542,11 @@ TextCompareView::TextCompareView(TextCompareSession *session, QWidget *parent)
             peer->setValue(clamped);
         };
         connect(vertical, &QScrollBar::valueChanged, this, syncVertical);
+        const auto paintVisible = [this] {
+            if (!m_scrolling && m_session->comparison().rows.size() > 256) highlight();
+        };
+        connect(vertical, &QScrollBar::valueChanged, this, paintVisible);
+        connect(m_panes[side], &TextPane::viewportResized, this, paintVisible);
         connect(vertical, &QScrollBar::actionTriggered, this, [vertical, syncVertical](int action) {
             if (action == QAbstractSlider::SliderNoAction
                 || vertical->minimum() == vertical->maximum()) return;
@@ -455,7 +585,7 @@ TextCompareView::TextCompareView(TextCompareSession *session, QWidget *parent)
             const int row = updateNavigationAnchor();
             const auto &result = m_session->comparison();
             if (row < 0 || row >= result.rows.size()) return;
-            const int difference = m_session->differenceIndexOfBlock(result.rows[row].block);
+            const int difference = m_session->differenceIndexAtRow(row);
             if (difference >= 0 && difference != m_session->currentDifference()) {
                 m_selectingText = true;
                 m_session->selectDifference(difference);
@@ -607,8 +737,29 @@ void TextCompareView::syncHorizontalScroll(int source)
     m_panes[1 - source]->horizontalScrollBar()->setValue(m_panes[source]->horizontalScrollBar()->value());
 }
 
+void TextCompareView::refreshReview()
+{
+    const QSignalBlocker focusBlocker(m_focusEdits);
+    const bool focused = m_session->focusModifications();
+    m_focusEdits->setChecked(focused);
+    m_modifications->setVisible(focused && m_modifiedLines->rowCount() > 0);
+    selectModifiedRow(m_session->currentDifference());
+    m_copyToLeft->setText(focused ? tr("← Copy line") : tr("← Copy"));
+    m_copyToRight->setText(focused ? tr("Copy line →") : tr("Copy →"));
+}
+
 void TextCompareView::refresh()
 {
+    const QScopedValueRollback<bool> scrolling(m_scrolling, true);
+    m_modifiedLines->refresh();
+    refreshReview();
+    int inserted = 0, deleted = 0;
+    for (const auto &block : m_session->comparison().blocks) {
+        if (block.change == Text::Change::Insert) inserted += block.rightCount;
+        if (block.change == Text::Change::Delete) deleted += block.leftCount;
+    }
+    m_lineCounts->setText(tr("%1 modified   •   %2 inserted   •   %3 deleted")
+                          .arg(m_modifiedLines->rowCount()).arg(inserted).arg(deleted));
     // Rebuilding documents can temporarily reset ranges and scrollbar values.
     // Preserve both pane offsets while laying out, then intentionally restore
     // the link from the last real source's current legal position.
@@ -756,46 +907,84 @@ void TextCompareView::setUseLocalShortcuts(bool enabled)
 void TextCompareView::highlight()
 {
     const auto &result = m_session->comparison();
-    // 「当前这一处改动」在引擎里可能是相邻的好几块（TXT-005 起不够像的行各自成块），
-    // 因此高亮要按**块区间**判断而不是比一个块下标——只比首块的话，
-    // 用户看到的会是「这一处被高亮了一半」。
-    const int currentFirst = m_session->differenceFirstBlock(m_session->currentDifference());
-    const int currentLast = m_session->differenceLastBlock(m_session->currentDifference());
+    const int current = m_session->currentDifference();
+    const int currentFirst = m_session->differenceFirstBlock(current);
+    const int currentLast = m_session->differenceLastBlock(current);
+    const bool focused = m_session->focusModifications();
+    const int currentRow = focused ? m_session->modifiedRows().value(current, -1) : -1;
     for (int side = 0; side < 2; ++side) {
         QList<QTextEdit::ExtraSelection> selections;
-        for (int row = 0; row < result.rows.size(); ++row) {
+        auto *pane = m_panes[side];
+        int first = 0, last = result.rows.size();
+        if (last > 256) {
+            // 大文件只着色可见区域及上下缓冲区，避免每次定位扫描全文。
+            first = qMax(0, pane->cursorForPosition(QPoint(0, 0)).blockNumber() - 12);
+            const int bottom = pane->cursorForPosition(QPoint(0, pane->viewport()->height())).blockNumber();
+            last = qMin(last, bottom + 13);
+        }
+        for (int row = first; row < last; ++row) {
             const auto &entry = result.rows[row];
             if (entry.change == Text::Change::Equal) continue;
+            if (focused && entry.change != Text::Change::Replace) continue;
             QTextEdit::ExtraSelection selection;
-            selection.cursor = QTextCursor(m_panes[side]->document()->findBlockByNumber(row));
+            const auto block = pane->document()->findBlockByNumber(row);
+            selection.cursor = QTextCursor(block);
             selection.format.setProperty(QTextFormat::FullWidthSelection, true);
             QColor color = colorFor(entry.change, side == 0);
-            if (currentFirst >= 0 && entry.block >= currentFirst && entry.block <= currentLast)
-                color = color.darker(106);
+            const bool inRun = currentFirst >= 0 && entry.block >= currentFirst && entry.block <= currentLast;
+            if (focused ? row == currentRow : inRun) color = color.darker(106);
             selection.format.setBackground(color);
             selection.format.setForeground(QColor(28, 34, 43));
             selections.append(selection);
+            if (entry.change != Text::Change::Replace || entry.leftLine < 0 || entry.rightLine < 0) continue;
+            selection.format.clearProperty(QTextFormat::FullWidthSelection);
+            selection.format.setBackground(side == 0 ? QColor(255, 159, 149) : QColor(122, 226, 166));
+            for (const auto &span : m_modifiedLines->changesAt(row).changes) {
+                const int length = side == 0 ? span.leftLength : span.rightLength;
+                if (!length) continue;
+                const int start = block.position() + (side == 0 ? span.leftStart : span.rightStart);
+                selection.cursor.setPosition(start);
+                selection.cursor.setPosition(start + length, QTextCursor::KeepAnchor);
+                selections.append(selection);
+            }
         }
-        m_panes[side]->setExtraSelections(selections);
+        pane->setExtraSelections(selections);
     }
+}
+
+void TextCompareView::selectModifiedRow(int difference)
+{
+    if (!m_session->focusModifications()) return;
+    if (difference < 0) m_modifications->selectionModel()->clear();
+    else m_modifications->selectRow(difference);
 }
 
 void TextCompareView::locate(int difference)
 {
-    // 规则刷新若取消合并目标，显式选中后立即恢复复制按钮。
     refreshActions();
-    if (m_selectingText) { highlight(); return; }
+    selectModifiedRow(difference);
+    if (m_selectingText || difference < 0) { highlight(); return; }
     const auto &result = m_session->comparison();
-    if (difference < 0 || difference >= m_session->differenceCount()) return;
+    if (difference >= m_session->differenceCount()) return;
     const int first = m_session->differenceFirstBlock(difference);
     if (first < 0 || first >= result.blocks.size()) return;
-    const int row = result.blocks[first].firstRow;
-    // Explicit difference navigation positions both cursors. Its internal
-    // scrollbar changes must not turn either peer into a new scroll source.
+    const bool focused = m_session->focusModifications();
+    const int row = focused ? m_session->modifiedRows().at(difference) : result.blocks[first].firstRow;
+    int columns[] = {0, 0};
+    if (focused) {
+        const auto &changes = m_modifiedLines->changesAt(row).changes;
+        if (!changes.isEmpty()) {
+            columns[0] = changes.first().leftStart;
+            columns[1] = changes.first().rightStart;
+        }
+    }
     const QScopedValueRollback<bool> horizontalNavigation(m_linkingHorizontalScroll, true);
-    for (TextPane *pane : m_panes) {
+    for (int side = 0; side < 2; ++side) {
+        auto *pane = m_panes[side];
         const QSignalBlocker blocker(pane);
-        pane->setTextCursor(QTextCursor(pane->document()->findBlockByNumber(row)));
+        QTextCursor cursor(pane->document()->findBlockByNumber(row));
+        cursor.setPosition(cursor.position() + columns[side]);
+        pane->setTextCursor(cursor);
         pane->centerCursor();
     }
     if (m_linkHorizontalScroll)

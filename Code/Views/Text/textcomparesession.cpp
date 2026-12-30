@@ -172,7 +172,7 @@ void TextCompareSession::recompute(bool ruleRefresh)
 {
     // 只改规则时用左右原文区间识别合并目标，不能沿用差异序号。
     std::optional<DifferenceRange> selectedRange;
-    if (ruleRefresh && m_currentDifference >= 0 && m_currentDifference < m_differenceRuns.size())
+    if (ruleRefresh && !m_focusModifications && m_currentDifference >= 0 && m_currentDifference < m_differenceRuns.size())
         selectedRange = sourceRange(m_result, m_differenceRuns.at(m_currentDifference));
     auto result = Text::compare(m_left.lines(), m_right.lines(), m_options);
     // 只有纯规则刷新、两侧行映射都没有变化时，窗格才仍保有原来的光标。
@@ -188,8 +188,14 @@ void TextCompareSession::recompute(bool ruleRefresh)
     // 把引擎的块列表归并成「一处改动」：判据与理由见 `Text::differenceRuns()`。
     // 归并逻辑只此一份——命令行摘要数「差异数」时走的也是它。
     m_differenceRuns = Text::differenceRuns(m_result);
+    m_modifiedRows.clear();
+    for (int i = 0; i < m_result.rows.size(); ++i) {
+        const auto &row = m_result.rows.at(i);
+        if (row.change == Text::Change::Replace && row.leftLine >= 0 && row.rightLine >= 0)
+            m_modifiedRows.append(i);
+    }
     // 如果原光标所在行现在属于差异，不让旧锚点覆盖当前的合并目标。
-    if (m_navigationAnchor >= 0 && differenceIndexOfBlock(m_result.rows.at(m_navigationAnchor).block) >= 0)
+    if (m_navigationAnchor >= 0 && differenceIndexAtRow(m_navigationAnchor) >= 0)
         m_navigationAnchor = -1;
     if (ruleRefresh) {
         // 原区间已被忽略、拆分或合并时取消选择，不让复制命令改到另一处。
@@ -202,8 +208,8 @@ void TextCompareSession::recompute(bool ruleRefresh)
             }
         }
     } else {
-        m_currentDifference = m_differenceRuns.isEmpty() ? -1
-            : qBound(0, m_currentDifference, m_differenceRuns.size() - 1);
+        m_currentDifference = differenceCount() == 0 ? -1
+            : qBound(0, m_currentDifference, differenceCount() - 1);
     }
     const QScopedValueRollback<bool> refreshing(m_refreshingRules, ruleRefresh);
     refreshComparisonState(!ruleRefresh);
@@ -220,20 +226,66 @@ void TextCompareSession::refreshComparisonState(bool contentMayHaveChanged)
     updateStatus();
 }
 
+void TextCompareSession::setFocusModifications(bool enabled)
+{
+    if (enabled == m_focusModifications) return;
+    m_focusModifications = enabled;
+    m_navigationAnchor = -1;
+    // 离开逐行模式时取消选择，避免同一个复制按钮直接覆盖整段。
+    m_currentDifference = enabled && !m_modifiedRows.isEmpty() ? 0 : -1;
+    emit focusModificationsChanged();
+    updateStatus();
+    emit currentDifferenceChanged(m_currentDifference);
+}
+
+int TextCompareSession::differenceIndexAtRow(int row) const
+{
+    if (row < 0 || row >= m_result.rows.size()) return -1;
+    if (!m_focusModifications) return differenceIndexOfBlock(m_result.rows.at(row).block);
+    const auto it = std::lower_bound(m_modifiedRows.cbegin(), m_modifiedRows.cend(), row);
+    return it != m_modifiedRows.cend() && *it == row ? int(it - m_modifiedRows.cbegin()) : -1;
+}
+
+void TextCompareSession::setNavigationAnchor(int row)
+{
+    m_navigationAnchor = row;
+    if (m_focusModifications && m_currentDifference >= 0 && differenceIndexAtRow(row) < 0) {
+        m_currentDifference = -1;
+        updateStatus();
+        emit currentDifferenceChanged(-1);
+    }
+}
+
+bool TextCompareSession::lineEndingDiffers(const Text::Row &row) const
+{
+    const auto left = m_left.lines().at(row.leftLine).eol;
+    const auto right = m_right.lines().at(row.rightLine).eol;
+    if (left == right) return false;
+    if (left != Text::Eol::None && right != Text::Eol::None) return !m_options.ignoreEol;
+    return !m_options.ignoreFinalNewline || row.leftLine != m_left.lines().size() - 1
+        || row.rightLine != m_right.lines().size() - 1;
+}
+
 int TextCompareSession::differenceFirstBlock(int index) const
 {
-    if (index < 0 || index >= m_differenceRuns.size()) return -1;
+    if (index < 0 || index >= differenceCount()) return -1;
+    if (m_focusModifications) return m_result.rows.at(m_modifiedRows.at(index)).block;
     return m_differenceRuns[index].firstBlock;
 }
 
 int TextCompareSession::differenceLastBlock(int index) const
 {
-    if (index < 0 || index >= m_differenceRuns.size()) return -1;
+    if (index < 0 || index >= differenceCount()) return -1;
+    if (m_focusModifications) return differenceFirstBlock(index);
     return m_differenceRuns[index].lastBlock;
 }
 
 int TextCompareSession::differenceIndexOfBlock(int block) const
 {
+    if (m_focusModifications) {
+        if (block < 0 || block >= m_result.blocks.size()) return -1;
+        return differenceIndexAtRow(m_result.blocks.at(block).firstRow);
+    }
     for (int index = 0; index < m_differenceRuns.size(); ++index) {
         const Text::DifferenceRun &run = m_differenceRuns.at(index);
         if (block >= run.firstBlock && block <= run.lastBlock) return index;
@@ -247,7 +299,12 @@ void TextCompareSession::updateStatus()
         .arg(m_differenceRuns.size()).arg(m_result.ignoredBlocks)
         .arg(QString::fromLatin1(m_left.codecName()), m_left.eolDescription(),
              QString::fromLatin1(m_right.codecName()), m_right.eolDescription());
-    if (m_currentDifference < 0 && !m_differenceRuns.isEmpty())
+    if (m_focusModifications) {
+        if (m_modifiedRows.isEmpty()) status += tr(" • No paired modifications");
+        else if (m_currentDifference >= 0)
+            status += tr(" • Modified line %1 of %2").arg(m_currentDifference + 1).arg(m_modifiedRows.size());
+    }
+    if (m_currentDifference < 0 && differenceCount() > 0)
         status += tr(" • Select a difference before copying");
     if (m_options.ignoreEol) status += tr(" • Line endings ignored");
     if (m_options.ignoreFinalNewline) status += tr(" • Final newline ignored");
@@ -425,26 +482,20 @@ bool TextCompareSession::copyDifference(bool leftToRight, QString *error)
         return reject(error, tr("The source cannot be copied safely: %1").arg(source.warning()));
     Text::Document &destination = leftToRight ? m_right : m_left;
     const auto before = bufferState();
-    // 复制的范围是**一整处改动**而不是一个块：TXT-005 起一处改动可能由
-    // 相邻的若干块拼成（不够像的行各自成块），只搬其中一块会让目标侧多出一截，
-    // 而用户按的是「复制这一处」。
-    //
-    // 区间由「首块起点」到「末块终点」推出，而不是把各块长度相加：
-    // 块序列在两侧都是首尾相接的（引擎保证），因此两端一减就是准确长度，
-    // 也不怕将来块类型再增加。
-    const int first = differenceFirstBlock(m_currentDifference);
-    const int last = differenceLastBlock(m_currentDifference);
-    if (first < 0 || last < first) return reject(error, tr("Select a difference first."));
-    const Text::Block &head = m_result.blocks[first];
-    const Text::Block &tail = m_result.blocks[last];
-    const int sourceStart = leftToRight ? head.leftStart : head.rightStart;
-    const int sourceCount = (leftToRight ? tail.leftStart + tail.leftCount
-                                         : tail.rightStart + tail.rightCount) - sourceStart;
-    const int targetStart = leftToRight ? head.rightStart : head.leftStart;
-    const int targetCount = (leftToRight ? tail.rightStart + tail.rightCount
-                                         : tail.leftStart + tail.leftCount) - targetStart;
-    const auto lines = source.lines().mid(sourceStart, sourceCount);
-    if (!destination.replaceLines(targetStart, targetCount, lines, error)) return false;
+    if (m_focusModifications) {
+        const auto &row = m_result.rows.at(m_modifiedRows.at(m_currentDifference));
+        const int target = leftToRight ? row.rightLine : row.leftLine;
+        auto line = source.lines().at(leftToRight ? row.leftLine : row.rightLine);
+        if (!lineEndingDiffers(row)) line.eol = destination.lines().at(target).eol;
+        if (!destination.replaceLines(target, 1, {line}, error)) return false;
+    } else {
+        // 普通模式仍复制整处改动，包含相邻的增删块。
+        const auto range = sourceRange(m_result, m_differenceRuns.at(m_currentDifference));
+        const int from = leftToRight ? 0 : 2;
+        const int to = 2 - from;
+        const auto lines = source.lines().mid(range[from], range[from + 1] - range[from]);
+        if (!destination.replaceLines(range[to], range[to + 1] - range[to], lines, error)) return false;
+    }
     recordChange(before);
     recompute();
     if (m_currentDifference >= 0) emit currentDifferenceChanged(m_currentDifference);
@@ -453,9 +504,11 @@ bool TextCompareSession::copyDifference(bool leftToRight, QString *error)
 
 void TextCompareSession::selectDifference(int index)
 {
-    // 边界按「一处改动」数（`m_differenceRuns`）而不是引擎块数：用户按「下一处」
-    // 应当在**整处**改动之间走，而不是在同一处改动的两个半块之间停一下。
-    if (index < 0 || index >= m_differenceRuns.size()) {
+    if (index < 0 || index >= differenceCount()) {
+        if (m_focusModifications && m_modifiedRows.isEmpty()) {
+            setStatusText(tr("No paired modifications. Turn off Focus edits to review insertions and deletions."));
+            return;
+        }
         setStatusText(m_differenceRuns.isEmpty() ? tr("No differences under the current comparison rules.")
             : tr("Reached the %1 difference.").arg(index < 0 ? tr("first") : tr("last")));
         return;
@@ -467,6 +520,11 @@ void TextCompareSession::selectDifference(int index)
 }
 int TextCompareSession::adjacentDifferenceAtAnchor(bool backward) const
 {
+    if (m_focusModifications) {
+        const auto begin = m_modifiedRows.cbegin(), end = m_modifiedRows.cend();
+        if (backward) return int(std::lower_bound(begin, end, m_navigationAnchor) - begin) - 1;
+        return int(std::upper_bound(begin, end, m_navigationAnchor) - begin);
+    }
     const auto begin = m_differenceRuns.cbegin();
     const auto end = m_differenceRuns.cend();
     const auto it = std::upper_bound(begin, end, m_navigationAnchor,
@@ -491,7 +549,7 @@ void TextCompareSession::nextDifference()
     selectDifference(m_navigationAnchor < 0 ? m_currentDifference + 1 : adjacentDifferenceAtAnchor(false));
 }
 void TextCompareSession::firstDifference() { selectDifference(0); }
-void TextCompareSession::lastDifference() { selectDifference(m_differenceRuns.size() - 1); }
+void TextCompareSession::lastDifference() { selectDifference(differenceCount() - 1); }
 
 void TextCompareSession::appendHistory(QVector<BufferState> &history, const BufferState &buffers)
 {
@@ -524,6 +582,7 @@ void TextCompareSession::restoreBuffers(const BufferState &buffers)
     if (buffers.left != m_left.lines()) m_left.replaceLines(0, m_left.lines().size(), buffers.left);
     if (buffers.right != m_right.lines()) m_right.replaceLines(0, m_right.lines().size(), buffers.right);
     recompute();
+    if (m_focusModifications) emit currentDifferenceChanged(m_currentDifference);
 }
 
 bool TextCompareSession::canRestoreBuffers(const BufferState &buffers) const
