@@ -1,18 +1,27 @@
 #include <QtTest>
 #include <QAbstractItemModel>
+#include <QApplication>
 #include <QBrush>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QItemSelectionModel>
+#include <QKeySequence>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMutex>
 #include <QMutexLocker>
 #include <QPlainTextEdit>
+#include <QProcess>
+#include <QProcessEnvironment>
 #include <QPushButton>
 #include <QScopedPointer>
+#include <QStandardPaths>
+#include <QStyle>
+#include <QStyleOptionButton>
 #include <QTableView>
 #include <QTemporaryDir>
 #include <QThread>
@@ -236,6 +245,137 @@ void selectRow(BlameView &view, int row)
     table(view)->setCurrentIndex(table(view)->model()->index(row, 0));
     table(view)->selectRow(row);
 }
+// Drive actual native view input, rather than setting the model/current
+// index or combo values. The selected row must be under the viewport hit.
+bool clickBlameLine(BlameView &view, int finalLine)
+{
+    auto *grid = table(view);
+    for (int row = 0; row < grid->model()->rowCount(); ++row) {
+        const auto index = grid->model()->index(row, 1);
+        if (index.data(Qt::UserRole).toInt() != finalLine) continue;
+        grid->scrollTo(index, QAbstractItemView::EnsureVisible);
+        const QRect hit = grid->visualRect(index).intersected(grid->viewport()->rect());
+        if (hit.isEmpty() || grid->indexAt(hit.center()) != index) return false;
+        QTest::mouseClick(grid->viewport(), Qt::LeftButton, Qt::NoModifier, hit.center());
+        return grid->currentIndex().row() == row && grid->selectionModel()->isSelected(index);
+    }
+    return false;
+}
+
+int selectedBlameSpanStart(BlameView &view)
+{
+    auto *grid = table(view);
+    const QModelIndex index = grid->currentIndex();
+    return index.isValid() && grid->selectionModel()->isSelected(index)
+        ? index.data(Qt::UserRole).toInt() : -1;
+}
+
+bool chooseBlameCombo(BlameView &view, QComboBox *combo, int row)
+{
+    if (!combo || row < 0 || row >= combo->count() || !combo->isVisible() || !combo->isEnabled()) return false;
+    if (combo->currentIndex() == row) return true;
+    view.activateWindow();
+    if (!QTest::qWaitForWindowActive(&view)) return false;
+    const int original = combo->currentIndex();
+    QSignalSpy activated(combo, QOverload<int>::of(&QComboBox::activated));
+    QSignalSpy changed(combo, QOverload<int>::of(&QComboBox::currentIndexChanged));
+    QTest::mouseClick(combo, Qt::LeftButton);
+    auto *popup = combo->view();
+    QApplication::processEvents();
+    if (!popup || !popup->isVisible() || !popup->hasFocus()) return false;
+    const auto pending = [&] {
+        return popup->isVisible() && popup->hasFocus() && combo->currentIndex() == original
+            && activated.isEmpty() && changed.isEmpty();
+    };
+    QTest::keyClick(popup, Qt::Key_Home);
+    if (!pending() || popup->currentIndex().row() != 0) return false;
+    for (int step = 1; step <= row; ++step) {
+        QTest::keyClick(popup, Qt::Key_Down);
+        if (!pending() || popup->currentIndex().row() != step) return false;
+    }
+    QApplication::processEvents();
+    const QModelIndex index = combo->model()->index(row, combo->modelColumn(), combo->rootModelIndex());
+    const QRect hit = popup->visualRect(index).intersected(popup->viewport()->rect());
+    if (!pending() || popup->currentIndex() != index || hit.isEmpty()
+        || popup->indexAt(hit.center()) != index) return false;
+    QTest::keyClick(popup, Qt::Key_Return);
+    return combo->currentIndex() == row && !popup->isVisible()
+        && activated.size() == 1 && activated.first().first().toInt() == row
+        && changed.size() == 1 && changed.first().first().toInt() == row;
+}
+
+bool typeBlamePrefix(BlameView &view, QLineEdit *edit, const QString &value)
+{
+    if (!edit || !edit->isVisible() || !edit->isEnabled()) return false;
+    view.activateWindow();
+    if (!QTest::qWaitForWindowActive(&view)) return false;
+    QTest::mouseClick(edit, Qt::LeftButton);
+    QApplication::processEvents();
+    if (!edit->hasFocus()) return false;
+    QTest::keySequence(edit, QKeySequence::SelectAll);
+    if (value.isEmpty()) QTest::keyClick(edit, Qt::Key_Backspace);
+    else QTest::keyClicks(edit, value);
+    return edit->text() == value;
+}
+
+bool clickBlameFold(QCheckBox *fold, bool checked)
+{
+    if (!fold || !fold->isVisible() || !fold->isEnabled() || fold->isChecked() == checked) return false;
+    QStyleOptionButton option;
+    option.initFrom(fold);
+    option.text = fold->text();
+    const QRect indicator = fold->style()->subElementRect(QStyle::SE_CheckBoxIndicator, &option, fold);
+    if (indicator.isEmpty() || !fold->rect().contains(indicator.center())) return false;
+    QTest::mouseClick(fold, Qt::LeftButton, Qt::NoModifier, indicator.center());
+    return fold->isChecked() == checked;
+}
+
+// Only the synthetic temporary repository is changed, with system/global
+// config and inherited GIT_* environment deliberately excluded.
+class BlameGitFixture {
+public:
+    BlameGitFixture(QString executable, QString root) : git(std::move(executable)), path(std::move(root)) {}
+    bool command(const QStringList &arguments, QByteArray *output = nullptr)
+    {
+        QProcess process;
+        auto environment = QProcessEnvironment::systemEnvironment();
+        for (const auto &key : environment.keys())
+            if (key.startsWith(QStringLiteral("GIT_"), Qt::CaseInsensitive)) environment.remove(key);
+        environment.insert("GIT_CONFIG_NOSYSTEM", "1");
+        environment.insert("GIT_CONFIG_GLOBAL", QDir(path).filePath(".fixture-no-global-config"));
+        process.setProcessEnvironment(environment);
+        process.setWorkingDirectory(path);
+        process.start(git, arguments);
+        const bool finished = process.waitForStarted(5000) && process.waitForFinished(15000);
+        if (!finished) { process.kill(); process.waitForFinished(5000); }
+        if (output) *output = process.readAllStandardOutput();
+        error = QString::fromUtf8(process.readAllStandardError());
+        return finished && process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0;
+    }
+    bool init()
+    {
+        return command({"init", "-q", "--template="})
+            && command({"config", "commit.gpgSign", "false"})
+            && command({"config", "core.autocrlf", "false"});
+    }
+    QString commit(const QByteArray &bytes, const QString &author, const QString &message)
+    {
+        {
+            QFile file(QDir(path).filePath("source.cpp"));
+            if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size()) return {};
+        }
+        QByteArray head;
+        if (!command({"add", "--", "source.cpp"})
+            || !command({"-c", QStringLiteral("user.name=") + author,
+                         "-c", QStringLiteral("user.email=") + author.toLower() + QStringLiteral("@example.invalid"),
+                         "commit", "-q", "-m", message})
+            || !command({"rev-parse", "HEAD"}, &head)) return {};
+        return QString::fromLatin1(head).trimmed();
+    }
+    const QString git, path;
+    QString error;
+};
+
 QVector<int> lineNumbers(BlameView &view)
 {
     QVector<int> value;
@@ -343,6 +483,290 @@ private slots:
         QCOMPARE(revisions.first().at(3).toInt(), 14);
         fold->setChecked(false);
         QTRY_COMPARE(table(view)->model()->rowCount(), 7);
+    }
+
+    void localBlameFiltersAndFoldingPreserveLineProvenance_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::newRow("fold-later-interior-row-revision-and-parent") << 0;
+        QTest::newRow("author-removes-selection-no-substitute-or-clear-fallback") << 1;
+        QTest::newRow("commit-removes-selection-no-substitute-or-clear-fallback") << 2;
+        QTest::newRow("folded-interior-survives-author-and-commit-filters") << 3;
+        QTest::newRow("surviving-unfolded-selection-and-color-control") << 4;
+        QTest::newRow("explicit-folded-block-selects-first-line-control") << 5;
+    }
+
+    void localBlameFiltersAndFoldingPreserveLineProvenance()
+    {
+        QFETCH(int, mode);
+        Fixture fixture;
+        fixture.backend->setChanges({
+            {QStringLiteral("src/original.cpp"), {}, QStringLiteral("M"), false},
+            {QStringLiteral("src/current.cpp"), {}, QStringLiteral("M"), false},
+            {QStringLiteral("src/other.cpp"), {}, QStringLiteral("M"), false}
+        });
+        const QByteArray original = readFile(fixture.path);
+        BlameView view(fixture.path, fixture.backend);
+        view.resize(1150, 680);
+        view.show();
+        view.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&view));
+        auto *grid = table(view);
+        auto *authors = view.findChild<QComboBox *>("blameAuthorFilter");
+        auto *prefix = view.findChild<QLineEdit *>("blameCommitFilter");
+        auto *fold = view.findChild<QCheckBox *>("blameFoldBlocks");
+        auto *color = view.findChild<QComboBox *>("blameColorMode");
+        auto *open = view.findChild<QPushButton *>("blameOpenRevision");
+        auto *compare = view.findChild<QPushButton *>("blameCompareParent");
+        auto *details = view.findChild<QPlainTextEdit *>("blameDetails");
+        QVERIFY(grid && authors && prefix && fold && color && open && compare && details);
+        QTRY_COMPARE(grid->model()->rowCount(), 7);
+        QTRY_VERIFY(!view.isBusy());
+        QVERIFY(!fold->isChecked() && open->isEnabled() && compare->isEnabled());
+        QCOMPARE(selectedBlameSpanStart(view), 1); // fresh-result existing selection
+        const int alice = authors->findData(QStringLiteral("Alice"));
+        const int bob = authors->findData(QStringLiteral("Bob"));
+        QVERIFY(alice > 0 && bob > 0);
+        const int logsBefore = fixture.backend->logCalls().size();
+        const int contentBefore = fixture.backend->contentCalls().size();
+        const int diffsBefore = fixture.backend->diffCalls().size();
+        QSignalSpy revisions(&view, &BlameView::revisionRequested);
+        QSignalSpy comparisons(&view, &BlameView::compareRequested);
+        QSignalSpy errors(&view, &BlameView::errorOccurred);
+
+        QVERIFY(clickBlameLine(view, 5));
+        QCOMPARE(selectedBlameSpanStart(view), 5);
+        QVERIFY(details->toPlainText().contains(Other) && details->toPlainText().contains(QStringLiteral("原始行：15")));
+        if (mode == 1 || mode == 2) {
+            if (mode == 1) {
+                QVERIFY(chooseBlameCombo(view, authors, alice));
+                QCOMPARE(lineNumbers(view), QVector<int>({1, 2, 3, 6}));
+            } else {
+                QVERIFY(typeBlamePrefix(view, prefix, Origin.left(8)));
+                QCOMPARE(lineNumbers(view), QVector<int>({1, 2, 3, 6}));
+            }
+            // Exercise the real user-facing actions when the old product
+            // wrongly leaves them enabled. Capture the wrong request, not
+            // merely the changed row index. A fixed view offers neither.
+            const bool openEnabled = open->isEnabled(), compareEnabled = compare->isEnabled();
+            const int observed = selectedBlameSpanStart(view);
+            view.activateWindow();
+            QVERIFY(QTest::qWaitForWindowActive(&view));
+            if (openEnabled) QTest::mouseClick(open, Qt::LeftButton);
+            if (compareEnabled) QTest::mouseClick(compare, Qt::LeftButton);
+            QTRY_VERIFY(!view.isBusy());
+            qInfo() << "actual filtered selection" << observed << "actions enabled" << openEnabled << compareEnabled
+                    << "revision count" << revisions.size() << "compare count" << comparisons.size()
+                    << "revision" << (revisions.isEmpty() ? QString() : revisions.first().at(1).toString());
+            QCOMPARE(revisions.size(), 0);
+            QCOMPARE(comparisons.size(), 0);
+            QCOMPARE(observed, -1);
+            QVERIFY(!grid->selectionModel()->hasSelection() && details->toPlainText().isEmpty());
+            QVERIFY(!openEnabled && !compareEnabled && !open->isEnabled() && !compare->isEnabled());
+            if (mode == 1) QVERIFY(chooseBlameCombo(view, authors, 0));
+            else QVERIFY(typeBlamePrefix(view, prefix, QString()));
+            QCOMPARE(lineNumbers(view), QVector<int>({1, 2, 3, 4, 5, 6, 7}));
+            QCOMPARE(selectedBlameSpanStart(view), -1);
+            QVERIFY(!grid->selectionModel()->hasSelection() && !open->isEnabled()
+                     && !compare->isEnabled() && details->toPlainText().isEmpty());
+            QCOMPARE(fixture.backend->logCalls().size(), logsBefore);
+            QCOMPARE(fixture.backend->diffCalls().size(), diffsBefore);
+            QCOMPARE(fixture.backend->contentCalls().size(), contentBefore);
+            // An explicit new selection is still actionable.
+            QVERIFY(clickBlameLine(view, 5));
+            QVERIFY(open->isEnabled() && compare->isEnabled());
+            QTest::mouseClick(open, Qt::LeftButton);
+            QCOMPARE(revisions.size(), 1);
+            QCOMPARE(revisions.last().at(1).toString(), Other);
+            QCOMPARE(revisions.last().at(2).toString(), QStringLiteral("src/current.cpp"));
+            QCOMPARE(revisions.last().at(3).toInt(), 15);
+        } else {
+            if (mode != 4) {
+                QVERIFY(clickBlameFold(fold, true));
+                QCOMPARE(lineNumbers(view), QVector<int>({1, 3, 4, 6, 7}));
+                if (mode == 5) { // an explicitly chosen folded block still denotes its first line
+                    QVERIFY(clickBlameLine(view, 4));
+                }
+            }
+            if (mode == 3 || mode == 4) {
+                QVERIFY(chooseBlameCombo(view, authors, bob));
+                QVERIFY(typeBlamePrefix(view, prefix, Other.left(8)));
+                if (mode == 3) QCOMPARE(lineNumbers(view), QVector<int>({4}));
+                else QCOMPARE(lineNumbers(view), QVector<int>({4, 5}));
+                QVERIFY(chooseBlameCombo(view, color, int(BlameView::Age)));
+            }
+            QCOMPARE(fixture.backend->logCalls().size(), logsBefore);
+            QCOMPARE(fixture.backend->diffCalls().size(), diffsBefore);
+            QCOMPARE(fixture.backend->contentCalls().size(), contentBefore);
+            const int observedStart = selectedBlameSpanStart(view);
+            const QString observedDetails = details->toPlainText();
+            QVERIFY(open->isEnabled() && compare->isEnabled());
+            view.activateWindow();
+            QVERIFY(QTest::qWaitForWindowActive(&view));
+            QTest::mouseClick(open, Qt::LeftButton);
+            if (mode == 0) {
+                QTest::mouseClick(compare, Qt::LeftButton);
+                QTRY_COMPARE(comparisons.size(), 1);
+                QTRY_VERIFY(!view.isBusy());
+                const Comparison snapshot = qvariant_cast<Comparison>(comparisons.first().at(0));
+                QVERIFY(snapshot.lifetime);
+                qInfo() << "actual folded selected span" << observedStart
+                        << "revision request" << (revisions.isEmpty() ? QVariantList() : revisions.first())
+                        << "parent comparison" << snapshot.title
+                        << "left" << readFile(snapshot.leftPath) << "right" << readFile(snapshot.rightPath);
+                QCOMPARE(readFile(snapshot.leftPath), FakeBackend::payload(QStringLiteral("src/current.cpp"), Source::at(Parent)));
+                QCOMPARE(readFile(snapshot.rightPath), FakeBackend::payload(QStringLiteral("src/current.cpp"), Source::at(Other)));
+                QVERIFY(snapshot.title.contains(QStringLiteral("归因行 15")));
+            }
+            QCOMPARE(revisions.size(), 1);
+            QCOMPARE(revisions.first().at(1).toString(), Other);
+            QCOMPARE(revisions.first().at(2).toString(), QStringLiteral("src/current.cpp"));
+            const int wantedOriginal = mode == 5 ? 14 : 15;
+            QCOMPARE(revisions.first().at(3).toInt(), wantedOriginal);
+            QCOMPARE(observedStart, mode == 4 ? 5 : 4);
+            QVERIFY(observedDetails.contains(Other)
+                    && observedDetails.contains(QStringLiteral("原始行：%1").arg(wantedOriginal)));
+            if (fold->isChecked()) {
+                QVERIFY(clickBlameFold(fold, false));
+                QCOMPARE(selectedBlameSpanStart(view), mode == 5 ? 4 : 5);
+                QVERIFY(open->isEnabled() && compare->isEnabled());
+                QTest::mouseClick(open, Qt::LeftButton);
+                QCOMPARE(revisions.size(), 2);
+                QCOMPARE(revisions.last().at(1).toString(), Other);
+                QCOMPARE(revisions.last().at(3).toInt(), wantedOriginal);
+            }
+        }
+        QCOMPARE(fixture.backend->blameCalls().size(), 1);
+        QCOMPARE(errors.size(), 0);
+        QVERIFY(!fixture.backend->calledOnGui.load());
+        QCOMPARE(readFile(fixture.path), original);
+    }
+
+    void realBlameFoldAndFilteredSelectionCannotOpenWrongRevision_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::newRow("fold-later-line-real-parent-snapshots") << 0;
+        QTest::newRow("filter-hides-real-attribution-no-wrong-revision") << 1;
+        QTest::newRow("real-surviving-filter-control") << 2;
+    }
+
+    void realBlameFoldAndFilteredSelectionCannotOpenWrongRevision()
+    {
+        QFETCH(int, mode);
+        const QString git = QStandardPaths::findExecutable(QStringLiteral("git"));
+        if (git.isEmpty()) QSKIP("Real Git fixture skipped: git executable unavailable");
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        BlameGitFixture fixture(git, directory.path());
+        QVERIFY2(fixture.init(), qPrintable(fixture.error));
+        const QByteArray initial("alpha one\nalpha two\nbefore three\nbefore four\nalpha five\nalpha six\n");
+        const QByteArray updated("alpha one\nalpha two\nbob changed three\nbob changed four\nalpha five\nalpha six\n");
+        const QString alice = fixture.commit(initial, QStringLiteral("Alice"), QStringLiteral("Initial lines"));
+        QVERIFY2(!alice.isEmpty(), qPrintable(fixture.error));
+        const QString bob = fixture.commit(updated, QStringLiteral("Bob"), QStringLiteral("Change later contiguous lines"));
+        QVERIFY2(!bob.isEmpty() && bob != alice, qPrintable(fixture.error));
+        QByteArray head, indexEntries, porcelain;
+        QVERIFY2(fixture.command({"rev-parse", "HEAD"}, &head), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"ls-files", "--stage", "-z"}, &indexEntries), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"status", "--porcelain=v1", "-z"}, &porcelain), qPrintable(fixture.error));
+        const QByteArray indexBytes = readFile(directory.filePath(".git/index"));
+        const QByteArray configBytes = readFile(directory.filePath(".git/config"));
+        QVERIFY(!indexBytes.isEmpty() && !configBytes.isEmpty());
+        const QString path = directory.filePath("source.cpp");
+        QCOMPARE(readFile(path), updated);
+        BlameView view(path, QSharedPointer<GitBackend>::create());
+        view.resize(1150, 680);
+        view.show();
+        view.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&view));
+        auto *grid = table(view);
+        auto *authors = view.findChild<QComboBox *>("blameAuthorFilter");
+        auto *fold = view.findChild<QCheckBox *>("blameFoldBlocks");
+        auto *open = view.findChild<QPushButton *>("blameOpenRevision");
+        auto *compare = view.findChild<QPushButton *>("blameCompareParent");
+        auto *details = view.findChild<QPlainTextEdit *>("blameDetails");
+        QVERIFY(grid && authors && fold && open && compare && details);
+        QSignalSpy errors(&view, &BlameView::errorOccurred);
+        QSignalSpy revisions(&view, &BlameView::revisionRequested);
+        QSignalSpy comparisons(&view, &BlameView::compareRequested);
+        QTRY_COMPARE_WITH_TIMEOUT(grid->model()->rowCount(), 6, 10000);
+        QTRY_VERIFY(!view.isBusy());
+        QCOMPARE(lineNumbers(view), QVector<int>({1, 2, 3, 4, 5, 6}));
+        QVERIFY(clickBlameLine(view, 4));
+        QCOMPARE(selectedBlameSpanStart(view), 4);
+        QVERIFY(details->toPlainText().contains(bob) && details->toPlainText().contains(QStringLiteral("原始行：4")));
+        const int aliceRow = authors->findData(QStringLiteral("Alice"));
+        const int bobRow = authors->findData(QStringLiteral("Bob"));
+        QVERIFY(aliceRow > 0 && bobRow > 0);
+        if (mode == 0) {
+            QVERIFY(clickBlameFold(fold, true));
+            QCOMPARE(lineNumbers(view), QVector<int>({1, 3, 5}));
+        } else if (mode == 1) {
+            QVERIFY(chooseBlameCombo(view, authors, aliceRow));
+            QCOMPARE(lineNumbers(view), QVector<int>({1, 2, 5, 6}));
+        } else {
+            QVERIFY(chooseBlameCombo(view, authors, bobRow));
+            QCOMPARE(lineNumbers(view), QVector<int>({3, 4}));
+        }
+        const int observed = selectedBlameSpanStart(view);
+        const bool openEnabled = open->isEnabled(), compareEnabled = compare->isEnabled();
+        view.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&view));
+        if (openEnabled) QTest::mouseClick(open, Qt::LeftButton);
+        if (compareEnabled && mode != 2) QTest::mouseClick(compare, Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        qInfo() << "actual Git blame provenance mode" << mode << "observed span" << observed
+                << "selected actions" << openEnabled << compareEnabled << "expected Bob" << bob
+                << "revision request" << (revisions.isEmpty() ? QVariantList() : revisions.first())
+                << "comparison count" << comparisons.size();
+        if (!comparisons.isEmpty()) {
+            const Comparison result = qvariant_cast<Comparison>(comparisons.first().at(0));
+            qInfo() << "actual Git blame snapshot" << result.title << readFile(result.leftPath) << readFile(result.rightPath);
+        }
+        // Preserve actual original repository bytes even in the old wrong
+        // navigation case, independently of the later semantic assertions.
+        QCOMPARE(readFile(path), updated);
+        QCOMPARE(readFile(directory.filePath(".git/index")), indexBytes);
+        QCOMPARE(readFile(directory.filePath(".git/config")), configBytes);
+        QByteArray after;
+        QVERIFY2(fixture.command({"rev-parse", "HEAD"}, &after), qPrintable(fixture.error));
+        QCOMPARE(after, head);
+        QVERIFY2(fixture.command({"ls-files", "--stage", "-z"}, &after), qPrintable(fixture.error));
+        QCOMPARE(after, indexEntries);
+        QVERIFY2(fixture.command({"status", "--porcelain=v1", "-z"}, &after), qPrintable(fixture.error));
+        QCOMPARE(after, porcelain);
+        if (mode == 1) {
+            QCOMPARE(revisions.size(), 0);
+            QCOMPARE(comparisons.size(), 0);
+            QCOMPARE(observed, -1);
+            QVERIFY(!grid->selectionModel()->hasSelection() && !openEnabled && !compareEnabled
+                     && details->toPlainText().isEmpty());
+            QVERIFY(chooseBlameCombo(view, authors, 0));
+            QCOMPARE(grid->model()->rowCount(), 6);
+            QCOMPARE(selectedBlameSpanStart(view), -1);
+            QVERIFY(!open->isEnabled() && !compare->isEnabled() && details->toPlainText().isEmpty());
+            QVERIFY(clickBlameLine(view, 4));
+            QTest::mouseClick(open, Qt::LeftButton);
+            QCOMPARE(revisions.size(), 1);
+        } else {
+            QCOMPARE(observed, mode == 0 ? 3 : 4);
+            QVERIFY(openEnabled && compareEnabled);
+            QCOMPARE(revisions.size(), 1);
+            if (mode == 0) {
+                QCOMPARE(comparisons.size(), 1);
+                const Comparison result = qvariant_cast<Comparison>(comparisons.first().at(0));
+                QVERIFY(result.lifetime);
+                QCOMPARE(readFile(result.leftPath), initial);
+                QCOMPARE(readFile(result.rightPath), updated);
+                QVERIFY(result.title.contains(QStringLiteral("归因行 4")));
+                QVERIFY(clickBlameFold(fold, false));
+                QCOMPARE(selectedBlameSpanStart(view), 4);
+            } else QCOMPARE(comparisons.size(), 0);
+        }
+        QCOMPARE(revisions.last().at(1).toString(), bob);
+        QCOMPARE(revisions.last().at(2).toString(), QStringLiteral("source.cpp"));
+        QCOMPARE(revisions.last().at(3).toInt(), 4);
+        QCOMPARE(errors.size(), 0);
     }
 
     void allColorModesKeepReadableContrast()

@@ -20,6 +20,7 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QScopedValueRollback>
 #include <QSignalBlocker>
 #include <QSplitter>
 #include <QStyledItemDelegate>
@@ -100,6 +101,24 @@ public:
     { return index.isValid() ? Qt::ItemIsSelectable | Qt::ItemIsEnabled : Qt::NoItemFlags; }
     const BlameLine *lineAt(int row) const
     { return row >= 0 && row < rows.size() ? &lines.at(rows.at(row).first) : nullptr; }
+    const BlameLine *lineInSpan(int row, int finalLine) const
+    {
+        if (row < 0 || row >= rows.size()) return nullptr;
+        const auto &span = rows.at(row);
+        // A folded span has contiguous final line numbers, not necessarily
+        // contiguous original line numbers. Find the exact underlying line.
+        const qint64 offset = qint64(finalLine) - lines.at(span.first).finalLine;
+        if (offset < 0 || offset >= span.count) return nullptr;
+        const auto &line = lines.at(span.first + int(offset));
+        return line.finalLine == finalLine ? &line : nullptr;
+    }
+    int rowContainingLine(int finalLine) const
+    {
+        if (finalLine < 0) return -1;
+        for (int row = 0; row < rows.size(); ++row)
+            if (lineInSpan(row, finalLine)) return row;
+        return -1;
+    }
     QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override
     {
         const auto *line = lineAt(index.row());
@@ -230,9 +249,22 @@ public:
     QPlainTextEdit *details = nullptr;
     QTableView *table = nullptr;
     BlameModel *model = nullptr;
+    int selectedFinalLine = -1;
+    bool restoringSelection = false;
 
     void setStatus(const QString &message) { status->setText(message); emit q->statusChanged(message); }
-    const BlameLine *selectedLine() const { return model->lineAt(table->currentIndex().row()); }
+    int selectedRow() const
+    {
+        const auto index = table->currentIndex();
+        auto *selection = table->selectionModel();
+        return index.isValid() && selection && selection->isSelected(index) ? index.row() : -1;
+    }
+    const BlameLine *selectedLine() const
+    {
+        const int row = selectedRow();
+        if (const auto *line = model->lineInSpan(row, selectedFinalLine)) return line;
+        return model->lineAt(row);
+    }
     void controls()
     {
         const auto *line = selectedLine();
@@ -304,26 +336,53 @@ public:
                 : QStringLiteral("点击修订号或“打开所选行修订”跳转日志；父差异以该归因提交的第一个父提交为基线。")));
         controls();
     }
-    void filterChanged()
+    void userSelectionChanged()
+    {
+        if (restoringSelection) return;
+        // A newly selected folded block denotes its first line. Only a
+        // display rebuild retains an already chosen interior line.
+        const auto *line = model->lineAt(selectedRow());
+        selectedFinalLine = line ? line->finalLine : -1;
+        selectionChanged();
+    }
+    void filterChanged(bool initializeSelection = false)
     {
         const auto *selected = selectedLine();
-        const int selectedNumber = selected ? selected->finalLine : -1;
-        model->author = author->currentData().toString();
-        model->commitPrefix = commitFilter->text().trimmed();
-        model->fold = fold->isChecked();
-        model->rebuild();
-        int target = 0;
-        for (int row = 0; row < model->rowCount(); ++row) {
-            if (model->lineAt(row)->finalLine == selectedNumber) { target = row; break; }
+        const int selectedNumber = !initializeSelection && selected ? selected->finalLine : -1;
+        {
+            const QScopedValueRollback<bool> restoring(restoringSelection, true);
+            model->author = author->currentData().toString();
+            model->commitPrefix = commitFilter->text().trimmed();
+            model->fold = fold->isChecked();
+            model->rebuild();
+            // Only a new blame result initializes selection to the first
+            // visible row. A local filter must never substitute a different
+            // attributed revision when the chosen line disappears.
+            const int target = initializeSelection && model->rowCount() ? 0 : model->rowContainingLine(selectedNumber);
+            auto *selection = table->selectionModel();
+            if (target >= 0) {
+                selectedFinalLine = initializeSelection ? model->lineAt(target)->finalLine : selectedNumber;
+                const auto index = model->index(target, 1);
+                selection->setCurrentIndex(index, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+                table->scrollTo(index, QAbstractItemView::EnsureVisible);
+            } else {
+                selectedFinalLine = -1;
+                selection->clear();
+            }
         }
-        if (model->rowCount()) table->setCurrentIndex(model->index(target, 1));
         selectionChanged();
         if (ready) setStatus(QStringLiteral("共 %1 行 · 当前显示 %2 %3").arg(model->lines.size()).arg(model->rowCount()).arg(model->fold ? QStringLiteral("个提交块") : QStringLiteral("行")));
     }
     void refresh()
     {
         started = true; available = true; ready = false;
-        model->setLines({}); details->clear();
+        {
+            const QScopedValueRollback<bool> restoring(restoringSelection, true);
+            selectedFinalLine = -1;
+            model->setLines({});
+            table->selectionModel()->clear();
+        }
+        selectionChanged();
         const QString requestedPath = path->text();
         const QString requestedRevision = revision->text().trimmed();
         if (requestedPath.isEmpty() || requestedRevision.isEmpty()) {
@@ -388,7 +447,12 @@ public:
                     const int previous = author->findData(oldAuthor);
                     if (previous >= 0) author->setCurrentIndex(previous);
                 }
-                model->setLines(result.lines); filterChanged();
+                {
+                    const QScopedValueRollback<bool> restoring(restoringSelection, true);
+                    selectedFinalLine = -1;
+                    model->setLines(result.lines);
+                }
+                filterChanged(true);
                 if (result.lines.isEmpty()) setStatus(QStringLiteral("所选修订中的文件为空，没有可追溯的行。"));
                 controls();
             });
@@ -589,10 +653,20 @@ public:
         // 单击只更新下方详情，不自动跳转日志：浏览追溯表时按行读详情是高频动作，
         // 若每次点行都把应用切到日志视图，用户就没法连续看几行了。
         // 跳转保留两个显式入口——按钮与双击，语义上都是「我要去这个提交」。
-        QObject::connect(table, &QTableView::doubleClicked, q, [this] { openRevision(); });
-        if (table->selectionModel())
+        QObject::connect(table, &QTableView::clicked, q, [this](const QModelIndex &index) {
+            if (index.isValid() && index.row() == selectedRow()) userSelectionChanged();
+        });
+        QObject::connect(table, &QTableView::doubleClicked, q, [this](const QModelIndex &index) {
+            if (!index.isValid() || index.row() != selectedRow()) return;
+            userSelectionChanged();
+            openRevision();
+        });
+        if (table->selectionModel()) {
             QObject::connect(table->selectionModel(), &QItemSelectionModel::currentRowChanged, q,
-                             [this] { selectionChanged(); });
+                             [this] { userSelectionChanged(); });
+            QObject::connect(table->selectionModel(), &QItemSelectionModel::selectionChanged, q,
+                             [this] { userSelectionChanged(); });
+        }
         applyColorMode(BlameView::Author);
         controls();
     }
