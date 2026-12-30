@@ -53,7 +53,12 @@ struct Comparison {
     bool binary = false;
     QSharedPointer<QTemporaryDir> lifetime;
 };
-struct Reference { QString name, objectId, kind; };
+struct Reference {
+    QString name, objectId, kind;
+    // Keep the raw ref/object identity even when it cannot be chosen as a
+    // commit revision. Empty means the backend supplies a usable candidate.
+    QString commitUnavailableReason = {};
+};
 struct BlameLine {
     QString commit, author, text;
     int originalLine = 0, finalLine = 0;

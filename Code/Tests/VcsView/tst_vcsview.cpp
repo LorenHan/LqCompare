@@ -1127,6 +1127,359 @@ private slots:
         QCOMPARE(after, porcelain);
     }
 
+    void revisionReferenceBrowserRejectsNonCommitTargets_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::newRow("lightweight-blob-after-valid-selection-no-fallback") << 0;
+        QTest::newRow("lightweight-tree-filter-and-double-click-blocked") << 1;
+        QTest::newRow("nested-annotated-blob-filter-and-double-click-blocked") << 2;
+        QTest::newRow("annotated-blob-inspectable-no-accept") << 3;
+        QTest::newRow("nested-annotated-commit-and-local-remote-control") << 4;
+        QTest::newRow("annotated-commit-and-lightweight-commit-control") << 5;
+        QTest::newRow("manual-noncommit-entry-explicit-error-and-repair-control") << 6;
+    }
+
+    void revisionReferenceBrowserRejectsNonCommitTargets()
+    {
+        QFETCH(int, mode);
+        const QString git = QStandardPaths::findExecutable(QStringLiteral("git"));
+        if (git.isEmpty()) QSKIP("Real Git fixture skipped: git executable unavailable");
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        ViewGitFixture fixture(git, directory.path());
+        QVERIFY2(fixture.init(), qPrintable(fixture.error));
+        const QByteArray oldBytes("first commit bytes\n"), newBytes("second commit bytes\n");
+        const QString a = fixture.commit(oldBytes, QStringLiteral("Initial revision"));
+        QVERIFY2(!a.isEmpty(), qPrintable(fixture.error));
+        const QString b = fixture.commit(newBytes, QStringLiteral("Second revision"));
+        QVERIFY2(!b.isEmpty() && b != a, qPrintable(fixture.error));
+
+        const QString branch = QStringLiteral("refs/heads/release");
+        const QString tag = QStringLiteral("refs/tags/release");
+        const QString remote = QStringLiteral("refs/remotes/origin/review");
+        const QString regular = QStringLiteral("refs/tags/annotated-commit-inner");
+        const QString nested = QStringLiteral("refs/tags/annotated-commit-outer");
+        const QString blob = QStringLiteral("refs/tags/noncommit-raw-blob");
+        const QString treeRef = QStringLiteral("refs/tags/noncommit-raw-tree");
+        const QString annotatedBlob = QStringLiteral("refs/tags/noncommit-annotated-blob");
+        const QString nestedBlob = QStringLiteral("refs/tags/noncommit-nested-blob");
+        QByteArray blobId, treeId;
+        QVERIFY2(fixture.command({"rev-parse", a + ":file.txt"}, &blobId), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"rev-parse", a + "^{tree}"}, &treeId), qPrintable(fixture.error));
+        blobId = blobId.trimmed();
+        treeId = treeId.trimmed();
+        QVERIFY(!blobId.isEmpty() && !treeId.isEmpty() && blobId != treeId);
+        QByteArray objectType;
+        QVERIFY2(fixture.command({"cat-file", "-t", QString::fromLatin1(blobId)}, &objectType), qPrintable(fixture.error));
+        QCOMPARE(objectType.trimmed(), QByteArray("blob"));
+        QVERIFY2(fixture.command({"cat-file", "-t", QString::fromLatin1(treeId)}, &objectType), qPrintable(fixture.error));
+        QCOMPARE(objectType.trimmed(), QByteArray("tree"));
+
+        QVERIFY2(fixture.command({"update-ref", branch, a}), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"tag", "release", b}), qPrintable(fixture.error));
+        // Only a local remote-tracking ref; no remote configured or queried.
+        QVERIFY2(fixture.command({"update-ref", remote, b}), qPrintable(fixture.error));
+        QByteArray configuredRemotes;
+        QVERIFY2(fixture.command({"remote"}, &configuredRemotes), qPrintable(fixture.error));
+        QVERIFY(configuredRemotes.trimmed().isEmpty());
+        QVERIFY2(fixture.command({"tag", "-a", "annotated-commit-inner", "-m", "Inner commit tag", a}), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"tag", "-a", "annotated-commit-outer", "-m", "Outer commit tag", regular}), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"tag", "noncommit-raw-blob", QString::fromLatin1(blobId)}), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"tag", "noncommit-raw-tree", QString::fromLatin1(treeId)}), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"tag", "-a", "noncommit-annotated-blob", "-m", "Inner blob tag",
+                                  QString::fromLatin1(blobId)}), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"tag", "-a", "noncommit-nested-blob", "-m", "Outer blob tag", annotatedBlob}),
+                 qPrintable(fixture.error));
+
+        QByteArray regularId, nestedId, annotatedBlobId, nestedBlobId;
+        QVERIFY2(fixture.command({"rev-parse", regular}, &regularId), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"rev-parse", nested}, &nestedId), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"rev-parse", annotatedBlob}, &annotatedBlobId), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"rev-parse", nestedBlob}, &nestedBlobId), qPrintable(fixture.error));
+        regularId = regularId.trimmed();
+        nestedId = nestedId.trimmed();
+        annotatedBlobId = annotatedBlobId.trimmed();
+        nestedBlobId = nestedBlobId.trimmed();
+        QVERIFY(regularId != a.toLatin1() && nestedId != regularId && nestedId != a.toLatin1());
+        QVERIFY(annotatedBlobId != blobId && nestedBlobId != annotatedBlobId && nestedBlobId != blobId);
+        QByteArray tagObject;
+        QVERIFY2(fixture.command({"cat-file", "-p", nested}, &tagObject), qPrintable(fixture.error));
+        QVERIFY(tagObject.startsWith("object " + regularId + "\ntype tag\n"));
+        QVERIFY2(fixture.command({"cat-file", "-p", nestedBlob}, &tagObject), qPrintable(fixture.error));
+        QVERIFY(tagObject.startsWith("object " + annotatedBlobId + "\ntype tag\n"));
+
+        const QVector<QPair<QString, QByteArray>> validRefs{
+            {branch, a.toLatin1()}, {tag, b.toLatin1()}, {remote, b.toLatin1()},
+            {regular, regularId}, {nested, nestedId}
+        };
+        const QVector<QPair<QString, QByteArray>> invalidRefs{
+            {blob, blobId}, {treeRef, treeId}, {nestedBlob, nestedBlobId}, {annotatedBlob, annotatedBlobId}
+        };
+        for (const auto &ref : validRefs) {
+            QByteArray peeled;
+            QVERIFY2(fixture.command({"rev-parse", "--verify", "--end-of-options", ref.first + "^{commit}"}, &peeled),
+                     qPrintable(fixture.error));
+            const QString commit = ref.first == tag || ref.first == remote ? b : a;
+            QCOMPARE(peeled.trimmed(), commit.toLatin1());
+        }
+        for (const auto &ref : invalidRefs) {
+            QByteArray exact;
+            QVERIFY2(fixture.command({"rev-parse", ref.first}, &exact), qPrintable(fixture.error));
+            QCOMPARE(exact.trimmed(), ref.second);
+            QVERIFY2(!fixture.command({"rev-parse", "--verify", "--end-of-options", ref.first + "^{commit}"}),
+                     "Fixture non-commit ref unexpectedly resolves as a commit");
+        }
+        const QString path = directory.filePath("file.txt");
+        const QByteArray working("unsaved working tree is not either commit\n");
+        {
+            QFile output(path);
+            QVERIFY(output.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            QCOMPARE(output.write(working), qint64(working.size()));
+        }
+        QByteArray head, refs, index, porcelain;
+        QVERIFY2(fixture.command({"rev-parse", "HEAD"}, &head), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"show-ref"}, &refs), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"ls-files", "--stage", "-z"}, &index), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"status", "--porcelain=v1", "-z"}, &porcelain), qPrintable(fixture.error));
+        const QByteArray headBytes = readFile(directory.filePath(".git/HEAD"));
+        const QByteArray indexBytes = readFile(directory.filePath(".git/index"));
+        const QByteArray configBytes = readFile(directory.filePath(".git/config"));
+        QVERIFY(!headBytes.isEmpty() && !indexBytes.isEmpty() && !configBytes.isEmpty());
+        const auto unchanged = [&] {
+            QByteArray after;
+            return readFile(path) == working && readFile(directory.filePath(".git/HEAD")) == headBytes
+                && readFile(directory.filePath(".git/index")) == indexBytes
+                && readFile(directory.filePath(".git/config")) == configBytes
+                && fixture.command({"rev-parse", "HEAD"}, &after) && after == head
+                && fixture.command({"show-ref"}, &after) && after == refs
+                && fixture.command({"ls-files", "--stage", "-z"}, &after) && after == index
+                && fixture.command({"status", "--porcelain=v1", "-z"}, &after) && after == porcelain;
+        };
+
+        // The generic raw ref inventory must still include valid Git refs
+        // that point to non-commit objects; only comparison eligibility differs.
+        GitBackend backend;
+        const auto repo = backend.detectRepo(path);
+        QVERIFY2(repo.ok(), qPrintable(repo.error.message));
+        const auto stored = backend.references(repo.value);
+        QVERIFY2(stored.ok(), qPrintable(stored.error.message));
+        for (const auto &ref : validRefs + invalidRefs) {
+            bool found = false;
+            for (const auto &entry : stored.value)
+                if (entry.name == ref.first && entry.objectId.toLatin1() == ref.second) found = true;
+            QVERIFY2(found, qPrintable(ref.first));
+        }
+        QVERIFY(unchanged());
+
+        VcsView view(path);
+        view.setMode(VcsView::Revisions);
+        view.resize(1200, 680);
+        view.show();
+        view.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&view));
+        auto *left = view.findChild<QLineEdit *>("vcsLeftRevision");
+        auto *right = view.findChild<QLineEdit *>("vcsRightRevision");
+        auto *refresh = view.findChild<QPushButton *>("vcsRefresh");
+        auto *compare = view.findChild<QPushButton *>("vcsCompare");
+        auto *files = view.findChild<QTreeWidget *>("vcsChanges");
+        auto *direction = view.findChild<QLabel *>("vcsDirection");
+        auto *browseLeft = view.findChild<QPushButton *>("vcsBrowseLeftReference");
+        auto *browseRight = view.findChild<QPushButton *>("vcsBrowseRightReference");
+        QVERIFY(left && right && refresh && compare && files && direction && browseLeft && browseRight);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        QCOMPARE(files->topLevelItemCount(), 1);
+        QCOMPARE(files->topLevelItem(0)->text(2), QStringLiteral("file.txt"));
+        QVERIFY(compare->isEnabled() && direction->text().contains(a.left(12)) && direction->text().contains(b.left(12)));
+        const QString originalLeft = left->text(), originalRight = right->text();
+        const QString appliedDirection = direction->text();
+        auto *appliedRow = files->currentItem();
+        QVERIFY(appliedRow && appliedRow->isSelected());
+        QSignalSpy comparisons(&view, &VcsView::compareRequested);
+        QSignalSpy errors(&view, &VcsView::errorOccurred);
+        const auto input = [&](QLineEdit *field, const QString &value) {
+            QWidget *owner = field->window();
+            if (!owner || !field->isVisible() || !field->isEnabled()) return false;
+            QTest::mouseClick(field, Qt::LeftButton);
+            QApplication::processEvents();
+            if (owner->focusWidget() != field) return false;
+            if (QApplication::activeWindow() != owner) {
+                owner->activateWindow();
+                if (!QTest::qWaitForWindowActive(owner)) return false;
+            }
+            if (!field->hasFocus()) return false;
+            QTest::keySequence(field, QKeySequence::SelectAll);
+            if (value.isEmpty()) QTest::keyClick(field, Qt::Key_Backspace);
+            else QTest::keyClicks(field, value);
+            return field->text() == value;
+        };
+        const auto open = [&](QPushButton *button) -> QDialog * {
+            view.activateWindow();
+            if (!QTest::qWaitForWindowActive(&view) || !button->isEnabled()) return nullptr;
+            QTest::mouseClick(button, Qt::LeftButton);
+            QElapsedTimer elapsed;
+            elapsed.start();
+            do {
+                if (auto *dialog = visibleReferencePicker(&view))
+                    return QTest::qWaitForWindowActive(dialog) ? dialog : nullptr;
+                QTest::qWait(10);
+            } while (elapsed.elapsed() < 10000);
+            return nullptr;
+        };
+        const auto rawRows = [&](QTreeWidget *tree) {
+            if (!tree) return false;
+            for (const auto &ref : validRefs + invalidRefs) {
+                auto *item = findStoredReference(tree, ref.first);
+                if (!item || item->text(1) != ref.first
+                    || (item->text(2).toLatin1() != ref.second && item->toolTip(2).toLatin1() != ref.second))
+                    return false;
+            }
+            return true;
+        };
+        const auto sameApplied = [&] {
+            return files->topLevelItemCount() == 1 && files->currentItem() == appliedRow
+                && direction->text() == appliedDirection && comparisons.isEmpty();
+        };
+        const auto pick = [&](QPushButton *browse, const QString &name) {
+            auto *picker = open(browse);
+            if (!picker) return false;
+            auto *tree = picker->findChild<QTreeWidget *>("vcsReferenceList");
+            auto *filter = picker->findChild<QLineEdit *>("vcsReferenceFilter");
+            auto *box = picker->findChild<QDialogButtonBox *>();
+            if (!tree || !filter || !box || !rawRows(tree) || !input(filter, name)
+                || !chooseStoredReference(tree, name)) return false;
+            auto *ok = box->button(QDialogButtonBox::Ok);
+            if (!ok || !ok->isEnabled()) return false;
+            QPointer<QDialog> guard(picker);
+            QTest::mouseClick(ok, Qt::LeftButton);
+            return !guard || !guard->isVisible();
+        };
+
+        if (mode < 4) {
+            const auto invalid = invalidRefs.at(mode);
+            const bool rightSide = mode == 1 || mode == 3;
+            auto *picker = open(rightSide ? browseRight : browseLeft);
+            QVERIFY(picker);
+            auto *tree = picker->findChild<QTreeWidget *>("vcsReferenceList");
+            auto *filter = picker->findChild<QLineEdit *>("vcsReferenceFilter");
+            auto *box = picker->findChild<QDialogButtonBox *>();
+            QVERIFY(tree && tree->isVisible() && filter && box && rawRows(tree));
+            auto *ok = box->button(QDialogButtonBox::Ok);
+            auto *cancel = box->button(QDialogButtonBox::Cancel);
+            QVERIFY(ok && cancel);
+            // First deliberately choose a valid different row. An invalid
+            // click must not leave an unrelated prior valid target actionable.
+            QVERIFY(chooseStoredReference(tree, nested));
+            QVERIFY(ok->isEnabled());
+            if (mode != 0) {
+                QVERIFY(input(filter, invalid.first));
+                QCOMPARE(visibleStoredReferences(tree), 1);
+                QVERIFY(tree->selectedItems().isEmpty() && !ok->isEnabled());
+            }
+            auto *item = findStoredReference(tree, invalid.first);
+            QVERIFY(item && !item->isHidden() && item->text(1) == invalid.first);
+            QString explanation;
+            for (int col = 0; col < 3; ++col)
+                explanation += item->text(col) + QLatin1Char(' ') + item->toolTip(col) + QLatin1Char(' ');
+            tree->scrollToItem(item, QAbstractItemView::EnsureVisible);
+            const QRect hit = tree->visualItemRect(item).intersected(tree->viewport()->rect());
+            QVERIFY(!hit.isEmpty() && tree->itemAt(hit.center()) == item);
+            QTest::mouseClick(tree->viewport(), Qt::LeftButton, Qt::NoModifier, hit.center());
+            const auto selected = tree->selectedItems();
+            const bool exactOrNone = selected.isEmpty()
+                || (selected.size() == 1 && selected.first() == item && tree->currentItem() == item);
+            const bool offered = ok->isEnabled();
+            QPointer<QDialog> guard(picker);
+            if (mode == 1 || mode == 2) {
+                const QRect doubleHit = tree->visualItemRect(item).intersected(tree->viewport()->rect());
+                QVERIFY(!doubleHit.isEmpty() && tree->itemAt(doubleHit.center()) == item);
+                QTest::mouseDClick(tree->viewport(), Qt::LeftButton, Qt::NoModifier, doubleHit.center());
+            } else if (offered) {
+                // The old product actually allows a native acceptance;
+                // a fixed disabled button cannot be activated by the user.
+                QTest::mouseClick(ok, Qt::LeftButton);
+            }
+            QApplication::processEvents();
+            qInfo() << "actual noncommit picker target" << invalid.first << "raw object" << invalid.second
+                    << "offered OK" << offered << "exact-or-none selection" << exactOrNone
+                    << "dialog still open" << bool(guard && guard->isVisible())
+                    << "left draft" << left->text() << "right draft" << right->text();
+            QVERIFY(unchanged());
+            QVERIFY(sameApplied());
+            QCOMPARE(errors.size(), 0);
+            QVERIFY2(!offered, "A real ref which does not resolve to a commit is offered as a comparison revision");
+            QVERIFY2(exactOrNone, "An ineligible ref click retained a different prior valid selection");
+            QVERIFY2(guard && guard->isVisible(), "Ineligible reference double-click accepted/closed the picker");
+            QCOMPARE(left->text(), originalLeft);
+            QCOMPARE(right->text(), originalRight);
+            QVERIFY2(explanation.contains(QStringLiteral("无法在本地解析为提交")), qPrintable(explanation));
+
+            // The same dialog can recover from an ineligible choice without
+            // substituting a target on its own.
+            QVERIFY(input(filter, nested));
+            QCOMPARE(visibleStoredReferences(tree), 1);
+            QVERIFY(tree->selectedItems().isEmpty() && !ok->isEnabled());
+            QVERIFY(chooseStoredReference(tree, nested));
+            QVERIFY(ok->isEnabled());
+            QTest::mouseClick(cancel, Qt::LeftButton);
+            QTRY_VERIFY(!guard || !guard->isVisible());
+            QCOMPARE(left->text(), originalLeft);
+            QCOMPARE(right->text(), originalRight);
+            QVERIFY(sameApplied());
+            QVERIFY(unchanged());
+            return;
+        }
+
+        QString acceptedLeft, acceptedRight;
+        if (mode == 6) {
+            // Free-form entry is still available. Only explicit apply rejects
+            // a manually chosen non-commit ref, then a valid manual edit repairs it.
+            QVERIFY(input(left, blob));
+            QCOMPARE(left->text(), blob);
+            QVERIFY(sameApplied());
+            QTest::mouseClick(refresh, Qt::LeftButton);
+            QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+            QCOMPARE(errors.size(), 1);
+            QCOMPARE(files->topLevelItemCount(), 0);
+            QVERIFY(!compare->isEnabled() && comparisons.isEmpty());
+            acceptedLeft = branch;
+            acceptedRight = tag;
+            QVERIFY(input(left, acceptedLeft) && input(right, acceptedRight));
+        } else {
+            acceptedLeft = mode == 4 ? nested : regular;
+            acceptedRight = mode == 4 ? remote : tag;
+            QVERIFY(pick(browseLeft, acceptedLeft));
+            QCOMPARE(left->text(), acceptedLeft);
+            QCOMPARE(right->text(), originalRight);
+            QVERIFY(sameApplied());
+            QVERIFY(pick(browseRight, acceptedRight));
+            QCOMPARE(left->text(), acceptedLeft);
+            QCOMPARE(right->text(), acceptedRight);
+            QVERIFY(sameApplied());
+            QCOMPARE(errors.size(), 0);
+        }
+        view.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&view));
+        QTest::mouseClick(refresh, Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        QCOMPARE(files->topLevelItemCount(), 1);
+        QCOMPARE(files->topLevelItem(0)->text(2), QStringLiteral("file.txt"));
+        QVERIFY(direction->text().contains(acceptedLeft) && direction->text().contains(acceptedRight));
+        QVERIFY(direction->text().contains(a.left(12)) && direction->text().contains(b.left(12)));
+        if (mode == 4) QVERIFY(!direction->text().contains(QString::fromLatin1(nestedId.left(12))));
+        if (mode == 5) QVERIFY(!direction->text().contains(QString::fromLatin1(regularId.left(12))));
+        QVERIFY(compare->isEnabled());
+        QTest::mouseClick(compare, Qt::LeftButton);
+        QTRY_COMPARE_WITH_TIMEOUT(comparisons.size(), 1, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        const auto snapshot = qvariant_cast<Comparison>(comparisons.first().at(0));
+        QVERIFY(snapshot.lifetime);
+        QCOMPARE(readFile(snapshot.leftPath), oldBytes);
+        QCOMPARE(readFile(snapshot.rightPath), newBytes);
+        QVERIFY(snapshot.leftLabel.contains(a.left(12)) && snapshot.rightLabel.contains(b.left(12)));
+        QCOMPARE(errors.size(), mode == 6 ? 1 : 0);
+        QVERIFY(unchanged());
+    }
+
     void revisionReferenceBrowserPreservesRequestIdentity_data()
     {
         QTest::addColumn<int>("mode");

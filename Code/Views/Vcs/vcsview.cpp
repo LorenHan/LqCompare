@@ -335,7 +335,7 @@ public:
         dialog->setWindowTitle(target == leftRevision ? QStringLiteral("选择左侧修订引用")
                                                        : QStringLiteral("选择右侧修订引用"));
         auto *layout = new QVBoxLayout(dialog);
-        auto *hint = new QLabel(QStringLiteral("仅列出本地保存的分支、标签和远程跟踪引用，不联网。选择后只填入修订，刷新才应用。"), dialog);
+        auto *hint = new QLabel(QStringLiteral("仅列出本地保存的分支、标签和远程跟踪引用，不联网。只能选择可在本地解析为提交的引用，刷新才应用。"), dialog);
         hint->setTextFormat(Qt::PlainText);
         hint->setWordWrap(true);
         layout->addWidget(hint);
@@ -361,8 +361,15 @@ public:
             const QString kind = reference.kind == QStringLiteral("branch") ? QStringLiteral("本地分支")
                 : reference.kind == QStringLiteral("remote") ? QStringLiteral("远程跟踪")
                 : reference.kind == QStringLiteral("tag") ? QStringLiteral("标签") : QStringLiteral("其他");
-            auto *item = new QTreeWidgetItem(tree, {kind, reference.name, reference.objectId});
+            const bool eligible = reference.commitUnavailableReason.isEmpty();
+            auto *item = new QTreeWidgetItem(tree, {eligible ? kind : kind + QStringLiteral("（不可比较）"),
+                                                  reference.name, reference.objectId});
             item->setData(1, Qt::UserRole, reference.name);
+            item->setData(1, Qt::UserRole + 1, reference.commitUnavailableReason);
+            // Keep an ineligible row inspectable/selectable in the list so
+            // clicking it cannot accidentally retain a prior valid choice.
+            if (!eligible)
+                item->setToolTip(0, QStringLiteral("<qt>%1</qt>").arg(reference.commitUnavailableReason.toHtmlEscaped()));
             item->setToolTip(1, QStringLiteral("<qt>%1</qt>").arg(reference.name.toHtmlEscaped()));
             item->setToolTip(2, reference.objectId);
         }
@@ -370,15 +377,28 @@ public:
         auto *count = new QLabel(dialog);
         count->setTextFormat(Qt::PlainText);
         layout->addWidget(count);
+        auto *eligibility = new QLabel(dialog);
+        eligibility->setObjectName(QStringLiteral("vcsReferenceEligibility"));
+        eligibility->setTextFormat(Qt::PlainText);
+        eligibility->setWordWrap(true);
+        layout->addWidget(eligibility);
         auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dialog);
         layout->addWidget(buttons);
-        const auto selectedReference = [tree] {
+        const auto selectedItem = [tree]() -> QTreeWidgetItem * {
             const auto selected = tree->selectedItems();
             if (selected.size() != 1 || selected.first()->isHidden()
-                || tree->currentItem() != selected.first()) return QString();
-            return selected.first()->data(1, Qt::UserRole).toString();
+                || tree->currentItem() != selected.first()) return nullptr;
+            return selected.first();
         };
-        const auto updateAccept = [buttons, selectedReference] {
+        const auto selectedReference = [selectedItem] {
+            const auto *item = selectedItem();
+            if (!item || !item->data(1, Qt::UserRole + 1).toString().isEmpty()) return QString();
+            return item->data(1, Qt::UserRole).toString();
+        };
+        const auto updateAccept = [buttons, eligibility, selectedItem, selectedReference] {
+            const auto *item = selectedItem();
+            const QString reason = item ? item->data(1, Qt::UserRole + 1).toString() : QString();
+            eligibility->setText(reason.isEmpty() ? QStringLiteral("选择只会填写修订输入框。") : reason);
             buttons->button(QDialogButtonBox::Ok)->setEnabled(!selectedReference().isEmpty());
         };
         const auto applyFilter = [tree, filter, count, updateAccept] {
@@ -412,7 +432,10 @@ public:
         };
         QObject::connect(buttons, &QDialogButtonBox::accepted, dialog, acceptSelection);
         QObject::connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
-        QObject::connect(tree, &QTreeWidget::itemDoubleClicked, dialog, acceptSelection);
+        QObject::connect(tree, &QTreeWidget::itemDoubleClicked, dialog,
+                         [selectedItem, acceptSelection](QTreeWidgetItem *item, int) {
+            if (item && item == selectedItem()) acceptSelection();
+        });
         const QPointer<QLineEdit> targetGuard(target);
         QObject::connect(dialog, &QDialog::finished, q,
                          [this, dialog, targetGuard, requestGeneration, requestedPath, requestedDraft, selectedReference](int result) {

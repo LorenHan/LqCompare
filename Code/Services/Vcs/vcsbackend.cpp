@@ -568,13 +568,78 @@ Result<QVector<Reference>> GitBackend::references(const Repository &repo, const 
     const auto output = run(repo.root, {QStringLiteral("for-each-ref"), QStringLiteral("--format=%(refname)%00%(objectname)"),
                                       QStringLiteral("refs/heads"), QStringLiteral("refs/remotes"), QStringLiteral("refs/tags")}, cancel);
     if (!output.ok()) { result.error = output.error; return result; }
+    const QRegularExpression objectIdPattern(QStringLiteral("^(?:[0-9a-f]{40}|[0-9a-f]{64})$"));
+    const QString unavailable = QStringLiteral("无法在本地解析为提交");
+    QVector<QByteArray> objects;
+    QHash<QByteArray, bool> eligible;
+    QByteArray input;
     for (const auto &line : output.value.out.split('\n')) {
         if (line.isEmpty()) continue;
         const auto fields = line.split('\0');
-        if (fields.size() != 2) { result.error = fail(ErrorCode::Process, QStringLiteral("Git 引用记录无效")); return result; }
+        if (fields.size() != 2 || !objectIdPattern.match(QString::fromLatin1(fields[1])).hasMatch()) {
+            result.error = fail(ErrorCode::Process, QStringLiteral("Git 引用记录无效")); return result;
+        }
         Reference reference; reference.name = QString::fromUtf8(fields[0]); reference.objectId = QString::fromLatin1(fields[1]);
         reference.kind = reference.name.startsWith(QStringLiteral("refs/heads/")) ? QStringLiteral("branch") : reference.name.startsWith(QStringLiteral("refs/remotes/")) ? QStringLiteral("remote") : QStringLiteral("tag");
+        // All raw identities stay in the inventory; only positive local
+        // commit resolution can make the corresponding row selectable.
+        reference.commitUnavailableReason = unavailable;
         result.value.append(reference);
+        const QByteArray &object = fields[1];
+        if (!eligible.contains(object)) {
+            eligible.insert(object, false);
+            objects.append(object);
+            input += object + "^{commit}\n";
+        }
+    }
+    if (objects.isEmpty()) return result;
+    if (qint64(input.size()) > m_options.maximumOutputBytes) {
+        result.error = fail(ErrorCode::TooLarge, QStringLiteral("Git 引用检查超过允许的大小"));
+        return result;
+    }
+
+    // Inspect the captured object IDs, not moving ref names. One bounded
+    // batch resolves nested annotated tags recursively without reading
+    // file contents. Explicitly forbid lazy fetch in a partial clone.
+    const auto checked = run(repo.root, {QStringLiteral("--no-lazy-fetch"), QStringLiteral("cat-file"),
+                                        QStringLiteral("--batch-check=%(objectname) %(objecttype)")}, cancel, input);
+    if (!checked.ok()) {
+        if (checked.error.code == ErrorCode::Process
+            && checked.value.err.contains("unknown option: --no-lazy-fetch")) {
+            // An older Git may not support the local-only guarantee. Keep
+            // raw refs inspectable, but never retry an unguarded object read.
+            for (auto &reference : result.value)
+                reference.commitUnavailableReason = unavailable
+                    + QStringLiteral("（当前 Git 不支持禁止懒获取；请升级 Git 后重试。）");
+            return result;
+        }
+        result.error = checked.error;
+        return result;
+    }
+    auto records = checked.value.out.split('\n');
+    if (!records.isEmpty() && records.last().isEmpty()) records.removeLast();
+    if (records.size() != objects.size()) {
+        result.error = fail(ErrorCode::Process, QStringLiteral("Git 返回了不完整的引用对象检查记录"));
+        return result;
+    }
+    for (int i = 0; i < objects.size(); ++i) {
+        auto record = records.at(i);
+        if (record.endsWith('\r')) record.chop(1);
+        const auto &object = objects.at(i);
+        // For a tree/blob/non-commit tag or an unavailable local object,
+        // cat-file reports the original expression followed by "missing".
+        if (record == object + "^{commit} missing") continue;
+        const auto fields = record.split(' ');
+        if (fields.size() != 2 || fields[1] != "commit"
+            || !objectIdPattern.match(QString::fromLatin1(fields[0])).hasMatch()) {
+            result.error = fail(ErrorCode::Process, QStringLiteral("Git 引用对象检查记录无效"));
+            return result;
+        }
+        eligible[object] = true;
+    }
+    for (auto &reference : result.value) {
+        if (eligible.value(reference.objectId.toLatin1(), false))
+            reference.commitUnavailableReason.clear();
     }
     return result;
 }
