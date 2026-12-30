@@ -2,6 +2,8 @@
 #include "tablecomparesession.h"
 
 #include <QAction>
+#include <QActionGroup>
+#include <QToolButton>
 #include <QApplication>
 #include <QCheckBox>
 #include <QClipboard>
@@ -187,12 +189,22 @@ int TableGridModel::resultRow(int row) const
 }
 void TableGridModel::refresh(bool differencesOnly)
 {
-    beginResetModel();
-    m_rows.clear();
+    QVector<int> rows;
     const auto &result = m_session->comparison();
     for (int i = 0; i < result.rows.size(); ++i)
-        if (!differencesOnly || result.rows[i].status != Table::RowStatus::Equal) m_rows.append(i);
+        if (!differencesOnly || result.rows[i].status != Table::RowStatus::Equal) rows.append(i);
+    setRows(rows);
+}
+void TableGridModel::setRows(const QVector<int> &rows)
+{
+    beginResetModel();
+    m_rows = rows;
     endResetModel();
+}
+void TableGridModel::setMarkedRows(const QSet<int> &rows)
+{
+    m_marks = rows;
+    if (!m_rows.isEmpty()) emit headerDataChanged(Qt::Vertical, 0, m_rows.size() - 1);
 }
 QVariant TableGridModel::data(const QModelIndex &index, int role) const
 {
@@ -248,7 +260,8 @@ QVariant TableGridModel::headerData(int section, Qt::Orientation orientation, in
         if (mappedRow < 0) return {};
         const auto &row = result.rows.at(mappedRow);
         const int sourceRow = m_left ? row.left : row.right;
-        if (role == Qt::DisplayRole) return QStringLiteral("%1 · %2%3")
+        if (role == Qt::DisplayRole) return (m_marks.contains(mappedRow) ? QStringLiteral("★ ") : QString())
+            + QStringLiteral("%1 · %2%3")
             .arg(sourceRow >= 0 ? QString::number(sourceRow + 1) : QStringLiteral("—"),
                  Table::rowStatusLabel(row.status), row.duplicateKey ? QStringLiteral(" ⚠") : QString());
         return {};
@@ -256,8 +269,18 @@ QVariant TableGridModel::headerData(int section, Qt::Orientation orientation, in
     if (section < 0 || section >= result.columns.size()) return {};
     const auto &column = result.columns[section];
     const auto &document = m_left ? m_session->leftDocument() : m_session->rightDocument();
-    if (role == Qt::DisplayRole) return columnName(document, m_left ? column.left : column.right)
-        + QStringLiteral("\n") + roleName(column.role) + (column.numeric ? tr(" · Numeric") : QString());
+    if (role == Qt::DisplayRole) {
+        QString title = columnName(document, m_left ? column.left : column.right)
+            + QStringLiteral("\n") + roleName(column.role);
+        if (column.numeric) title += tr(" · Numeric");
+        else if (column.role == Table::ColumnRole::Compare) {
+            if (column.ignoreCase) title += tr(" · Fold case");
+            if (column.trimEdges) title += tr(" · Trim");
+            if (column.collapseSpaces) title += tr(" · Spaces");
+            if (column.normalizeUnicode) title += tr(" · NFC");
+        }
+        return title;
+    }
     if (role == Qt::ToolTipRole) {
         int count = 0;
         for (const auto &row : result.rows) if (differs(row.cells.value(section))) ++count;
@@ -372,20 +395,26 @@ TableCompareView::TableCompareView(TableCompareSession *session, QWidget *parent
     connect(m_goToRecord, &QPushButton::clicked, this, &TableCompareView::promptGoToRecord);
     filters->addStretch();
     layout->addLayout(filters);
-    const auto updateNavigation = [session, previous, next] {
-        const int current = session->currentDifference();
-        const int count = session->comparison().differences.size();
-        // 无可跳转的差异时禁用按钮，不把无响应的点击误当成程序卡住。
-        previous->setEnabled(current > 0);
-        next->setEnabled(current >= 0 && current + 1 < count);
+    const auto updateNavigation = [this, previous, next] {
+        previous->setEnabled(differenceTarget(-1) >= 0);
+        next->setEnabled(differenceTarget(1) >= 0);
     };
-    connect(session, &TableCompareSession::comparisonChanged, this, updateNavigation);
+    connect(this, &TableCompareView::visibleRowsChanged, this, updateNavigation);
     connect(session, &TableCompareSession::currentDifferenceChanged, this, updateNavigation);
     updateNavigation();
     connect(previous, &QPushButton::clicked, session, &TableCompareSession::previousDifference);
     connect(next, &QPushButton::clicked, session, &TableCompareSession::nextDifference);
-    connect(m_differencesOnly, &QCheckBox::toggled, this, &TableCompareView::refreshGrid);
-    connect(m_differenceColumns, &QCheckBox::toggled, this, &TableCompareView::refreshColumns);
+    connect(m_differencesOnly, &QCheckBox::toggled, this, [this](bool checked) {
+        if (checked && m_rowFilter == RowFilter::Same) {
+            m_rowFilter = RowFilter::All;
+            m_filterActions->actions().first()->setChecked(true);
+        }
+        refreshGrid();
+    });
+    connect(m_differenceColumns, &QCheckBox::toggled, this, [this](bool checked) {
+        if (checked) m_unmappedOnly->setChecked(false);
+        refreshColumns();
+    });
     m_error = new QLabel(this);
     m_error->setObjectName("tableError");
     m_error->setTextFormat(Qt::PlainText);
@@ -448,7 +477,7 @@ TableCompareView::TableCompareView(TableCompareSession *session, QWidget *parent
                 m_tables[1 - side]->verticalScrollBar(), &QScrollBar::setValue);
         connect(m_tables[side]->horizontalScrollBar(), &QScrollBar::valueChanged,
                 this, [this, side](int value) {
-            if (m_linkingHorizontalScroll) return;
+            if (m_linkingHorizontalScroll || !m_linkScroll->isChecked()) return;
             // The originating scrollbar owns its full legal range. A shorter
             // peer may clamp, but its synchronous valueChanged must not feed
             // that clamped value back into the source.
@@ -457,6 +486,7 @@ TableCompareView::TableCompareView(TableCompareSession *session, QWidget *parent
         });
     }
     layout->addWidget(splitter, 1);
+    actions->insertWidget(actions->count() - 1, reviewButton(splitter));
     m_summary = new QLabel(this);
     m_summary->setObjectName("tableSummary");
     m_summary->setTextFormat(Qt::PlainText);
@@ -498,6 +528,7 @@ TableCompareView::TableCompareView(TableCompareSession *session, QWidget *parent
             .arg(QKeySequence(QKeySequence::Find).toString(QKeySequence::NativeText));
         m_findStatus->setText(hint);
         m_findStatus->setToolTip(hint);
+        resetReview();
         refresh();
         refreshFindShortcuts();
     };
@@ -539,7 +570,7 @@ void TableCompareView::refreshColumns()
         auto *table = m_tables[side];
         const QModelIndex current = table->currentIndex();
         for (int column = 0; column < result.columns.size(); ++column)
-            table->setColumnHidden(column, m_differenceColumns->isChecked() && !differentColumns[column]);
+            table->setColumnHidden(column, hideColumn(column, differentColumns[column]));
         if (current.isValid() && table->isColumnHidden(current.column())) {
             const auto *header = table->horizontalHeader();
             for (int visual = 0; visual < header->count(); ++visual) {
@@ -560,10 +591,19 @@ void TableCompareView::refreshColumns()
 void TableCompareView::refreshGrid()
 {
     const auto &result = m_session->comparison();
+    const auto current = m_tables[m_activeSide]->currentIndex();
+    const int anchor = m_models[m_activeSide]->resultRow(current.row());
+    const auto rows = reviewRows();
+    m_visibleDifferences.clear();
+    for (int row : rows) {
+        if (result.rows[row].status == Table::RowStatus::Equal) continue;
+        const auto it = std::lower_bound(result.differences.cbegin(), result.differences.cend(), row);
+        m_visibleDifferences.append(int(it - result.differences.cbegin()));
+    }
     for (int side = 0; side < 2; ++side) {
         // Reset/filter-driven current indexes are not user navigation.
         const QScopedValueRollback<int> refreshing(m_selectionOrigin, side);
-        m_models[side]->refresh(m_differencesOnly->isChecked());
+        m_models[side]->setRows(rows);
     }
     refreshColumns();
     m_alignment->setCurrentIndex(static_cast<int>(m_session->comparisonOptions().alignment));
@@ -587,7 +627,27 @@ void TableCompareView::refreshGrid()
     if (!numericRules.isEmpty()) warnings.append(tr("Numeric rules — %1").arg(numericRules.join(QStringLiteral("; "))));
     m_warnings->setText(warnings.join(QStringLiteral("\n")));
     m_warnings->setVisible(!warnings.isEmpty());
-    selectDifference(m_session->currentDifference());
+    if (!rows.isEmpty() && (m_rowFilter != RowFilter::All || m_rowOrder != RowOrder::Source)) {
+        // 只改变审阅顺序时，尽量跟随当前记录和列，避免丢失相等行的选择。
+        int column = current.column();
+        auto *table = m_tables[m_activeSide];
+        if (column < 0 || table->isColumnHidden(column)) {
+            const auto *header = table->horizontalHeader();
+            for (int visual = 0; visual < header->count(); ++visual) {
+                column = header->logicalIndex(visual);
+                if (!table->isColumnHidden(column)) break;
+            }
+        }
+        if (column >= 0 && !table->isColumnHidden(column)) moveToCell(qMax(0, rows.indexOf(anchor)), column);
+    } else {
+        selectDifference(m_session->currentDifference());
+    }
+    QString summary = m_session->statusText();
+    if (m_rowFilter != RowFilter::All || m_rowOrder != RowOrder::Source)
+        summary += tr(" • %1 • %2 • %3 visible rows")
+            .arg(m_filterActions->checkedAction()->text(), m_sortActions->checkedAction()->text()).arg(rows.size());
+    m_summary->setText(summary);
+    emit visibleRowsChanged();
 }
 
 void TableCompareView::choosePath(bool left)
@@ -679,16 +739,18 @@ void TableCompareView::selectDifference(int index)
         // Selection synchronization also changes the current row; don't feed it
         // back into the session's navigation signal.
         const QScopedValueRollback<int> synchronizing(m_selectionOrigin, side);
-        // Selecting a difference from one grid can scroll the peer to its own
-        // current column. That is not a new horizontal user gesture: keep the
-        // originating view's position and clamp the peer to it after navigation.
+        // 选中行也会滚动到当前列，未联动时要恢复另一侧的水平位置。
+        const int previousScroll = table->horizontalScrollBar()->value();
         const QScopedValueRollback<bool> linking(m_linkingHorizontalScroll,
                                                   m_linkingHorizontalScroll || origin >= 0);
         table->selectionModel()->setCurrentIndex(cell,
             QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
         table->scrollTo(cell);
-        if (origin >= 0)
-            table->horizontalScrollBar()->setValue(m_tables[origin]->horizontalScrollBar()->value());
+        if (origin >= 0) {
+            const int value = m_linkScroll->isChecked()
+                ? m_tables[origin]->horizontalScrollBar()->value() : previousScroll;
+            table->horizontalScrollBar()->setValue(value);
+        }
     }
 }
 
@@ -1056,9 +1118,10 @@ void TableCompareView::editColumns()
         item->setData(column, Qt::UserRole);
         rightNames->appendRow(item);
     }
-    auto *grid = new QTableWidget(leftColumns, 7, &dialog);
+    auto *grid = new QTableWidget(leftColumns, 11, &dialog);
     grid->setHorizontalHeaderLabels({tr("Left column"), tr("Right column"), tr("Role"), tr("Type"),
-                                     tr("Absolute tolerance"), tr("Relative tolerance"), tr("Compare format")});
+                                     tr("Absolute tolerance"), tr("Relative tolerance"), tr("Compare format"),
+                                     tr("Ignore case"), tr("Trim edges"), tr("Collapse spaces"), tr("Unicode NFC")});
     for (int row = 0; row < grid->rowCount(); ++row) {
         Table::ColumnRule rule;
         rule.left = row;
@@ -1091,6 +1154,30 @@ void TableCompareView::editColumns()
         auto *format = new QCheckBox(grid);
         format->setChecked(rule.compareFormatting);
         grid->setCellWidget(row, 6, format);
+        auto *ignoreCase = new QCheckBox(grid);
+        auto *trim = new QCheckBox(grid);
+        auto *spaces = new QCheckBox(grid);
+        auto *unicode = new QCheckBox(grid);
+        ignoreCase->setChecked(rule.ignoreCase);
+        trim->setChecked(rule.trimEdges);
+        spaces->setChecked(rule.collapseSpaces);
+        unicode->setChecked(rule.normalizeUnicode);
+        grid->setCellWidget(row, 7, ignoreCase);
+        grid->setCellWidget(row, 8, trim);
+        grid->setCellWidget(row, 9, spaces);
+        grid->setCellWidget(row, 10, unicode);
+        const auto enableTextRules = [=] {
+            const bool enabled = role->currentIndex() == int(Table::ColumnRole::Compare)
+                && type->currentIndex() == 0 && right->currentData().toInt() >= 0;
+            ignoreCase->setEnabled(enabled);
+            trim->setEnabled(enabled);
+            spaces->setEnabled(enabled);
+            unicode->setEnabled(enabled);
+        };
+        connect(role, QOverload<int>::of(&QComboBox::currentIndexChanged), grid, enableTextRules);
+        connect(type, QOverload<int>::of(&QComboBox::currentIndexChanged), grid, enableTextRules);
+        connect(right, QOverload<int>::of(&QComboBox::currentIndexChanged), grid, enableTextRules);
+        enableTextRules();
     }
     grid->resizeColumnsToContents();
     layout->addWidget(grid);
@@ -1101,7 +1188,7 @@ void TableCompareView::editColumns()
     similarityRow->addWidget(new QLabel(tr("Content matching minimum similarity (0–1)"), &dialog));
     auto *similarity = new QDoubleSpinBox(&dialog);
     similarity->setRange(0, 1);
-    similarity->setDecimals(2);
+    similarity->setDecimals(8);
     similarity->setSingleStep(0.05);
     similarity->setValue(m_session->comparisonOptions().minimumSimilarity);
     similarityRow->addWidget(similarity);
@@ -1118,8 +1205,11 @@ void TableCompareView::editColumns()
     connect(buttons, &QDialogButtonBox::accepted, &dialog, [this, &dialog, grid, keyRows, similarity, error] {
         auto options = m_session->comparisonOptions();
         options.columnMode = Table::ColumnMappingMode::Explicit;
-        options.alignment = keyRows->isChecked() ? Table::RowAlignment::Key : Table::RowAlignment::Content;
-        options.minimumSimilarity = similarity->value();
+        if (keyRows->isChecked()) options.alignment = Table::RowAlignment::Key;
+        else if (options.alignment == Table::RowAlignment::Key) options.alignment = Table::RowAlignment::Content;
+        // 打开再确认对话框不应降低已保存阈值的精度。
+        if (QString::number(options.minimumSimilarity, 'f', similarity->decimals()).toDouble() != similarity->value())
+            options.minimumSimilarity = similarity->value();
         options.columns.clear();
         for (int row = 0; row < grid->rowCount(); ++row) {
             Table::ColumnRule rule;
@@ -1137,6 +1227,10 @@ void TableCompareView::editColumns()
                 return;
             }
             rule.compareFormatting = qobject_cast<QCheckBox *>(grid->cellWidget(row, 6))->isChecked();
+            rule.ignoreCase = qobject_cast<QCheckBox *>(grid->cellWidget(row, 7))->isChecked();
+            rule.trimEdges = qobject_cast<QCheckBox *>(grid->cellWidget(row, 8))->isChecked();
+            rule.collapseSpaces = qobject_cast<QCheckBox *>(grid->cellWidget(row, 9))->isChecked();
+            rule.normalizeUnicode = qobject_cast<QCheckBox *>(grid->cellWidget(row, 10))->isChecked();
             options.columns.append(rule);
         }
         QString reason;

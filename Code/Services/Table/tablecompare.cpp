@@ -178,10 +178,39 @@ bool equalNumbers(const Decimal &left, const Decimal &right, const ColumnRule &c
     return magnitude(distance(left, right), allowed) <= 0;
 }
 
+bool hasTextRules(const ColumnRule &rule)
+{
+    return !rule.numeric && rule.role == ColumnRole::Compare
+        && (rule.ignoreCase || rule.trimEdges || rule.collapseSpaces || rule.normalizeUnicode);
+}
+
+QString comparableText(QString value, const ColumnRule &rule)
+{
+    if (!hasTextRules(rule)) return value;
+    if (rule.trimEdges) value = value.trimmed();
+    if (rule.collapseSpaces) {
+        // 只合并横向空白，保留多行字段的换行符与首尾空格边界。
+        QString compact;
+        compact.reserve(value.size());
+        bool space = false;
+        for (const QChar c : qAsConst(value)) {
+            const bool horizontal = c == QLatin1Char('\t') || c.category() == QChar::Separator_Space;
+            if (!horizontal || !space) compact.append(horizontal ? QLatin1Char(' ') : c);
+            space = horizontal;
+        }
+        value = compact;
+    }
+    if (rule.ignoreCase) value = value.toCaseFolded();
+    if (rule.normalizeUnicode) value = value.normalized(QString::NormalizationForm_C);
+    return value;
+}
+
 bool equalValues(const QString &left, const QString &right, const ColumnRule &column)
 {
     if (left == right)
         return true;
+    if (hasTextRules(column))
+        return comparableText(left, column) == comparableText(right, column);
     if (!column.numeric || column.compareFormatting)
         return false;
     Decimal leftNumber;
@@ -218,6 +247,7 @@ void appendValue(QString *signature, const Document &document, int row, int colu
         return;
     }
     QString value = document.rows.at(row).at(column);
+    if (!raw) value = comparableText(value, rule);
     QChar kind = QLatin1Char('P');
     Decimal numericValue;
     if (!raw && rule.numeric && !rule.compareFormatting && number(value, &numericValue)) {
@@ -410,7 +440,7 @@ double rowSimilarity(const Document &left, const Document &right, int leftRow, i
         if (!participates(column))
             continue;
         --*work;
-        if (column.numeric) {
+        if (column.numeric || hasTextRules(column)) {
             if (hasCell(left, leftRow, column.left))
                 *work -= left.rows.at(leftRow).at(column.left).size();
             if (hasCell(right, rightRow, column.right))
@@ -425,8 +455,8 @@ double rowSimilarity(const Document &left, const Document &right, int leftRow, i
             score += 1;
         } else if (!column.numeric && hasCell(left, leftRow, column.left)
                    && hasCell(right, rightRow, column.right)) {
-            score += textSimilarity(left.rows.at(leftRow).at(column.left),
-                                    right.rows.at(rightRow).at(column.right), work);
+            score += textSimilarity(comparableText(left.rows.at(leftRow).at(column.left), column),
+                                    comparableText(right.rows.at(rightRow).at(column.right), column), work);
         }
         if (*work < 0)
             return -1;

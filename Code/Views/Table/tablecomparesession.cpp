@@ -68,6 +68,10 @@ void TableCompareSession::readSettings()
         rule.absoluteTolerance = map.value(QStringLiteral("absoluteTolerance"), 0).toDouble();
         rule.relativeTolerance = map.value(QStringLiteral("relativeTolerance"), 0).toDouble();
         rule.compareFormatting = map.value(QStringLiteral("compareFormatting"), false).toBool();
+        rule.ignoreCase = map.value(QStringLiteral("ignoreCase"), false).toBool();
+        rule.trimEdges = map.value(QStringLiteral("trimEdges"), false).toBool();
+        rule.collapseSpaces = map.value(QStringLiteral("collapseSpaces"), false).toBool();
+        rule.normalizeUnicode = map.value(QStringLiteral("normalizeUnicode"), false).toBool();
         m_options.columns.append(rule);
     }
 }
@@ -97,6 +101,10 @@ void TableCompareSession::writeSettings()
         map.insert(QStringLiteral("absoluteTolerance"), rule.absoluteTolerance);
         map.insert(QStringLiteral("relativeTolerance"), rule.relativeTolerance);
         map.insert(QStringLiteral("compareFormatting"), rule.compareFormatting);
+        map.insert(QStringLiteral("ignoreCase"), rule.ignoreCase);
+        map.insert(QStringLiteral("trimEdges"), rule.trimEdges);
+        map.insert(QStringLiteral("collapseSpaces"), rule.collapseSpaces);
+        map.insert(QStringLiteral("normalizeUnicode"), rule.normalizeUnicode);
         columns.append(map);
     }
     settings->setValue(QStringLiteral("table.columns"), columns);
@@ -165,6 +173,27 @@ bool TableCompareSession::loadPair(const QString &left, const QString &right,
     m_leftParse = leftParse;
     m_rightParse = rightParse;
     m_result = result;
+    updateTitle();
+    emit pathsChanged();
+    publishResult();
+    if (error) error->clear();
+    return true;
+}
+
+bool TableCompareSession::swapSides(QString *error)
+{
+    if (state() != State::Open) return reject(error, tr("Open a comparison first."));
+    auto options = m_options;
+    for (auto &rule : options.columns) qSwap(rule.left, rule.right);
+    auto result = Table::compare(m_right, m_left, options);
+    if (!result.ok()) return reject(error, result.error);
+    // 只交换已加载的快照，避免在审阅期间引入磁盘上的新版本。
+    qSwap(m_left, m_right);
+    qSwap(m_leftPath, m_rightPath);
+    qSwap(m_leftParse, m_rightParse);
+    m_options = options;
+    m_result = result;
+    writeSettings();
     updateTitle();
     emit pathsChanged();
     publishResult();
@@ -285,9 +314,19 @@ void TableCompareSession::selectDifference(int index)
     m_currentDifference = index;
     emit currentDifferenceChanged(index);
 }
-void TableCompareSession::previousDifference() { selectDifference(m_currentDifference - 1); }
-void TableCompareSession::nextDifference() { selectDifference(m_currentDifference + 1); }
-void TableCompareSession::firstDifference() { selectDifference(0); }
-void TableCompareSession::lastDifference() { selectDifference(m_result.differences.size() - 1); }
+void TableCompareSession::navigate(int step, bool edge)
+{
+    if (auto *view = qobject_cast<TableCompareView *>(widget()))
+        selectDifference(view->differenceTarget(step, edge));
+    else if (edge)
+        selectDifference(step < 0 ? 0 : m_result.differences.size() - 1);
+    else
+        selectDifference(m_currentDifference + step);
+}
+
+void TableCompareSession::previousDifference() { navigate(-1); }
+void TableCompareSession::nextDifference() { navigate(1); }
+void TableCompareSession::firstDifference() { navigate(-1, true); }
+void TableCompareSession::lastDifference() { navigate(1, true); }
 
 }

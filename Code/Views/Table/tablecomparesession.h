@@ -26,6 +26,7 @@ public:
     bool usesLocalShortcuts() const { return m_useLocalShortcuts; }
     bool setPaths(const QString &left, const QString &right, QString *error = nullptr);
     bool setComparisonOptions(const Table::CompareOptions &options, QString *error = nullptr);
+    bool swapSides(QString *error = nullptr);
     bool setParseOptions(const Table::ParseOptions &left, const Table::ParseOptions &right,
                          QString *error = nullptr);
     void selectDifference(int index);
@@ -60,6 +61,7 @@ private:
     void readSettings();
     void writeSettings();
     void publishResult();
+    void navigate(int step, bool edge = false);
     void updateTitle();
     QString m_leftPath, m_rightPath;
     Table::Document m_left, m_right;

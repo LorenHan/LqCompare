@@ -55,6 +55,7 @@
 #include <QInputDialog>
 #include <QPointer>
 #include <QTimer>
+#include <QThread>
 
 #include <QAction>
 #include <QApplication>
@@ -72,6 +73,9 @@
 #include <QStatusBar>
 #include <QSysInfo>
 #include <QUrl>
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#endif
 
 #ifndef LQCOMPARE_VERSION
 #define LQCOMPARE_VERSION "0.0.0-dev"
@@ -92,6 +96,30 @@ bool canReuseInputs(CompareSession *session)
     return session && !session->isDirty() && session->property("openedSuccessfully").toBool()
         && !session->property("transientSource").toBool() && session->typeId() != "registry"
         && !session->typeId().endsWith("-merge");
+}
+
+bool copyReportText(const QString &text)
+{
+    auto *clipboard = QApplication::clipboard();
+#ifdef Q_OS_WIN
+    // 核对本次载荷，避免把系统拒绝写入误报为成功。
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (attempt) {
+            // 剪贴板读取方可能持锁等待上一份数据。先处理同步请求，不取出排队的用户操作。
+            MSG message;
+            PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+            QThread::msleep(30);
+        }
+        QPointer<QMimeData> report = new QMimeData;
+        report->setText(text);
+        clipboard->setMimeData(report);
+        if (report && clipboard->mimeData() == report.data()) return true;
+    }
+    return false;
+#else
+    clipboard->setText(text);
+    return true;
+#endif
 }
 
 } // namespace
@@ -857,6 +885,18 @@ void MainWindow::populateTabTools(QMenu *menu)
         };
         swapSetting("text.leftEncoding", "text.rightEncoding");
         swapSetting("session.leftReadOnly", "session.rightReadOnly");
+        if (source.typeId == "table") {
+            swapSetting("table.left.delimiter", "table.right.delimiter");
+            swapSetting("table.left.encoding", "table.right.encoding");
+            swapSetting("table.left.header", "table.right.header");
+            auto columns = source.settings.value("table.columns").toList();
+            for (auto &column : columns) {
+                auto mapping = column.toMap();
+                qSwap(mapping["left"], mapping["right"]);
+                column = mapping;
+            }
+            reversed.settings.insert("table.columns", columns);
+        }
         if (source.typeId == "picture" && source.settings.contains("picture.advanced")) {
             auto advanced = source.settings.value("picture.advanced").toMap();
             advanced.insert("offsetX", -advanced.value("offsetX").toInt());
@@ -1434,7 +1474,10 @@ void MainWindow::exportReport(bool clipboard)
                         .arg(differingRows).arg(path), 10000);
             return;
         }
-        QApplication::clipboard()->setText(csv);
+        if (!copyReportText(csv)) {
+            showError(tr("Could not copy the table report. The clipboard is busy. Try again or save the CSV."));
+            return;
+        }
         statusBar()->showMessage(differingRows == 0
             ? tr("Table difference CSV copied: no differences under applied rules. "
                  "Text fields are text: followed by a JSON string.")
@@ -1461,7 +1504,10 @@ void MainWindow::exportReport(bool clipboard)
         options.format=Report::Format::PlainText;
         const auto output=Report::render(model,options,&error);
         if (!error.isEmpty()) { showError(error); return; }
-        QApplication::clipboard()->setText(output);
+        if (!copyReportText(output)) {
+            showError(tr("Could not copy the report. The clipboard is busy. Try again or export to a file."));
+            return;
+        }
         statusBar()->showMessage(tr("Report copied."),5000);
         return;
     }

@@ -2,10 +2,14 @@
 #define LQCOMPARE_TABLECOMPAREVIEW_H
 
 #include <QAbstractTableModel>
+#include <QSet>
 #include <QWidget>
 #include <QVector>
 
 class QAction;
+class QActionGroup;
+class QSplitter;
+class QToolButton;
 class QCheckBox;
 class QComboBox;
 class QLabel;
@@ -27,6 +31,8 @@ public:
     QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override;
     QVariant headerData(int section, Qt::Orientation orientation, int role) const override;
     void refresh(bool differencesOnly);
+    void setRows(const QVector<int> &rows);
+    void setMarkedRows(const QSet<int> &rows);
     int visibleRow(int resultRow) const;
     int resultRow(int visibleRow) const;
 
@@ -34,6 +40,7 @@ private:
     TableCompareSession *m_session;
     bool m_left;
     QVector<int> m_rows;
+    QSet<int> m_marks;
 };
 
 class TableCompareView : public QWidget {
@@ -44,14 +51,47 @@ public:
     void promptFind();
     void promptGoToRecord();
     void repeatFind(bool backward);
+    int differenceTarget(int step, bool edge = false) const;
 
 signals:
     void searchAvailabilityChanged();
+    void visibleRowsChanged();
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
+    enum class RowFilter { All, Same, Changed, Orphan, Duplicate, Ragged, Equivalent,
+                           Excluded, Exact, Selection, Marked };
+    enum class RowOrder { Source, Ascending, Descending, Severity };
+    QToolButton *reviewButton(QSplitter *splitter);
+    void resetReview();
+    QVector<int> reviewRows() const;
+    void setRowFilter(RowFilter filter);
+    void moveToCell(int row, int column);
+    void moveToChangedCell(int step);
+    void moveToMark(int step);
+    void toggleMarks();
+    void inspectColumn();
+    void inspectRow();
+    void orderColumns(bool byRight);
+    void swapSides();
+    bool hideColumn(int column, bool differs) const;
+    RowFilter m_rowFilter = RowFilter::All;
+    RowOrder m_rowOrder = RowOrder::Source;
+    QActionGroup *m_filterActions;
+    QActionGroup *m_sortActions;
+    QAction *m_hideSkipped;
+    QAction *m_keepKeys;
+    QAction *m_unmappedOnly;
+    QAction *m_linkWidths;
+    QAction *m_linkScroll;
+    bool m_linkingHeaders = false;
+    QSet<int> m_hiddenColumns, m_marks, m_selectedRows;
+    int m_sortSide = 0, m_sortColumn = -1;
+    int m_valueSide = 0, m_valueColumn = -1;
+    QVariant m_value;
+    QVector<int> m_visibleDifferences;
     void refresh();
     void refreshGrid();
     void refreshColumns();

@@ -1,5 +1,9 @@
 # Windows comparison and merge checks
 
+For the next 130 changes after `72853b2`, see [specialized comparison, tabs and external tools](round2.md).
+
+## First round
+
 This index covers changes after `1437baa`. The four lists describe 115 user-facing behaviors. A single regression test can cover several behaviors, and the lists also include manual checks.
 
 | Area | Checks | Where to start |

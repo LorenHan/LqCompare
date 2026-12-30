@@ -24,6 +24,10 @@ struct ColumnRule
     double absoluteTolerance = 0;
     double relativeTolerance = 0;
     bool compareFormatting = false;
+    bool ignoreCase = false;
+    bool trimEdges = false;
+    bool collapseSpaces = false;
+    bool normalizeUnicode = false;
 };
 
 struct CompareOptions

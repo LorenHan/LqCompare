@@ -2,6 +2,7 @@
 #include "sessionarea.h"
 #include "textcomparesession.h"
 #include "picturecomparesession.h"
+#include "tablecomparesession.h"
 #include "clioptions.h"
 #include "session.h"
 #include <QClipboard>
@@ -158,6 +159,40 @@ private slots:
         QVERIFY(second->setComparisonOptions(options));
         QVERIFY(!run(area, "Swap sides"));
         QCOMPARE(area->sessionCount(), 2);
+    }
+
+    void swapDifferentTableFormats()
+    {
+        const auto a = temp.filePath("a.tsv");
+        const auto b = temp.filePath("b.csv");
+        for (const auto &path : {a, b}) {
+            QFile file(path);
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            QVERIFY(file.write(path == a ? "key\tvalue\n1\talpha\n" : "value,key\nALPHA,1\n") > 0);
+        }
+        MainWindow window;
+        auto *area = window.findChild<SessionArea *>();
+        auto *first = qobject_cast<TableCompareSession *>(window.openComparison("table", a, b));
+        QVERIFY(first);
+        QVERIFY(first->setParseOptions({"\t", "ISO-8859-1", true}, {",", "UTF-8", true}));
+        Table::CompareOptions options;
+        options.columnMode = Table::ColumnMappingMode::Explicit;
+        options.alignment = Table::RowAlignment::Key;
+        options.columns = {{0, 1, Table::ColumnRole::Key}, {1, 0}};
+        options.columns[1].ignoreCase = true;
+        QVERIFY(first->setComparisonOptions(options));
+        QVERIFY(run(area, "Swap sides"));
+        auto *second = qobject_cast<TableCompareSession *>(area->currentSession());
+        QVERIFY(second && second != first);
+        QCOMPARE(second->leftPath(), b);
+        QCOMPARE(second->parseOptions(true).delimiter, QString(","));
+        QCOMPARE(second->parseOptions(false).encoding, QByteArray("ISO-8859-1"));
+        const auto rules = second->comparisonOptions().columns;
+        QCOMPARE(rules.size(), 2);
+        QCOMPARE(rules[0].left, 1);
+        QCOMPARE(rules[0].right, 0);
+        QVERIFY(rules[1].ignoreCase);
+        QVERIFY(second->comparison().differences.isEmpty());
     }
 
     void middleButton()
