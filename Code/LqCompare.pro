@@ -34,7 +34,7 @@ DEFINES += LQCOMPARE_VERSION=\\\"$$VERSION\\\"
 isEmpty(DESTDIR) {
     win32: DESTDIR = $$clean_path($$PWD/../dist/windows)
     macx: DESTDIR = $$clean_path($$PWD/../dist/macos)
-    else: DESTDIR = $$clean_path($$PWD/../dist/linux)
+    unix:!macx: DESTDIR = $$clean_path($$PWD/../dist/linux)
 }
 
 # RC_ICONS 需要 Windows ICO 数据；界面继续使用原有的 Qt SVG 资源。

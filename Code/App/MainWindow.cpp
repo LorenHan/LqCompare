@@ -303,20 +303,8 @@ void MainWindow::registerCommands()
                  if (!stillAttached()) return;
                  if (!sameSide()) { showError(saveSourceChangedMessage()); return; }
                  if (!text->saveSideAs(left,approval.path(),true,&error,&approval)) showError(error);
-             } else if (const QPointer<TextMergeSession> merge(qobject_cast<TextMergeSession *>(session.data())); merge) {
-                 const MergeSaveApproval source(merge.data());
-                 Merge::OutputFile approval;
-                 QString error;
-                 if (!chooseConfirmedSavePath(this, tr("Save Merged As"), merge->outputPath(), &approval, &error)) {
-                     if (!error.isEmpty()) showError(error);
-                     return;
-                 }
-                 if (!stillAttached()) return;
-                 if (!source.beforePathChange()) { showError(saveSourceChangedMessage()); return; }
-                 if (!merge->setOutputPath(approval.path(),true,&error,&approval)) { showError(error); return; }
-                 if (!stillAttached()) return;
-                 if (!source.afterPathChange(approval)) { showError(saveSourceChangedMessage()); return; }
-                 if (!merge->save(&error)) showError(error);
+             } else if (qobject_cast<TextMergeSession *>(session.data())) {
+                 saveCurrent(true);
              }
          }});
 
@@ -925,13 +913,19 @@ void MainWindow::saveSessionDefinition(bool choosePath)
     statusBar()->showMessage(tr("Session saved: %1").arg(path), 5000);
 }
 
-void MainWindow::saveCurrent()
+void MainWindow::saveCurrent(bool chooseMergePath)
 {
     const QPointer<CompareSession> session(m_sessions->currentSession());
     if (!session) return;
     if (!session->canSave() && !qobject_cast<TextMergeSession *>(session.data())) return;
     if (const QPointer<TextMergeSession> merge(qobject_cast<TextMergeSession *>(session.data())); merge) {
-        if (merge->outputPath().isEmpty()) {
+        // 选址会更改后续保存的目标，必须先确认冲突均已解决。
+        const int unresolved = merge->unresolvedCount();
+        if (unresolved) {
+            showError(tr("There are %1 unresolved conflicts. Resolve each conflict before saving.").arg(unresolved));
+            return;
+        }
+        if (chooseMergePath || merge->outputPath().isEmpty()) {
             const SaveTabApproval original(session.data());
             const auto stillAttached = [&] {
                 return original.isCurrent()
@@ -940,7 +934,8 @@ void MainWindow::saveCurrent()
             const MergeSaveApproval source(merge.data());
             Merge::OutputFile approval;
             QString error;
-            if (!chooseConfirmedSavePath(this, tr("Save Merged Output"), {}, &approval, &error)) {
+            const QString title = chooseMergePath ? tr("Save Merged As") : tr("Save Merged Output");
+            if (!chooseConfirmedSavePath(this, title, merge->outputPath(), &approval, &error)) {
                 if (!error.isEmpty()) showError(error);
                 return;
             }

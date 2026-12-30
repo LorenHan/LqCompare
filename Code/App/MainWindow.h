@@ -74,7 +74,7 @@ private:
     void showVcs(int mode);
     void showSync();
     void applyContentFont();
-    void saveCurrent();
+    void saveCurrent(bool chooseMergePath = false);
     void reloadCurrent();
     void saveSessionDefinition(bool choosePath);
     SessionDocument documentFor(CompareSession *session) const;
