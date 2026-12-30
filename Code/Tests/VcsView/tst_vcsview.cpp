@@ -1060,6 +1060,517 @@ private slots:
         QVERIFY(!backend->calledOnGui.load());
     }
 
+    void historyMergeParentUsesActualScopedSnapshots_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::newRow("existing-first-parent-single-root-control") << 0;
+        QTest::newRow("merge-directory-scope-second-parent-and-back") << 1;
+        QTest::newRow("merge-exact-file-scope-second-parent-and-back") << 2;
+    }
+
+    void historyMergeParentUsesActualScopedSnapshots()
+    {
+        QFETCH(int, mode);
+        const QString git = QStandardPaths::findExecutable(QStringLiteral("git"));
+        QVERIFY2(!git.isEmpty(), "Real Git required for merge-parent fixture");
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        ViewGitFixture fixture(git, directory.path());
+        QVERIFY2(fixture.init() && fixture.command({"symbolic-ref", "HEAD", "refs/heads/review-main"}),
+                 qPrintable(fixture.error));
+        QVERIFY(QDir(directory.path()).mkpath("scope") && QDir(directory.path()).mkpath("outside"));
+        const QString shared = QStringLiteral("scope/shared.txt");
+        const QString firstFile = QStringLiteral("scope/a.txt"), secondFile = QStringLiteral("scope/b.txt");
+        const QString outsideFirst = QStringLiteral("outside/a.txt"), outsideSecond = QStringLiteral("outside/b.txt");
+        QByteArray stable;
+        for (int i = 0; i < 16; ++i) stable += "unchanged common line " + QByteArray::number(i) + "\n";
+        const QByteArray baseShared = "left base\n" + stable + "right base\n";
+        const QByteArray firstShared = "left first-parent change\n" + stable + "right base\n";
+        const QByteArray secondShared = "left base\n" + stable + "right second-parent change\n";
+        const QByteArray mergedShared = "left first-parent change\n" + stable + "right second-parent change\n";
+        const auto write = [&](const QString &path, const QByteArray &bytes) {
+            QFile file(directory.filePath(path));
+            return file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(bytes) == bytes.size();
+        };
+        const auto headId = [&] {
+            QByteArray bytes;
+            return fixture.command({"rev-parse", "HEAD"}, &bytes) ? QString::fromLatin1(bytes).trimmed() : QString();
+        };
+        const auto commitAll = [&](const QString &message) {
+            return fixture.command({"add", "-A"}) && fixture.command({"commit", "-q", "-m", message});
+        };
+        QVERIFY(write(shared, baseShared) && write(firstFile, "a base\n") && write(secondFile, "b base\n")
+                && write(outsideFirst, "outside a base\n") && write(outsideSecond, "outside b base\n"));
+        QVERIFY2(commitAll("Shared ancestor"), qPrintable(fixture.error));
+        const QString base = headId();
+        QVERIFY(!base.isEmpty());
+        QVERIFY2(fixture.command({"branch", "review-side"}), qPrintable(fixture.error));
+        QVERIFY(write(shared, firstShared) && write(firstFile, "a first-parent change\n")
+                && write(outsideFirst, "outside first-parent change\n"));
+        QVERIFY2(commitAll("First parent changes"), qPrintable(fixture.error));
+        const QString first = headId();
+        QVERIFY2(fixture.command({"checkout", "-q", "review-side"}), qPrintable(fixture.error));
+        QVERIFY(write(shared, secondShared) && write(secondFile, "b second-parent change\n")
+                && write(outsideSecond, "outside second-parent change\n"));
+        QVERIFY2(commitAll("Second parent changes"), qPrintable(fixture.error));
+        const QString second = headId();
+        QVERIFY2(fixture.command({"checkout", "-q", "review-main"})
+                 && fixture.command({"merge", "-q", "--no-ff", "-m", "Two-parent review merge", "review-side"}),
+                 qPrintable(fixture.error));
+        const QString merge = headId();
+        QByteArray actualParents;
+        QVERIFY(!first.isEmpty() && !second.isEmpty() && !merge.isEmpty() && first != second);
+        QVERIFY2(fixture.command({"show", "-s", "--format=%P", merge}, &actualParents), qPrintable(fixture.error));
+        const QStringList parents = QString::fromLatin1(actualParents).trimmed().split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        QVERIFY(parents == (QStringList{first, second}));
+        QCOMPARE(readFile(directory.filePath(shared)), mergedShared);
+        const auto gitBytes = [&](const QString &id, const QString &file) {
+            QByteArray result;
+            return fixture.command({"show", id + QLatin1Char(':') + file}, &result) ? result : QByteArray();
+        };
+        QCOMPARE(gitBytes(first, shared), firstShared);
+        QCOMPARE(gitBytes(second, shared), secondShared);
+        QCOMPARE(gitBytes(merge, shared), mergedShared);
+        QCOMPARE(gitBytes(base, shared), baseShared);
+        // Preserve independent staged and working-tree values. Neither is
+        // one of the historical snapshots the user is reviewing.
+        QVERIFY(write(shared, "independent staged values\n"));
+        QVERIFY2(fixture.command({"add", "--", shared}), qPrintable(fixture.error));
+        const QByteArray working("independent working values\n");
+        QVERIFY(write(shared, working));
+        QByteArray head, refs, index, porcelain, remotes;
+        QVERIFY2(fixture.command({"rev-parse", "HEAD"}, &head)
+                 && fixture.command({"show-ref"}, &refs)
+                 && fixture.command({"ls-files", "--stage", "-z"}, &index)
+                 && fixture.command({"status", "--porcelain=v1", "-z"}, &porcelain)
+                 && fixture.command({"remote"}, &remotes), qPrintable(fixture.error));
+        QVERIFY(remotes.trimmed().isEmpty());
+        const QByteArray headBytes = readFile(directory.filePath(".git/HEAD"));
+        const QByteArray indexBytes = readFile(directory.filePath(".git/index"));
+        const QByteArray configBytes = readFile(directory.filePath(".git/config"));
+        QVERIFY(!headBytes.isEmpty() && !indexBytes.isEmpty() && !configBytes.isEmpty());
+        const auto unchanged = [&] {
+            QByteArray after;
+            return readFile(directory.filePath(shared)) == working
+                && readFile(directory.filePath(firstFile)) == QByteArray("a first-parent change\n")
+                && readFile(directory.filePath(secondFile)) == QByteArray("b second-parent change\n")
+                && readFile(directory.filePath(outsideFirst)) == QByteArray("outside first-parent change\n")
+                && readFile(directory.filePath(outsideSecond)) == QByteArray("outside second-parent change\n")
+                && readFile(directory.filePath(".git/HEAD")) == headBytes
+                && readFile(directory.filePath(".git/index")) == indexBytes
+                && readFile(directory.filePath(".git/config")) == configBytes
+                && fixture.command({"rev-parse", "HEAD"}, &after) && after == head
+                && fixture.command({"show-ref"}, &after) && after == refs
+                && fixture.command({"ls-files", "--stage", "-z"}, &after) && after == index
+                && fixture.command({"status", "--porcelain=v1", "-z"}, &after) && after == porcelain;
+        };
+
+        const bool directoryScope = mode == 1;
+        VcsView view(directory.filePath(directoryScope ? QStringLiteral("scope") : shared));
+        view.setMode(VcsView::History);
+        view.resize(1250, 750); view.show(); view.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&view));
+        auto *history = view.findChild<QTreeWidget *>("vcsCommits");
+        auto *files = view.findChild<QTreeWidget *>("vcsChanges");
+        auto *details = view.findChild<QPlainTextEdit *>("vcsCommitDetails");
+        auto *direction = view.findChild<QLabel *>("vcsDirection");
+        auto *status = view.findChild<QLabel *>("vcsStatus");
+        auto *compare = view.findChild<QPushButton *>("vcsCompare");
+        auto *leftDraft = view.findChild<QLineEdit *>("vcsLeftRevision");
+        auto *rightDraft = view.findChild<QLineEdit *>("vcsRightRevision");
+        QVERIFY(history && files && details && direction && status && compare && leftDraft && rightDraft);
+        QTRY_COMPARE_WITH_TIMEOUT(history->topLevelItemCount(), 4, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        QVERIFY(chooseHistoryCommit(history, merge));
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        const auto exactPaths = [&](QStringList expected) {
+            QStringList actual;
+            for (int i = 0; i < files->topLevelItemCount(); ++i)
+                actual.append(files->topLevelItem(i)->text(2));
+            actual.sort(); expected.sort();
+            return actual == expected;
+        };
+        const auto chooseShared = [&] {
+            for (int i = 0; i < files->topLevelItemCount(); ++i) {
+                auto *item = files->topLevelItem(i);
+                if (item->text(2) != shared || item->isHidden()) continue;
+                files->scrollToItem(item, QAbstractItemView::EnsureVisible);
+                const QRect hit = files->visualItemRect(item).intersected(files->viewport()->rect());
+                if (hit.isEmpty() || files->itemAt(hit.center()) != item
+                    || view.childAt(files->viewport()->mapTo(&view, hit.center())) != files->viewport()) return false;
+                QTest::mouseClick(files->viewport(), Qt::LeftButton, Qt::NoModifier, hit.center());
+                return files->currentItem() == item && item->isSelected() && compare->isEnabled();
+            }
+            return false;
+        };
+        const auto hitCompare = [&] {
+            const QPoint center = compare->rect().center();
+            if (!compare->isVisible() || !compare->isEnabled() || !compare->rect().contains(center)
+                || view.childAt(compare->mapTo(&view, center)) != compare) return false;
+            QTest::mouseClick(compare, Qt::LeftButton, Qt::NoModifier, center);
+            return true;
+        };
+        QSignalSpy comparisons(&view, &VcsView::compareRequested);
+        QSignalSpy errors(&view, &VcsView::errorOccurred);
+        const auto actualPair = [&](int n, const QString &parent, const QString &chosenCommit,
+                                    const QByteArray &oldBytes, const QByteArray &newBytes) {
+            const auto snapshot = qvariant_cast<Comparison>(comparisons.at(n).at(0));
+            return bool(snapshot.lifetime) && readFile(snapshot.leftPath) == oldBytes
+                && readFile(snapshot.rightPath) == newBytes
+                && (parent.isEmpty() || snapshot.leftLabel.contains(parent.left(12)))
+                && snapshot.rightLabel.contains(chosenCommit.left(12));
+        };
+        const QString savedLeft = leftDraft->text(), savedRight = rightDraft->text();
+        const auto *mergeRow = history->currentItem();
+        QVERIFY(mergeRow && mergeRow->toolTip(0) == merge && mergeRow->isSelected());
+        QVERIFY(exactPaths(directoryScope ? QStringList{shared, secondFile} : QStringList{shared}));
+        QVERIFY(direction->text().contains(first.left(12)) && details->toPlainText().contains(merge));
+        // Prove the already supported first-parent comparison before
+        // requiring the new native selector on the old executable.
+        QVERIFY(chooseShared() && hitCompare());
+        QTRY_COMPARE_WITH_TIMEOUT(comparisons.size(), 1, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        QVERIFY(actualPair(0, first, merge, firstShared, mergedShared));
+        QVERIFY(unchanged());
+
+        auto *parent = view.findChild<QComboBox *>("vcsHistoryParent");
+        if (mode == 0) {
+            QVERIFY(chooseHistoryCommit(history, first));
+            QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+            QVERIFY(!parent || !parent->isVisible());
+            QVERIFY(direction->text().contains(base.left(12)) && chooseShared() && hitCompare());
+            QTRY_COMPARE_WITH_TIMEOUT(comparisons.size(), 2, 10000);
+            QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+            QVERIFY(actualPair(1, base, first, baseShared, firstShared));
+            QVERIFY(chooseHistoryCommit(history, base));
+            QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+            QVERIFY(!parent || !parent->isVisible());
+            QVERIFY(chooseShared() && hitCompare());
+            QTRY_COMPARE_WITH_TIMEOUT(comparisons.size(), 3, 10000);
+            QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+            QVERIFY(actualPair(2, QString(), base, QByteArray(), baseShared));
+        } else {
+            QVERIFY2(parent && parent->isVisible() && parent->isEnabled(), "Missing actual History merge-parent selector");
+            QCOMPARE(parent->count(), 2);
+            QCOMPARE(parent->currentIndex(), 0);
+            for (int i = 0; i < 2; ++i) {
+                QCOMPARE(parent->itemData(i).toString(), parents.at(i));
+                QVERIFY(parent->itemData(i, Qt::ToolTipRole).toString().contains(parents.at(i)));
+                QVERIFY(parent->itemText(i).contains(QStringLiteral("父提交 %1").arg(i + 1))
+                        && parent->itemText(i).contains(parents.at(i).left(12)));
+            }
+            const auto appliedParent = [&](int row) {
+                const QString ordinal = QStringLiteral("父提交 %1").arg(row + 1);
+                return parent->currentData().toString() == parents.at(row)
+                    && direction->text().contains(ordinal) && direction->text().contains(parents.at(row).left(12))
+                    && details->toPlainText().contains(ordinal) && details->toPlainText().contains(parents.at(row))
+                    && status->text().contains(ordinal)
+                    && history->currentItem() == mergeRow && mergeRow->isSelected();
+            };
+            // The previous snapshot may replace the status with its ready
+            // message; subsequent parent-diff completion names the parent.
+            const QPoint comboCenter = parent->rect().center();
+            QVERIFY(view.childAt(parent->mapTo(&view, comboCenter)) == parent);
+            QVERIFY(chooseVcsFilterComboItem(parent, 1));
+            QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+            QVERIFY(appliedParent(1));
+            QVERIFY(exactPaths(directoryScope ? QStringList{shared, firstFile} : QStringList{shared}));
+            QCOMPARE(leftDraft->text(), savedLeft); QCOMPARE(rightDraft->text(), savedRight);
+            QVERIFY(chooseShared() && hitCompare());
+            QTRY_COMPARE_WITH_TIMEOUT(comparisons.size(), 2, 10000);
+            QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+            QVERIFY(actualPair(1, second, merge, secondShared, mergedShared));
+            QVERIFY(chooseVcsFilterComboItem(parent, 0));
+            QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+            QVERIFY(appliedParent(0));
+            QVERIFY(exactPaths(directoryScope ? QStringList{shared, secondFile} : QStringList{shared}));
+            QVERIFY(chooseShared() && hitCompare());
+            QTRY_COMPARE_WITH_TIMEOUT(comparisons.size(), 3, 10000);
+            QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+            QVERIFY(actualPair(2, first, merge, firstShared, mergedShared));
+        }
+        QVERIFY(errors.isEmpty() && unchanged());
+    }
+
+    void historyMergeParentSelectionPreservesScopeDraftsAndGeneration_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::newRow("ordered-three-parents-pagination-filters-drafts-and-reset") << 0;
+        QTest::newRow("merge-selector-at-advertised-minimum") << 1;
+        QTest::newRow("merge-selector-at-large-font-advertised-minimum") << 2;
+        QTest::newRow("blocked-parent-diff-superseded-by-other-commit") << 3;
+        QTest::newRow("blocked-parent-diff-superseded-by-refresh") << 4;
+        QTest::newRow("blocked-parent-diff-superseded-by-mode-change") << 5;
+    }
+
+    void historyMergeParentSelectionPreservesScopeDraftsAndGeneration()
+    {
+        QFETCH(int, mode);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid() && QDir(directory.path()).mkpath("scope") && QDir(directory.path()).mkpath("outside"));
+        const QString requestedPath = directory.filePath("scope");
+        const QString merge(40, 'a'), single(40, 'b');
+        const QString prefix = QStringLiteral("123456789abc");
+        const QStringList parents{prefix + QString(27, '0') + QLatin1Char('1'),
+                                  prefix + QString(27, '0') + QLatin1Char('2'),
+                                  prefix + QString(27, '0') + QLatin1Char('3')};
+        auto mergeEntry = commit(merge, parents);
+        mergeEntry.author = QStringLiteral("Merge reviewer");
+        QVector<Commit> entries{mergeEntry, commit(single, {QString(40, 'c')})};
+        for (int i = 2; i < 105; ++i)
+            entries.append(commit(QStringLiteral("%1").arg(i + 1, 40, 16, QLatin1Char('0')),
+                                  {QString(40, 'd')}));
+        auto backend = QSharedPointer<FakeBackend>::create();
+        backend->setRoot(directory.path());
+        backend->setCommits(entries);
+        backend->setChanges({change("M", "scope/keep-first.txt"), change("M", "scope/other-first.txt"),
+                             change("M", "outside/unscoped.txt")});
+        VcsView view(requestedPath, backend);
+        if (mode == 2) {
+            QFont font = view.font();
+            if (font.pixelSize() > 0) font.setPixelSize(font.pixelSize() + 4);
+            else font.setPointSizeF(qMax(14.0, font.pointSizeF() + 4.0));
+            view.setFont(font);
+        }
+        view.setMode(VcsView::History);
+        view.resize(1250, 750); view.show(); view.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&view));
+        auto *history = view.findChild<QTreeWidget *>("vcsCommits");
+        auto *files = view.findChild<QTreeWidget *>("vcsChanges");
+        auto *details = view.findChild<QPlainTextEdit *>("vcsCommitDetails");
+        auto *direction = view.findChild<QLabel *>("vcsDirection");
+        auto *status = view.findChild<QLabel *>("vcsStatus");
+        auto *compare = view.findChild<QPushButton *>("vcsCompare");
+        auto *loadMore = view.findChild<QPushButton *>("vcsLoadMore");
+        auto *refresh = view.findChild<QPushButton *>("vcsRefresh");
+        auto *modeCombo = view.findChild<QComboBox *>("vcsMode");
+        auto *path = view.findChild<QLineEdit *>("vcsPath");
+        auto *author = view.findChild<QLineEdit *>("vcsHistoryAuthorFilter");
+        auto *apply = view.findChild<QPushButton *>("vcsApplyHistoryFilters");
+        auto *fileFilter = view.findChild<QLineEdit *>("vcsChangePathFilter");
+        auto *leftDraft = view.findChild<QLineEdit *>("vcsLeftRevision");
+        auto *rightDraft = view.findChild<QLineEdit *>("vcsRightRevision");
+        auto *useLeft = view.findChild<QPushButton *>("vcsHistoryUseLeftRevision");
+        auto *summary = view.findChild<QLabel *>("vcsHistoryRevisionDraftSummary");
+        QVERIFY(history && files && details && direction && status && compare && loadMore && refresh && modeCombo
+                && path && author && apply && fileFilter && leftDraft && rightDraft && useLeft && summary);
+        QTRY_COMPARE(history->topLevelItemCount(), 100);
+        QTRY_VERIFY(!view.isBusy());
+        auto *mergeRow = history->currentItem();
+        QVERIFY(mergeRow && mergeRow->isSelected() && mergeRow->toolTip(0) == merge);
+        QCOMPARE(backend->logCalls().size(), 1);
+        QCOMPARE(backend->diffCalls().size(), 1);
+        QCOMPARE(backend->diffCalls().last().left.revision, parents.first());
+        QCOMPARE(backend->diffCalls().last().right.revision, merge);
+        QCOMPARE(files->topLevelItemCount(), 2);
+        QSignalSpy comparisons(&view, &VcsView::compareRequested);
+        QSignalSpy errors(&view, &VcsView::errorOccurred);
+        const auto actualHit = [&](QWidget *widget) {
+            if (!widget || !widget->isVisibleTo(&view) || widget->rect().isEmpty()) return false;
+            const QPoint center = widget->rect().center();
+            return QRegion(widget->rect()).subtracted(widget->visibleRegion()).isEmpty()
+                && view.childAt(widget->mapTo(&view, center)) == widget;
+        };
+        const auto click = [&](QPushButton *button) {
+            if (!actualHit(button) || !button->isEnabled()) return false;
+            QTest::mouseClick(button, Qt::LeftButton, Qt::NoModifier, button->rect().center());
+            return true;
+        };
+        QVERIFY(click(useLeft));
+        QCOMPARE(leftDraft->text(), merge);
+        const QString savedRight = rightDraft->text();
+        QCOMPARE(backend->logCalls().size(), 1);
+        QCOMPARE(backend->diffCalls().size(), 1);
+
+        auto *parent = view.findChild<QComboBox *>("vcsHistoryParent");
+        QVERIFY2(parent && parent->isVisible() && parent->isEnabled(), "Missing actual History ordered merge-parent selector");
+        QCOMPARE(parent->count(), 3);
+        QCOMPARE(parent->currentIndex(), 0);
+        for (int i = 0; i < parents.size(); ++i) {
+            QCOMPARE(parent->itemData(i).toString(), parents.at(i));
+            QVERIFY(parent->itemData(i, Qt::ToolTipRole).toString().contains(parents.at(i)));
+            QVERIFY(parent->itemText(i).contains(QStringLiteral("父提交 %1").arg(i + 1))
+                    && parent->itemText(i).contains(prefix));
+        }
+        const auto applied = [&](int row) {
+            const QString ordinal = QStringLiteral("父提交 %1").arg(row + 1);
+            const auto calls = backend->diffCalls();
+            return parent->currentIndex() == row && parent->currentData().toString() == parents.at(row)
+                && history->currentItem() == mergeRow && mergeRow->isSelected()
+                && !calls.isEmpty() && calls.last().left.revision == parents.at(row)
+                && calls.last().right.revision == merge
+                && direction->text().contains(ordinal) && details->toPlainText().contains(ordinal)
+                && details->toPlainText().contains(parents.at(row)) && status->text().contains(ordinal);
+        };
+        const auto compact = [&] {
+            QApplication::processEvents();
+            const QSize requested = view.minimumSizeHint().expandedTo(view.minimumSize());
+            view.resize(requested);
+            QApplication::processEvents();
+            qInfo() << "Merge parent compact requested/actual/min" << requested << view.size()
+                    << view.minimumSizeHint() << view.minimumSize()
+                    << "history viewport" << history->viewport()->rect() << "parent geometry" << parent->geometry();
+            if (!requested.isValid() || requested.isEmpty()
+                || view.size() != requested.expandedTo(view.minimumSize())
+                || !actualHit(parent) || !actualHit(summary)
+                || summary->height() < qMax(summary->minimumSizeHint().height(), summary->heightForWidth(summary->width())))
+                return false;
+            for (int i = 0; i < 2; ++i) {
+                auto *item = history->topLevelItem(i);
+                const QRect full = history->visualItemRect(item);
+                const QRect hit = full.intersected(history->viewport()->rect());
+                if (hit.isEmpty() || full.height() != hit.height()
+                    || history->itemAt(hit.center()) != item
+                    || view.childAt(history->viewport()->mapTo(&view, hit.center())) != history->viewport()) return false;
+            }
+            return true;
+        };
+        QVERIFY(applied(0));
+        if (mode == 1 || mode == 2) QVERIFY2(compact(), "Visible History merge selector and two full rows at actual advertised minimum");
+        const int detections = backend->detectCalls();
+        QVERIFY(actualHit(parent));
+
+        if (mode >= 3) {
+            struct Release {
+                QSharedPointer<FakeBackend> backend;
+                QThreadPool *pool = QThreadPool::globalInstance();
+                const int oldThreads = pool->maxThreadCount();
+                explicit Release(QSharedPointer<FakeBackend> value) : backend(std::move(value))
+                { pool->setMaxThreadCount(qMax(2, oldThreads)); }
+                ~Release() {
+                    backend->releaseBlocked.store(true);
+                    pool->waitForDone();
+                    pool->setMaxThreadCount(oldThreads);
+                }
+            } release(backend);
+            backend->setChanges({change("M", "scope/old-delayed-parent.txt")});
+            backend->blockNextDiff.store(true);
+            QVERIFY(chooseVcsFilterComboItem(parent, 2));
+            QTRY_VERIFY(backend->blockedEntered.load());
+            QVERIFY(view.isBusy() && !backend->blockedExited.load());
+            QCOMPARE(backend->diffCalls().size(), 2);
+            QCOMPARE(backend->diffCalls().last().left.revision, parents[2]);
+            QCOMPARE(backend->diffCalls().last().right.revision, merge);
+            QVERIFY(!parent->isEnabled() && !compare->isEnabled() && files->topLevelItemCount() == 0
+                    && comparisons.isEmpty());
+            backend->setChanges({change("M", "scope/latest-parent.txt")});
+            if (mode == 3) QVERIFY(chooseHistoryCommit(history, single));
+            else if (mode == 4) QVERIFY(click(refresh));
+            else QVERIFY(chooseVcsFilterComboItem(modeCombo, int(VcsView::Head)));
+            QTRY_VERIFY(!view.isBusy());
+            QVERIFY(!backend->blockedExited.load());
+            QCOMPARE(files->topLevelItemCount(), 1);
+            QCOMPARE(files->topLevelItem(0)->text(2), QStringLiteral("scope/latest-parent.txt"));
+            if (mode == 3) {
+                QVERIFY(history->currentItem() && history->currentItem()->toolTip(0) == single);
+                QVERIFY(!parent->isVisible());
+                QCOMPARE(backend->diffCalls().last().right.revision, single);
+            } else if (mode == 4) {
+                QVERIFY(history->currentItem() && history->currentItem()->toolTip(0) == merge);
+                QVERIFY(parent->isVisible() && parent->currentIndex() == 0);
+                QCOMPARE(backend->diffCalls().last().left.revision, parents[0]);
+            } else {
+                QCOMPARE(view.mode(), VcsView::Head);
+                QVERIFY(!parent->isVisible());
+            }
+            const QString latestDirection = direction->text(), latestDetails = details->toPlainText();
+            backend->releaseBlocked.store(true);
+            QTRY_VERIFY(backend->blockedExited.load());
+            QThreadPool::globalInstance()->waitForDone();
+            QApplication::processEvents();
+            QVERIFY(backend->cancellationObserved.load() && !view.isBusy());
+            QCOMPARE(files->topLevelItemCount(), 1);
+            QCOMPARE(files->topLevelItem(0)->text(2), QStringLiteral("scope/latest-parent.txt"));
+            QCOMPARE(direction->text(), latestDirection);
+            QCOMPARE(details->toPlainText(), latestDetails);
+            QCOMPARE(leftDraft->text(), merge);
+            QCOMPARE(rightDraft->text(), savedRight);
+            QVERIFY(comparisons.isEmpty() && errors.isEmpty() && !backend->calledOnGui.load());
+            return;
+        }
+
+        if (mode == 0) {
+            // Existing display-only file filter is retained, independently
+            // of the applied history query or arbitrary revision drafts.
+            QVERIFY(typeVcsDraftField(fileFilter, QStringLiteral("keep")));
+            QCOMPARE(backend->diffCalls().size(), 1);
+        }
+        backend->setChanges({change("M", "scope/keep-third.txt"), change("M", "scope/other-third.txt"),
+                             change("M", "outside/unscoped-third.txt")});
+        QVERIFY(chooseVcsFilterComboItem(parent, 2));
+        QTRY_VERIFY(!view.isBusy());
+        QVERIFY(applied(2));
+        QCOMPARE(backend->diffCalls().size(), 2);
+        QCOMPARE(backend->logCalls().size(), 1);
+        QCOMPARE(backend->detectCalls(), detections);
+        QCOMPARE(leftDraft->text(), merge); QCOMPARE(rightDraft->text(), savedRight);
+        QCOMPARE(files->topLevelItemCount(), 2);
+        if (mode == 1 || mode == 2) {
+            QVERIFY2(compact(), "Complete selector, summary and two History rows after switching parent");
+            QVERIFY(chooseVcsFilterComboItem(parent, 0));
+            QTRY_VERIFY(!view.isBusy());
+            QVERIFY(applied(0) && compact());
+        } else {
+            QCOMPARE(fileFilter->text(), QStringLiteral("keep"));
+            QVERIFY(files->currentItem() && files->currentItem()->text(2) == QStringLiteral("scope/keep-third.txt"));
+            int visible = 0;
+            for (int i = 0; i < files->topLevelItemCount(); ++i)
+                if (!files->topLevelItem(i)->isHidden()) ++visible;
+            QCOMPARE(visible, 1);
+            QVERIFY(click(compare));
+            QTRY_COMPARE(comparisons.size(), 1);
+            QTRY_VERIFY(!view.isBusy());
+            const auto snapshot = qvariant_cast<Comparison>(comparisons.first().at(0));
+            QVERIFY(snapshot.lifetime);
+            QCOMPARE(readFile(snapshot.leftPath), FakeBackend::payload("scope/keep-third.txt", Source::at(parents[2])));
+            QCOMPARE(readFile(snapshot.rightPath), FakeBackend::payload("scope/keep-third.txt", Source::at(merge)));
+            const int queries = backend->logCalls().size(), diffCalls = backend->diffCalls().size();
+            const QString savedDirection = direction->text(), savedDetails = details->toPlainText();
+            auto *savedFile = files->currentItem();
+            // Ordinary unapplied path edit must not silently retarget a
+            // selected merge's parent or launch another comparison.
+            QVERIFY(typeVcsDraftField(path, directory.filePath("outside")));
+            QVERIFY(!parent->isEnabled() && parent->currentData().toString() == parents[2]);
+            QVERIFY(history->currentItem() == mergeRow && files->currentItem() == savedFile);
+            QCOMPARE(direction->text(), savedDirection); QCOMPARE(details->toPlainText(), savedDetails);
+            QCOMPARE(backend->logCalls().size(), queries); QCOMPARE(backend->diffCalls().size(), diffCalls);
+            QVERIFY(typeVcsDraftField(path, requestedPath));
+            QVERIFY(parent->isEnabled() && parent->currentData().toString() == parents[2]);
+            QVERIFY(click(loadMore));
+            QTRY_COMPARE(history->topLevelItemCount(), 105);
+            QTRY_VERIFY(!view.isBusy());
+            QCOMPARE(backend->logCalls().size(), queries + 1);
+            QCOMPARE(backend->logCalls().last().skip, 100);
+            QCOMPARE(backend->logCalls().last().limit, 100);
+            QCOMPARE(backend->diffCalls().size(), diffCalls);
+            QVERIFY(parent->isEnabled() && parent->currentData().toString() == parents[2]
+                    && history->currentItem() == mergeRow && files->currentItem() == savedFile);
+            QCOMPARE(direction->text(), savedDirection); QCOMPARE(details->toPlainText(), savedDetails);
+            QCOMPARE(leftDraft->text(), merge); QCOMPARE(rightDraft->text(), savedRight);
+            QVERIFY(chooseHistoryCommit(history, single));
+            QTRY_VERIFY(!view.isBusy());
+            QVERIFY(!parent->isVisible());
+            QVERIFY(chooseHistoryCommit(history, merge));
+            QTRY_VERIFY(!view.isBusy());
+            QVERIFY(parent->isVisible() && applied(0));
+            // A different submitted history query may clear all results;
+            // restoring it loads a fresh first-parent context.
+            QVERIFY(typeVcsDraftField(author, QStringLiteral("no-fixture-author")) && click(apply));
+            QTRY_VERIFY(!view.isBusy());
+            QCOMPARE(history->topLevelItemCount(), 0);
+            QVERIFY(!parent->isVisible() && !compare->isEnabled());
+            QVERIFY(typeVcsDraftField(author, QString()) && click(apply));
+            QTRY_COMPARE(history->topLevelItemCount(), 100);
+            QTRY_VERIFY(!view.isBusy());
+            mergeRow = history->currentItem();
+            QVERIFY(mergeRow && parent->isVisible() && applied(0));
+            QCOMPARE(comparisons.size(), 1);
+        }
+        QCOMPARE(leftDraft->text(), merge);
+        QCOMPARE(rightDraft->text(), savedRight);
+        QVERIFY(errors.isEmpty() && !backend->calledOnGui.load() && backend->referenceRoots().isEmpty());
+    }
+
     void revisionReferenceBrowserUsesExactStoredNames_data()
     {
         QTest::addColumn<int>("mode");

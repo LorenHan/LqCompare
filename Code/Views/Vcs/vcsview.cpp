@@ -19,6 +19,7 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QScrollBar>
+#include <QScopedValueRollback>
 #include <QSignalBlocker>
 #include <QSplitter>
 #include <QStyle>
@@ -219,6 +220,8 @@ public:
     QString leftLabel, rightLabel;
     QVector<Change> changes;
     QVector<Commit> commits;
+    int historySelectedIndex = -1, historyParentIndex = 0;
+    bool preparingHistoryDiff = false;
     // The submitted pair is independent of text being edited. Pagination
     // copies the exact query which produced the currently applied result.
     QString submittedHistoryAuthor, submittedHistoryMessage;
@@ -232,7 +235,7 @@ public:
     QPushButton *browseLeftReference = nullptr, *browseRightReference = nullptr;
     QPointer<QLineEdit> referenceTarget;
     QPointer<QDialog> referencePicker;
-    QComboBox *mode = nullptr;
+    QComboBox *mode = nullptr, *historyParent = nullptr;
     QLineEdit *changePathFilter = nullptr;
     QComboBox *changeTypeFilter = nullptr;
     QLabel *changeVisibleCount = nullptr;
@@ -313,17 +316,80 @@ public:
             && scope.path == appliedHistoryContext.scope.path && scope.directory == appliedHistoryContext.scope.directory;
     }
 
-    QString selectedHistoryCommitId() const
+    int selectedHistoryIndex() const
     {
         auto *item = history->currentItem();
         const auto selected = history->selectedItems();
-        if (!item || item->isHidden() || selected.size() != 1 || selected.first() != item) return {};
+        if (!item || item->isHidden() || selected.size() != 1 || selected.first() != item) return -1;
         bool valid = false;
         const int index = item->data(0, Qt::UserRole).toInt(&valid);
-        if (!valid || index < 0 || index >= commits.size()) return {};
-        const QString id = commits.at(index).id;
+        return valid && index >= 0 && index < commits.size()
+            && item->toolTip(0) == commits.at(index).id ? index : -1;
+    }
+
+    static bool isFullHistoryId(const QString &id)
+    {
         static const QRegularExpression fullId(QStringLiteral("^(?:[0-9a-f]{40}|[0-9a-f]{64})$"));
-        return fullId.match(id).hasMatch() && item->toolTip(0) == id ? id : QString();
+        return fullId.match(id).hasMatch();
+    }
+
+    QString selectedHistoryCommitId() const
+    {
+        const int index = selectedHistoryIndex();
+        if (index < 0) return {};
+        const QString id = commits.at(index).id;
+        return isFullHistoryId(id) ? id : QString();
+    }
+
+    void updateHistoryParentControl()
+    {
+        const bool ready = historyDraftReady() && historySelectedIndex >= 0
+            && selectedHistoryIndex() == historySelectedIndex
+            && historyParent->count() > 1 && !selectedHistoryCommitId().isEmpty();
+        historyParent->setEnabled(ready);
+    }
+
+    void refreshHistoryParentLayout()
+    {
+        // Unlike the revision draft summary (left panel), the parent
+        // selector is in the right splitter panel. Invalidate its own
+        // geometry before the common History minimum is recomputed.
+        auto *panel = historyParent->parentWidget();
+        panel->layout()->invalidate();
+        panel->updateGeometry();
+        refreshHistoryMinimum();
+    }
+
+    void configureHistoryParentItems(const Commit *commit)
+    {
+        const QSignalBlocker blocker(historyParent);
+        const bool previouslyVisible = !historyParent->isHidden();
+        historyParent->hidePopup();
+        historyParent->clear();
+        bool selectable = commit && commit->parents.size() > 1 && isFullHistoryId(commit->id);
+        if (selectable) for (const QString &id : commit->parents)
+            if (!isFullHistoryId(id)) { selectable = false; break; }
+        if (selectable) {
+            // Git's exact parent order, including parents with the same
+            // displayed abbreviation, is the selectable identity.
+            for (int i = 0; i < commit->parents.size(); ++i) {
+                const QString id = commit->parents.at(i);
+                historyParent->addItem(QStringLiteral("父提交 %1：%2").arg(i + 1).arg(id.left(12)), id);
+                historyParent->setItemData(i, id, Qt::ToolTipRole);
+            }
+            historyParent->setCurrentIndex(historyParentIndex);
+            historyParent->setToolTip(QStringLiteral("当前父提交：%1").arg(commit->parents.at(historyParentIndex)));
+        }
+        historyParent->setVisible(selectable && currentMode == History);
+        updateHistoryParentControl();
+        if (previouslyVisible || selectable) refreshHistoryParentLayout();
+    }
+
+    void resetHistoryCommitSelection()
+    {
+        historySelectedIndex = -1;
+        historyParentIndex = 0;
+        configureHistoryParentItems(nullptr);
     }
 
     void updateHistoryRevisionControls()
@@ -350,6 +416,7 @@ public:
         historyUseLeft->setEnabled(canPick);
         historyUseRight->setEnabled(canPick);
         historyCompareRevisions->setEnabled(ready && !draftLeft.trimmed().isEmpty() && !draftRight.trimmed().isEmpty());
+        updateHistoryParentControl();
         if (changed) refreshHistoryMinimum();
     }
 
@@ -784,10 +851,11 @@ public:
         hasMore = false;
         populateFiles({});
         { const QSignalBlocker blocker(history); history->clear(); commits.clear(); }
+        resetHistoryCommitSelection();
         history->updateGeometry();
         details->clear();
         if (requestedMode == History) {
-            description->setText(QStringLiteral("选择提交查看相对第一个父提交的变更；根提交相对空版本。"));
+            description->setText(QStringLiteral("选择提交查看父提交变更；合并提交默认第一个，可切换；根提交相对空版本。"));
             leftLabel.clear();
             rightLabel.clear();
             loadMoreButton->setText(QStringLiteral("加载更多"));
@@ -890,44 +958,103 @@ public:
             });
     }
 
-    void selectCommit()
+    void showHistoryParentDiff(const Commit &commit)
     {
-        if (currentMode != History || !repositoryReady || !history->currentItem()) return;
-        const int index = history->currentItem()->data(0, Qt::UserRole).toInt();
-        if (index < 0 || index >= commits.size()) return;
-        const Commit commit = commits.at(index);
-        const QString parent = commit.parents.isEmpty() ? QString() : commit.parents.first();
+        const QString parent = commit.parents.value(historyParentIndex);
+        const bool merge = commit.parents.size() > 1 && !parent.isEmpty();
+        const QString ordinal = QStringLiteral("父提交 %1").arg(historyParentIndex + 1);
+        const QString relation = merge ? QStringLiteral("相对%1").arg(ordinal)
+                                       : QStringLiteral("相对第一个父提交");
         left = parent.isEmpty() ? Source::empty() : Source::at(parent);
         right = Source::at(commit.id);
         const QString parentLabel = parent.isEmpty() ? QStringLiteral("空版本（根提交）")
-                                                   : QStringLiteral("第一个父提交 %1").arg(parent.left(12));
+            : (merge ? QStringLiteral("%1 %2").arg(ordinal, parent.left(12))
+                     : QStringLiteral("第一个父提交 %1").arg(parent.left(12)));
         setDirection(parentLabel, QStringLiteral("提交 %1").arg(commit.id.left(12)));
+        const QString explanation = merge
+            ? QStringLiteral("下方清单显示此提交%1的变更。\n当前%2：%3").arg(relation, ordinal, parent)
+            : QStringLiteral("下方清单显示此提交相对第一个父提交的变更；根提交相对空版本。");
         details->setPlainText(QStringLiteral("提交：%1\n作者：%2 <%3>\n日期：%4\n父提交：%5\n引用：%6\n\n%7\n\n%8")
             .arg(commit.id, commit.author, commit.email, commit.date.toLocalTime().toString(Qt::ISODate),
                  commit.parents.isEmpty() ? QStringLiteral("无（根提交）") : commit.parents.join(QStringLiteral("\n         ")),
-                 commit.references, commit.message.isEmpty() ? commit.subject : commit.message,
-                 QStringLiteral("下方清单显示此提交相对第一个父提交的变更；根提交相对空版本。")));
+                 commit.references, commit.message.isEmpty() ? commit.subject : commit.message, explanation));
+        // The previous parent's files are not usable during the new read.
+        // Keep the applied path/filter and exact parent/commit sources.
         populateFiles({});
         const Repository repo = repository;
         const Source sourceA = left, sourceB = right;
         const Scope queryScope = scope;
-        run(QStringLiteral("正在读取提交 %1 的变更…").arg(commit.id.left(12)),
+        const QString pending = merge
+            ? QStringLiteral("正在读取提交 %1 %2的变更…").arg(commit.id.left(12), relation)
+            : QStringLiteral("正在读取提交 %1 的变更…").arg(commit.id.left(12));
+        run(pending,
             [repo, sourceA, sourceB, queryScope](const Backend &backend, RepositoryCache &, const std::atomic_bool *cancel) {
                 WorkResult result;
                 const auto diff = backend.diff(repo, sourceA, sourceB, cancel);
                 result.error = diff.error;
                 result.changes = scopedChanges(diff.value, queryScope);
                 return result;
-            }, [this](const WorkResult &result) {
+            }, [this, relation](const WorkResult &result) {
                 populateFiles(result.changes);
-                setStatus(QStringLiteral("已加载 %1 条提交 · 当前提交 %2 个变更文件（相对第一个父提交）")
-                          .arg(commits.size()).arg(changes.size()));
+                setStatus(QStringLiteral("已加载 %1 条提交 · 当前提交 %2 个变更文件（%3）")
+                          .arg(commits.size()).arg(changes.size()).arg(relation));
             });
+    }
+
+    void selectCommit()
+    {
+        if (currentMode != History || !repositoryReady) return;
+        const int index = selectedHistoryIndex();
+        if (index == historySelectedIndex) return;
+        const QScopedValueRollback<bool> preparing(preparingHistoryDiff, true);
+        if (index < 0) {
+            resetHistoryCommitSelection();
+            stop(false);
+            populateFiles({});
+            details->clear();
+            leftLabel.clear();
+            rightLabel.clear();
+            description->setText(QStringLiteral("请选择要查看的提交。"));
+            setStatus(QStringLiteral("未选择提交。"));
+            return;
+        }
+        // A genuinely different selected commit starts at its first
+        // parent. Appending another history page leaves this index intact.
+        historySelectedIndex = index;
+        historyParentIndex = 0;
+        const Commit commit = commits.at(index);
+        configureHistoryParentItems(&commit);
+        showHistoryParentDiff(commit);
+    }
+
+    void chooseHistoryParent(int row)
+    {
+        const QScopedValueRollback<bool> preparing(preparingHistoryDiff, true);
+        const auto restoreChoice = [this] {
+            const QSignalBlocker blocker(historyParent);
+            if (historyParentIndex >= 0 && historyParentIndex < historyParent->count())
+                historyParent->setCurrentIndex(historyParentIndex);
+        };
+        const int index = selectedHistoryIndex();
+        if (!historyDraftReady() || index < 0 || index != historySelectedIndex
+            || !historyParent->isVisibleTo(q) || !historyParent->isEnabled()
+            || row < 0 || row >= commits.at(index).parents.size() || row >= historyParent->count()
+            || historyParent->currentIndex() != row
+            || historyParent->itemData(row).toString() != commits.at(index).parents.at(row)
+            || selectedHistoryCommitId() != commits.at(index).id || !verifyHistoryDraftContext()) {
+            restoreChoice();
+            return;
+        }
+        if (row == historyParentIndex) return;
+        historyParentIndex = row;
+        const Commit commit = commits.at(index);
+        historyParent->setToolTip(QStringLiteral("当前父提交：%1").arg(commit.parents.at(row)));
+        showHistoryParentDiff(commit);
     }
 
     void loadMore()
     {
-        if (busy || currentMode != History || !repositoryReady || !hasMore) return;
+        if (preparingHistoryDiff || busy || currentMode != History || !repositoryReady || !hasMore) return;
         const Repository repo = repository;
         LogQuery query = appliedHistoryQuery;
         query.skip = commits.size();
@@ -941,7 +1068,11 @@ public:
                 return result;
             }, [this](const WorkResult &result) {
                 populateHistory(result.commits, true);
-                setStatus(QStringLiteral("已加载 %1 条提交；变更清单仍对应选中的提交。").arg(commits.size()));
+                QString message = QStringLiteral("已加载 %1 条提交；变更清单仍对应选中的提交。").arg(commits.size());
+                if (historySelectedIndex >= 0 && historySelectedIndex < commits.size()
+                    && commits.at(historySelectedIndex).parents.size() > 1)
+                    message += QStringLiteral("（相对父提交 %1）").arg(historyParentIndex + 1);
+                setStatus(message);
             });
     }
 
@@ -1005,7 +1136,7 @@ public:
         historyPanel->setVisible(currentMode == History);
         details->setVisible(currentMode == History);
         if (currentMode == History)
-            description->setText(QStringLiteral("选择提交查看相对第一个父提交的变更；根提交相对空版本。"));
+            description->setText(QStringLiteral("选择提交查看父提交变更；合并提交默认第一个，可切换；根提交相对空版本。"));
         else if (currentMode == Head) description->setText(QStringLiteral("HEAD → 工作副本 · 只读比较"));
         else if (currentMode == Index) description->setText(QStringLiteral("暂存区（Index）→ 工作副本 · 只读比较"));
         else if (currentMode == Staged) description->setText(QStringLiteral("HEAD → 暂存区（Index） · 只读比较"));
@@ -1136,6 +1267,13 @@ public:
         auto *rightPanel = new QWidget(splitter);
         auto *rightLayout = new QVBoxLayout(rightPanel);
         rightLayout->setContentsMargins(0, 0, 0, 0);
+        historyParent = new QComboBox(rightPanel);
+        historyParent->setObjectName(QStringLiteral("vcsHistoryParent"));
+        historyParent->setAccessibleName(QStringLiteral("合并提交父版本"));
+        historyParent->setToolTip(QStringLiteral("选择当前合并提交相对于哪个父提交查看文件变更。"));
+        historyParent->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+        historyParent->hide();
+        rightLayout->addWidget(historyParent);
         details = new QPlainTextEdit(rightPanel);
         details->setObjectName(QStringLiteral("vcsCommitDetails"));
         details->setReadOnly(true);
@@ -1237,6 +1375,8 @@ public:
             updateHistoryRevisionControls();
         });
         QObject::connect(history, &QTreeWidget::currentItemChanged, q, [this] { updateHistoryRevisionControls(); });
+        QObject::connect(historyParent, QOverload<int>::of(&QComboBox::activated), q,
+                         [this](int row) { chooseHistoryParent(row); });
         QObject::connect(historyUseLeft, &QPushButton::clicked, q, [this] { chooseHistoryRevision(leftRevision); });
         QObject::connect(historyUseRight, &QPushButton::clicked, q, [this] { chooseHistoryRevision(rightRevision); });
         QObject::connect(historyCompareRevisions, &QPushButton::clicked, q, [this] { compareHistoryRevisions(); });
