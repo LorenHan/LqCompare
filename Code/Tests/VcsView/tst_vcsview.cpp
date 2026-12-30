@@ -136,9 +136,12 @@ public:
         QMutexLocker lock(&mutex);
         contents.append({path, source});
         FileContent content;
+        content.label = sourceLabel(source) + ":" + path;
+        // Opt-in exact fixture absence, never inferred from a D list row.
+        if (source.kind == SourceKind::WorkingTree && !absentWorkingTreePath.isEmpty()
+            && path == absentWorkingTreePath) return {content, {}};
         content.exists = source.kind != SourceKind::Empty;
         content.bytes = payload(path, source);
-        content.label = sourceLabel(source) + ":" + path;
         content.objectId = "fake-object";
         return {content, {}};
     }
@@ -171,6 +174,8 @@ public:
     }
     void setChanges(QVector<Change> value)
     { QMutexLocker lock(&mutex); changes = std::move(value); }
+    void setAbsentWorkingTreePath(const QString &value)
+    { QMutexLocker lock(&mutex); absentWorkingTreePath = value; }
     void setCommits(QVector<Commit> value)
     { QMutexLocker lock(&mutex); commits = std::move(value); }
     void setReferences(QVector<Reference> value)
@@ -217,7 +222,7 @@ private:
     QThread *const guiThread;
     mutable QMutex mutex;
     bool hasHead = true;
-    QString fixedRoot;
+    QString fixedRoot, absentWorkingTreePath;
     Error unavailable, detectionError, diffError;
     QVector<Change> changes;
     QVector<Commit> commits;
@@ -794,6 +799,8 @@ private slots:
         QFETCH(bool, emptyLeft);
         auto backend = QSharedPointer<FakeBackend>::create();
         backend->setChanges({change(status)});
+        if (status == QStringLiteral("D"))
+            backend->setAbsentWorkingTreePath(QStringLiteral("file.txt"));
         VcsView view(directory.path(), backend);
         auto *changes = view.findChild<QTreeWidget *>("vcsChanges");
         QTRY_COMPARE(changes->topLevelItemCount(), 1);
@@ -806,6 +813,19 @@ private slots:
         QCOMPARE(readFile(emptyLeft ? comparison.leftPath : comparison.rightPath), QByteArray());
         QCOMPARE(readFile(emptyLeft ? comparison.rightPath : comparison.leftPath),
                  FakeBackend::payload("file.txt", emptyLeft ? Source::workingTree() : Source::at(QString(40, 'a'))));
+        // Both sources are captured once; D now proves absence of the
+        // real WorkingTree source, while A/? keep their synthetic left.
+        const auto calls = backend->contentCalls();
+        QCOMPARE(calls.size(), 2);
+        QCOMPARE(calls.at(0).path, QStringLiteral("file.txt"));
+        QCOMPARE(calls.at(1).path, QStringLiteral("file.txt"));
+        QVERIFY(calls.at(0).source.kind == (emptyLeft ? SourceKind::Empty : SourceKind::Revision));
+        QCOMPARE(calls.at(0).source.revision, emptyLeft ? QString() : QString(40, 'a'));
+        QVERIFY(calls.at(1).source.kind == SourceKind::WorkingTree);
+        QVERIFY(comparison.leftLabel.endsWith(QStringLiteral("file.txt")));
+        QVERIFY(comparison.rightLabel.endsWith(QStringLiteral("file.txt")));
+        QVERIFY(comparison.leftLabel.contains(emptyLeft ? QStringLiteral("新增文件") : QStringLiteral("HEAD")));
+        QVERIFY(comparison.rightLabel.contains(emptyLeft ? QStringLiteral("工作副本") : QStringLiteral("已删除文件")));
     }
 
     void historyUsesFirstParentOrEmptyRoot_data()
@@ -2880,6 +2900,243 @@ private slots:
             QVERIFY(!snapshot.rightLabel.contains(QStringLiteral("工作副本")));
         }
         QCOMPARE(errors.count(), 1);
+        verifyRepository();
+    }
+
+
+    void workingTreeDeletionRequiresCurrentAbsence_data()
+    {
+        QTest::addColumn<bool>("againstIndex");
+        QTest::addColumn<int>("scenario");
+        QTest::newRow("head-still-absent") << false << 0;
+        QTest::newRow("head-restored-original") << false << 1;
+        QTest::newRow("head-recreated-different") << false << 2;
+        QTest::newRow("head-recreated-zero-byte") << false << 3;
+        QTest::newRow("head-replaced-by-directory") << false << 4;
+        QTest::newRow("index-still-absent") << true << 0;
+        QTest::newRow("index-restored-original") << true << 1;
+        QTest::newRow("index-recreated-different") << true << 2;
+        QTest::newRow("index-recreated-zero-byte") << true << 3;
+        QTest::newRow("index-replaced-by-directory") << true << 4;
+    }
+
+    void workingTreeDeletionRequiresCurrentAbsence()
+    {
+        QFETCH(bool, againstIndex);
+        QFETCH(int, scenario);
+        const QString git = QStandardPaths::findExecutable(QStringLiteral("git"));
+        QVERIFY2(!git.isEmpty(), "Real Git required for stale working-tree deletion fixture");
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        ViewGitFixture fixture(git, directory.path());
+        QVERIFY2(fixture.init(), qPrintable(fixture.error));
+        QVERIFY(QDir(directory.path()).mkdir("scope"));
+        const QString path = QStringLiteral("scope/deleted.txt");
+        const QString control = QStringLiteral("scope/unchanged.txt");
+        const QByteArray committed("committed baseline\n");
+        const QByteArray staged("distinct index baseline\n");
+        const QByteArray original = againstIndex ? staged : committed;
+        const QByteArray controlBytes("unrelated exact fixture bytes\n");
+        const auto write = [&](const QString &name, const QByteArray &bytes) {
+            QFile file(directory.filePath(name));
+            return file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(bytes) == bytes.size();
+        };
+        QVERIFY(write(path, committed));
+        QVERIFY(write(control, controlBytes));
+        QVERIFY2(fixture.command({"add", "--", path, control}), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"commit", "-q", "-m", "Baseline"}), qPrintable(fixture.error));
+        if (againstIndex) {
+            QVERIFY(write(path, staged));
+            QVERIFY2(fixture.command({"add", "--", path}), qPrintable(fixture.error));
+        }
+        QVERIFY(QFile::remove(directory.filePath(path)));
+        const QStringList diffArguments = againstIndex
+            ? QStringList{"diff", "--name-status", "--", path}
+            : QStringList{"diff", "--name-status", "HEAD", "--", path};
+        QByteArray initialDiff, originalHead, initialIndex, initialIndexContent;
+        QVERIFY2(fixture.command(diffArguments, &initialDiff), qPrintable(fixture.error));
+        QCOMPARE(initialDiff.trimmed(), QByteArray("D\t") + path.toUtf8());
+        QVERIFY2(fixture.command({"rev-parse", "HEAD"}, &originalHead), qPrintable(fixture.error));
+        QVERIFY(!originalHead.trimmed().isEmpty());
+        QVERIFY2(fixture.command({"ls-files", "--stage", "-z"}, &initialIndex), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"show", QStringLiteral(":0:") + path}, &initialIndexContent), qPrintable(fixture.error));
+        QCOMPARE(initialIndexContent, original);
+        QVERIFY(!QFileInfo::exists(directory.filePath(path)));
+
+        VcsView view(directory.filePath("scope"));
+        view.resize(1050, 650);
+        view.show();
+        view.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&view));
+        auto *combo = view.findChild<QComboBox *>("vcsMode");
+        auto *files = view.findChild<QTreeWidget *>("vcsChanges");
+        auto *compare = view.findChild<QPushButton *>("vcsCompare");
+        auto *refresh = view.findChild<QPushButton *>("vcsRefresh");
+        auto *direction = view.findChild<QLabel *>("vcsDirection");
+        auto *statusLabel = view.findChild<QLabel *>("vcsStatus");
+        QVERIFY(combo && files && compare && refresh && direction && statusLabel);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        if (againstIndex) {
+            QVERIFY(chooseVcsFilterComboItem(combo, int(VcsView::Index)));
+            QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        }
+        const auto expectedMode = againstIndex ? VcsView::Index : VcsView::Head;
+        QCOMPARE(view.mode(), expectedMode);
+        QCOMPARE(files->topLevelItemCount(), 1);
+        const QString sourceName = againstIndex ? QStringLiteral("暂存区") : QStringLiteral("HEAD");
+        QVERIFY(direction->text().contains(sourceName));
+        QVERIFY(direction->text().contains(QStringLiteral("工作副本")));
+        const auto chooseFile = [&](QTreeWidgetItem *item) {
+            if (!item || item->isHidden()) return false;
+            files->scrollToItem(item, QAbstractItemView::EnsureVisible);
+            const QRect rect = files->visualItemRect(item).intersected(files->viewport()->rect());
+            if (rect.isEmpty() || files->itemAt(rect.center()) != item) return false;
+            QTest::mouseClick(files->viewport(), Qt::LeftButton, Qt::NoModifier, rect.center());
+            return files->currentItem() == item && item->isSelected() && compare->isEnabled();
+        };
+        auto *staleRow = files->topLevelItem(0);
+        QVERIFY(staleRow);
+        QCOMPARE(staleRow->text(0), QStringLiteral("删除"));
+        QCOMPARE(staleRow->text(2), path);
+        QVERIFY(chooseFile(staleRow));
+
+        // Deliberate independent worktree edit AFTER the actual D row
+        // loaded. A real empty file is present, unlike a deleted file.
+        QByteArray expectedWorking;
+        bool workingFile = scenario >= 1 && scenario <= 3;
+        bool workingDirectory = scenario == 4;
+        if (scenario == 1) expectedWorking = original;
+        if (scenario == 2) expectedWorking = "recreated replacement bytes\n";
+        if (workingFile) QVERIFY(write(path, expectedWorking));
+        if (workingDirectory) QVERIFY(QDir(directory.path()).mkdir(path));
+
+        QByteArray actualDiff, head, index, porcelain;
+        QVERIFY2(fixture.command(diffArguments, &actualDiff), qPrintable(fixture.error));
+        const QByteArray expectedDiff = scenario == 1 ? QByteArray()
+            : (workingFile ? QByteArray("M\t") : QByteArray("D\t")) + path.toUtf8();
+        QCOMPARE(actualDiff.trimmed(), expectedDiff);
+        QVERIFY2(fixture.command({"rev-parse", "HEAD"}, &head), qPrintable(fixture.error));
+        QCOMPARE(head, originalHead);
+        QVERIFY2(fixture.command({"ls-files", "--stage", "-z"}, &index), qPrintable(fixture.error));
+        QCOMPARE(index, initialIndex);
+        QVERIFY2(fixture.command({"status", "--porcelain=v1", "-z"}, &porcelain), qPrintable(fixture.error));
+        QByteArray indexBytes = readFile(directory.filePath(".git/index"));
+        const QByteArray configBytes = readFile(directory.filePath(".git/config"));
+        QVERIFY(!indexBytes.isEmpty() && !configBytes.isEmpty());
+        QByteArray expectedStatus = porcelain;
+        const auto verifyRepository = [&]() {
+            // Verify physical index/config BEFORE running any additional
+            // fixture Git command, which can itself refresh stat metadata.
+            QCOMPARE(readFile(directory.filePath(".git/index")), indexBytes);
+            QCOMPARE(readFile(directory.filePath(".git/config")), configBytes);
+            const QFileInfo current(directory.filePath(path));
+            QCOMPARE(current.exists(), workingFile || workingDirectory);
+            QCOMPARE(current.isFile(), workingFile);
+            QCOMPARE(current.isDir(), workingDirectory);
+            if (workingFile) QCOMPARE(readFile(directory.filePath(path)), expectedWorking);
+            if (workingDirectory) QVERIFY(QDir(directory.filePath(path)).entryList(QDir::AllEntries | QDir::NoDotAndDotDot).isEmpty());
+            QCOMPARE(readFile(directory.filePath(control)), controlBytes);
+            QByteArray after;
+            QVERIFY2(fixture.command({"rev-parse", "HEAD"}, &after), qPrintable(fixture.error));
+            QCOMPARE(after, head);
+            QVERIFY2(fixture.command({"ls-files", "--stage", "-z"}, &after), qPrintable(fixture.error));
+            QCOMPARE(after, index);
+            QVERIFY2(fixture.command({"status", "--porcelain=v1", "-z"}, &after), qPrintable(fixture.error));
+            QCOMPARE(after, expectedStatus);
+            indexBytes = readFile(directory.filePath(".git/index"));
+        };
+        // The visible list is still the actual original D result, not a
+        // backend fabricated row. No refresh has been requested.
+        QCOMPARE(files->topLevelItemCount(), 1);
+        QVERIFY(files->topLevelItem(0) == staleRow && files->currentItem() == staleRow);
+        QVERIFY(staleRow->isSelected() && !staleRow->isHidden() && compare->isEnabled());
+        QCOMPARE(staleRow->text(0), QStringLiteral("删除"));
+        QCOMPARE(staleRow->text(2), path);
+        QSignalSpy errors(&view, &VcsView::errorOccurred);
+        QSignalSpy comparisons(&view, &VcsView::compareRequested);
+        QTest::mouseClick(compare, Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy() && (errors.count() || comparisons.count()), 10000);
+        verifyRepository();
+        if (QTest::currentTestFailed()) return;
+        if (!comparisons.isEmpty()) {
+            const auto observed = qvariant_cast<Comparison>(comparisons.first().at(0));
+            QVERIFY(observed.lifetime);
+            qInfo() << "Actual worktree D selected snapshot"
+                    << "index left" << againstIndex << "scenario" << scenario
+                    << "actual worktree file" << workingFile << "directory" << workingDirectory
+                    << "left" << readFile(observed.leftPath)
+                    << "right" << readFile(observed.rightPath) << "rightLabel" << observed.rightLabel;
+        }
+        const auto verifySnapshot = [&](const QByteArray &rightBytes, bool deleted) {
+            QCOMPARE(comparisons.count(), 1);
+            const auto snapshot = qvariant_cast<Comparison>(comparisons.first().at(0));
+            QVERIFY(snapshot.lifetime);
+            QVERIFY(snapshot.leftPath != snapshot.rightPath);
+            QVERIFY(snapshot.leftPath != directory.filePath(path) && snapshot.rightPath != directory.filePath(path));
+            QCOMPARE(readFile(snapshot.leftPath), original);
+            QCOMPARE(readFile(snapshot.rightPath), rightBytes);
+            QVERIFY(snapshot.leftLabel.contains(sourceName) && snapshot.leftLabel.endsWith(path));
+            QVERIFY(snapshot.rightLabel.endsWith(path));
+            if (deleted) QVERIFY(snapshot.rightLabel.contains(QStringLiteral("已删除文件")));
+            else {
+                QVERIFY(snapshot.rightLabel.contains(QStringLiteral("工作副本")));
+                QVERIFY(!snapshot.rightLabel.contains(QStringLiteral("已删除文件")));
+            }
+            const QFile::Permissions writeBits = QFile::WriteOwner | QFile::WriteGroup | QFile::WriteOther;
+            QVERIFY(!(QFileInfo(snapshot.leftPath).permissions() & writeBits));
+            QVERIFY(!(QFileInfo(snapshot.rightPath).permissions() & writeBits));
+        };
+        if (scenario == 0) {
+            QCOMPARE(errors.count(), 0);
+            verifySnapshot({}, true);
+            return;
+        }
+
+        // A real present file (including zero bytes) or non-file directory
+        // must not silently become a synthetic "deleted" right snapshot.
+        QCOMPARE(comparisons.count(), 0);
+        QCOMPARE(errors.count(), 1);
+        const QString error = errors.first().at(0).toString();
+        if (workingDirectory) QVERIFY2(error.contains(QStringLiteral("不是普通文件")), qPrintable(error));
+        else QVERIFY2(error.contains(QStringLiteral("工作副本")) && error.contains(QStringLiteral("刷新")), qPrintable(error));
+        QCOMPARE(statusLabel->text(), error);
+        QCOMPARE(files->topLevelItemCount(), 1);
+        QVERIFY(files->topLevelItem(0) == staleRow && files->currentItem() == staleRow);
+        QVERIFY(staleRow->isSelected() && !staleRow->isHidden());
+        QCOMPARE(staleRow->text(0), QStringLiteral("删除"));
+        QCOMPARE(staleRow->text(2), path);
+
+        if (workingDirectory) {
+            // Remove only this empty synthetic fixture directory. Real
+            // absence is again valid on a subsequent deliberate refresh.
+            QVERIFY(QDir(directory.path()).rmdir(path));
+            workingDirectory = false;
+            QVERIFY2(fixture.command({"status", "--porcelain=v1", "-z"}, &expectedStatus), qPrintable(fixture.error));
+            indexBytes = readFile(directory.filePath(".git/index"));
+        }
+        QVERIFY(refresh->isEnabled());
+        QTest::mouseClick(refresh, Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        QCOMPARE(view.mode(), expectedMode);
+        QCOMPARE(comparisons.count(), 0);
+        QCOMPARE(errors.count(), 1);
+        verifyRepository();
+        if (QTest::currentTestFailed()) return;
+        QCOMPARE(files->topLevelItemCount(), scenario == 1 ? 0 : 1);
+        if (scenario == 1) {
+            QVERIFY(!compare->isEnabled());
+            return;
+        }
+        auto *actual = files->topLevelItem(0);
+        QVERIFY(actual);
+        QCOMPARE(actual->text(0), scenario == 4 ? QStringLiteral("删除") : QStringLiteral("修改"));
+        QCOMPARE(actual->text(2), path);
+        QVERIFY(chooseFile(actual));
+        QTest::mouseClick(compare, Qt::LeftButton);
+        QTRY_COMPARE_WITH_TIMEOUT(comparisons.count(), 1, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        QCOMPARE(errors.count(), 1);
+        verifySnapshot(expectedWorking, scenario == 4);
         verifyRepository();
     }
 

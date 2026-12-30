@@ -3,6 +3,7 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QDirIterator>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
@@ -32,6 +33,63 @@ QByteArray readBytes(const QString &path)
     if (!file.open(QIODevice::ReadOnly))
         return {};
     return file.readAll();
+}
+
+
+using MetadataSnapshot = QMap<QString, QPair<QByteArray, QDateTime>>;
+
+MetadataSnapshot metadataSnapshot(const QString &gitDirectory)
+{
+    MetadataSnapshot result;
+    QDirIterator files(gitDirectory, QDir::Files | QDir::Hidden | QDir::System,
+                       QDirIterator::Subdirectories);
+    while (files.hasNext()) {
+        const QString path = files.next();
+        result.insert(QDir(gitDirectory).relativeFilePath(path),
+                      qMakePair(readBytes(path), QFileInfo(path).lastModified()));
+    }
+    return result;
+}
+
+QStringList changedMetadata(const MetadataSnapshot &before, const MetadataSnapshot &after)
+{
+    QStringList changed;
+    for (auto it = before.cbegin(); it != before.cend(); ++it)
+        if (!after.contains(it.key()) || after.value(it.key()) != it.value()) changed.append(it.key());
+    for (auto it = after.cbegin(); it != after.cend(); ++it)
+        if (!before.contains(it.key())) changed.append(it.key());
+    changed.sort();
+    return changed;
+}
+
+bool forceOldFixtureMtime(const QString &path)
+{
+    QFile file(path);
+    return file.open(QIODevice::ReadWrite)
+        && file.setFileTime(QDateTime::fromSecsSinceEpoch(1600000000, Qt::UTC),
+                            QFileDevice::FileModificationTime);
+}
+
+// Git loose objects in this synthetic fixture are deliberately read-only.
+// Age their modification time before the baseline without leaving changed
+// permissions. Some platform file engines require a writable handle.
+bool forceOldFixtureObjectMtime(const QString &path)
+{
+    const auto permissions = QFile::permissions(path);
+    const auto moment = QDateTime::fromSecsSinceEpoch(1600000000, Qt::UTC);
+    QFile file(path);
+    if (file.open(QIODevice::ReadOnly)) {
+        const bool aged = file.setFileTime(moment, QFileDevice::FileModificationTime);
+        file.close();
+        if (aged) return QFile::permissions(path) == permissions
+            && QFileInfo(path).lastModified() == moment;
+    }
+    if (!QFile::setPermissions(path, permissions | QFileDevice::WriteOwner | QFileDevice::WriteUser))
+        return false;
+    const bool aged = forceOldFixtureMtime(path);
+    const bool restored = QFile::setPermissions(path, permissions);
+    return aged && restored && QFile::permissions(path) == permissions
+        && QFileInfo(path).lastModified() == moment;
 }
 
 QString errorText(const Error &error)
@@ -278,6 +336,13 @@ private slots:
     void logAuthorFilterMatchesDisplayedRawIdentity_data();
     void logAuthorFilterMatchesDisplayedRawIdentity();
     void queriesDoNotChangeRepository();
+    void worktreeDiffPreservesExactIndex_data();
+    void worktreeDiffPreservesExactIndex();
+    void worktreeDiffPreservesRacyIndexTimestamp_data();
+    void worktreeDiffPreservesRacyIndexTimestamp();
+    void worktreeDiffWithAbsentUnbornIndex();
+    void worktreeDiffRejectsUnsafeIndexMetadata_data();
+    void worktreeDiffRejectsUnsafeIndexMetadata();
     void invalidPathsAndBinaryContent();
     void workingTreeDoesNotFollowExternalSymlinks();
     void externalFiltersAreNotExecuted_data();
@@ -1060,6 +1125,345 @@ void VcsTests::queriesDoNotChangeRepository()
     QCOMPARE(readBytes(temporary.filePath(".git/HEAD")), headBefore);
     QCOMPARE(readBytes(temporary.filePath("a.txt")), workBefore);
     QVERIFY(!QFileInfo::exists(temporary.filePath(".git/index.lock")));
+}
+
+
+void VcsTests::worktreeDiffPreservesExactIndex_data()
+{
+    QTest::addColumn<bool>("linked");
+    QTest::addColumn<bool>("againstIndex");
+    QTest::addColumn<bool>("mixed");
+    QTest::newRow("normal-head-identical") << false << false << false;
+    QTest::newRow("normal-index-identical") << false << true << false;
+    QTest::newRow("linked-head-identical") << true << false << false;
+    QTest::newRow("linked-index-identical") << true << true << false;
+    QTest::newRow("normal-head-mixed") << false << false << true;
+    QTest::newRow("normal-index-mixed") << false << true << true;
+    QTest::newRow("linked-head-mixed") << true << false << true;
+    QTest::newRow("linked-index-mixed") << true << true << true;
+}
+
+void VcsTests::worktreeDiffPreservesExactIndex()
+{
+    REQUIRE_GIT();
+    QFETCH(bool, linked);
+    QFETCH(bool, againstIndex);
+    QFETCH(bool, mixed);
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    GitFixture fixture(temporary.filePath("main repository"));
+    VERIFY_FIXTURE(fixture.init());
+    const QByteArray same("restored identical bytes\n");
+    const QByteArray baseline("committed baseline\n");
+    const QByteArray staged("staged, different from HEAD\n");
+    const QByteArray modified("modified working bytes\n");
+    const QByteArray untracked("ordinary untracked bytes\n");
+    VERIFY_FIXTURE(fixture.write("same.txt", same));
+    VERIFY_FIXTURE(fixture.write("changed.txt", baseline));
+    VERIFY_FIXTURE(fixture.write("staged.txt", baseline));
+    const QString head = fixture.commit("Initial");
+    QVERIFY(!head.isEmpty());
+    const QString worktree = linked ? temporary.filePath("linked worktree") : fixture.root;
+    if (linked) VERIFY_FIXTURE(fixture.command({"worktree", "add", "--detach", worktree, head}));
+    GitFixture work(worktree);
+    GitBackend backend;
+    const auto mainRepo = backend.detectRepo(fixture.root);
+    const auto repo = backend.detectRepo(worktree);
+    VERIFY_RESULT(mainRepo);
+    VERIFY_RESULT(repo);
+    QCOMPARE(repo.value.head, head);
+    if (linked) {
+        QVERIFY(repo.value.gitDirectory != mainRepo.value.gitDirectory);
+        QCOMPARE(QFileInfo(repo.value.commonDirectory).canonicalFilePath(),
+                 QFileInfo(mainRepo.value.gitDirectory).canonicalFilePath());
+    }
+    if (mixed) {
+        QVERIFY2(work.write("staged.txt", staged), qPrintable(work.error));
+        QVERIFY2(work.command({"add", "--", "staged.txt"}), qPrintable(work.error));
+        QVERIFY2(work.write("changed.txt", modified), qPrintable(work.error));
+        QVERIFY2(work.write("new.txt", untracked), qPrintable(work.error));
+    }
+    // An ordinary external restore can leave identical bytes with different
+    // stat data. Force a distant fixture mtime (not a sleep/racy clock).
+    const QString samePath = QDir(worktree).filePath("same.txt");
+    const QDateTime originalTime = QFileInfo(samePath).lastModified();
+    QVERIFY(forceOldFixtureMtime(samePath));
+    QVERIFY(QFileInfo(samePath).lastModified() != originalTime);
+    QCOMPARE(readBytes(samePath), same);
+    const QByteArray mainIndex = readBytes(QDir(mainRepo.value.gitDirectory).filePath("index"));
+    const QByteArray currentIndex = readBytes(QDir(repo.value.gitDirectory).filePath("index"));
+    QVERIFY(!mainIndex.isEmpty() && !currentIndex.isEmpty());
+    const QByteArray worktreeGitFile = linked ? readBytes(QDir(worktree).filePath(".git")) : QByteArray();
+    if (linked) QVERIFY(worktreeGitFile.startsWith("gitdir:"));
+    const auto before = metadataSnapshot(mainRepo.value.gitDirectory);
+    QVERIFY(before.contains(QStringLiteral("index")));
+    if (linked) QVERIFY(before.contains(QDir(mainRepo.value.gitDirectory).relativeFilePath(
+        QDir(repo.value.gitDirectory).filePath("index"))));
+    // The application's own temporary index must not be selected by an
+    // ambient IDE/terminal GIT_INDEX_FILE. This is an unrelated synthetic
+    // sibling, deliberately outside both worktrees and metadata trees.
+    const QString foreignIndex = temporary.filePath("foreign-index");
+    {
+        QFile file(foreignIndex);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write("not the active repository index", 31), qint64(31));
+    }
+    const QByteArray foreignBytes = readBytes(foreignIndex);
+    const QDateTime foreignTime = QFileInfo(foreignIndex).lastModified();
+    EnvironmentGuard ambient("GIT_INDEX_FILE", QFile::encodeName(foreignIndex));
+
+    const auto result = backend.diff(repo.value, againstIndex ? Source::index() : Source::at(head),
+                                     Source::workingTree());
+    const auto changed = changedMetadata(before, metadataSnapshot(mainRepo.value.gitDirectory));
+    qInfo() << "Actual worktree diff original metadata changes" << changed
+            << "linked" << linked << "index left" << againstIndex << "mixed" << mixed;
+
+    // Capture raw metadata BEFORE any next fixture Git invocation.
+    QCOMPARE(readBytes(samePath), same);
+    QCOMPARE(readBytes(QDir(worktree).filePath("changed.txt")), mixed ? modified : baseline);
+    QCOMPARE(readBytes(QDir(worktree).filePath("staged.txt")), mixed ? staged : baseline);
+    QCOMPARE(QFileInfo::exists(QDir(worktree).filePath("new.txt")), mixed);
+    if (mixed) QCOMPARE(readBytes(QDir(worktree).filePath("new.txt")), untracked);
+    QCOMPARE(readBytes(foreignIndex), foreignBytes);
+    QCOMPARE(QFileInfo(foreignIndex).lastModified(), foreignTime);
+    if (linked) QCOMPARE(readBytes(QDir(worktree).filePath(".git")), worktreeGitFile);
+    VERIFY_RESULT(result);
+    QMap<QString, QString> rows;
+    for (const auto &row : result.value) {
+        QVERIFY(!rows.contains(row.path));
+        rows.insert(row.path, row.status);
+    }
+    QMap<QString, QString> expected;
+    if (mixed) {
+        expected.insert(QStringLiteral("changed.txt"), QStringLiteral("M"));
+        expected.insert(QStringLiteral("new.txt"), QStringLiteral("??"));
+        if (!againstIndex) expected.insert(QStringLiteral("staged.txt"), QStringLiteral("M"));
+    }
+    QVERIFY2(rows == expected, qPrintable(QStringLiteral("Expected %1 exact rows, observed %2")
+                                          .arg(expected.size()).arg(rows.size())));
+    QCOMPARE(changed, QStringList());
+    QCOMPARE(readBytes(QDir(mainRepo.value.gitDirectory).filePath("index")), mainIndex);
+    QCOMPARE(readBytes(QDir(repo.value.gitDirectory).filePath("index")), currentIndex);
+    QVERIFY(!QFileInfo::exists(QDir(repo.value.gitDirectory).filePath("index.lock")));
+}
+
+
+void VcsTests::worktreeDiffPreservesRacyIndexTimestamp_data()
+{
+    QTest::addColumn<bool>("againstIndex");
+    QTest::addColumn<bool>("changedBytes");
+    QTest::newRow("head-identical-racy-stat-control") << false << false;
+    QTest::newRow("head-changed-same-size-racy-stat") << false << true;
+    QTest::newRow("index-identical-racy-stat-control") << true << false;
+    QTest::newRow("index-changed-same-size-racy-stat") << true << true;
+}
+
+void VcsTests::worktreeDiffPreservesRacyIndexTimestamp()
+{
+    REQUIRE_GIT();
+    QFETCH(bool, againstIndex);
+    QFETCH(bool, changedBytes);
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    GitFixture fixture(temporary.filePath("racy index repository"));
+    VERIFY_FIXTURE(fixture.init());
+    // A valid repository setting makes this real racy-Git timestamp case
+    // deterministic without depending on filesystem ctime clock granularity.
+    VERIFY_FIXTURE(fixture.command({"config", "core.trustctime", "false"}));
+    const QByteArray staged("indexed\n");
+    const QByteArray changed("working\n");
+    const QByteArray committed = againstIndex ? QByteArray("headbase\n") : staged;
+    QCOMPARE(staged.size(), changed.size());
+    QVERIFY(staged != changed);
+    VERIFY_FIXTURE(fixture.write("a.txt", committed));
+    QVERIFY(!fixture.commit("Initial").isEmpty());
+    const auto moment = QDateTime::fromMSecsSinceEpoch(1601234567123LL, Qt::UTC);
+    const auto setMtime = [&](const QString &path) {
+        QFile file(path);
+        return file.open(QIODevice::ReadWrite)
+            && file.setFileTime(moment, QFileDevice::FileModificationTime);
+    };
+    const QString workingPath = QDir(fixture.root).filePath("a.txt");
+    VERIFY_FIXTURE(fixture.write("a.txt", staged));
+    QVERIFY(setMtime(workingPath));
+    QCOMPARE(QFileInfo(workingPath).lastModified(), moment);
+    VERIFY_FIXTURE(fixture.command({"add", "--", "a.txt"}));
+    QCOMPARE(fixture.run({"show", ":0:a.txt"}), staged);
+    VERIFY_FIXTURE(fixture.success);
+    const QByteArray cachedStat = fixture.run({"ls-files", "--debug", "--", "a.txt"});
+    VERIFY_FIXTURE(fixture.success);
+    QVERIFY2(cachedStat.contains(QByteArray::number(moment.toSecsSinceEpoch()) + ':'),
+             cachedStat.constData());
+
+    GitBackend backend;
+    const auto repo = backend.detectRepo(fixture.root);
+    VERIFY_RESULT(repo);
+    const QString indexPath = QDir(repo.value.gitDirectory).filePath("index");
+    // A racy original index has the same timestamp as its cached file stat.
+    // A private copy with a newer mtime can falsely trust that stat.
+    QVERIFY(setMtime(indexPath));
+    QCOMPARE(QFileInfo(indexPath).lastModified(), moment);
+    const QByteArray expectedWorking = changedBytes ? changed : staged;
+    VERIFY_FIXTURE(fixture.write("a.txt", expectedWorking));
+    QVERIFY(setMtime(workingPath));
+    QCOMPARE(QFileInfo(workingPath).lastModified(), moment);
+    QCOMPARE(readBytes(workingPath), expectedWorking);
+    const QByteArray indexBefore = readBytes(indexPath);
+    QVERIFY(!indexBefore.isEmpty());
+    const auto metadataBefore = metadataSnapshot(repo.value.gitDirectory);
+
+    const auto result = backend.diff(repo.value, againstIndex ? Source::index() : Source::at(repo.value.head),
+                                     Source::workingTree());
+    const auto metadataChanged = changedMetadata(metadataBefore, metadataSnapshot(repo.value.gitDirectory));
+    // Inspect original metadata and source bytes before the first direct
+    // fixture Git oracle; the latter may deliberately autorefresh its own index.
+    QCOMPARE(metadataChanged, QStringList());
+    QCOMPARE(readBytes(indexPath), indexBefore);
+    QCOMPARE(QFileInfo(indexPath).lastModified(), moment);
+    QCOMPARE(readBytes(workingPath), expectedWorking);
+    QCOMPARE(QFileInfo(workingPath).lastModified(), moment);
+    QStringList cliArgs{"diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z",
+                        "--find-renames", "--ignore-submodules=none"};
+    if (!againstIndex) cliArgs.append("HEAD");
+    cliArgs << "--" << "a.txt";
+    const QByteArray native = fixture.run(cliArgs);
+    VERIFY_FIXTURE(fixture.success);
+    const QByteArray expectedNative = changedBytes ? QByteArray("M\0a.txt\0", 8) : QByteArray();
+    qInfo() << "Actual racy index comparison" << "index left" << againstIndex
+            << "changed bytes" << changedBytes << "original mtime" << moment
+            << "product rows" << result.value.size() << "native output" << native.toHex();
+    QCOMPARE(native, expectedNative);
+    VERIFY_RESULT(result);
+    QCOMPARE(result.value.size(), changedBytes ? 1 : 0);
+    if (changedBytes) {
+        QCOMPARE(result.value.first().path, QStringLiteral("a.txt"));
+        QCOMPARE(result.value.first().status, QStringLiteral("M"));
+    }
+    QCOMPARE(readBytes(workingPath), expectedWorking);
+}
+
+void VcsTests::worktreeDiffWithAbsentUnbornIndex()
+{
+    REQUIRE_GIT();
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    GitFixture fixture(temporary.filePath("unborn repository"));
+    VERIFY_FIXTURE(fixture.init());
+    const QByteArray bytes("untracked in unborn repository\n");
+    VERIFY_FIXTURE(fixture.write("new.txt", bytes));
+    GitBackend backend;
+    const auto repo = backend.detectRepo(fixture.root);
+    VERIFY_RESULT(repo);
+    QVERIFY(!repo.value.hasHead);
+    const QString indexPath = QDir(repo.value.gitDirectory).filePath("index");
+    QVERIFY(!QFileInfo::exists(indexPath));
+    const auto before = metadataSnapshot(repo.value.gitDirectory);
+    const auto result = backend.diff(repo.value, Source::index(), Source::workingTree());
+    const auto changed = changedMetadata(before, metadataSnapshot(repo.value.gitDirectory));
+    qInfo() << "Actual unborn worktree metadata changes" << changed;
+    VERIFY_RESULT(result);
+    QCOMPARE(result.value.size(), 1);
+    QCOMPARE(result.value.first().path, QStringLiteral("new.txt"));
+    QCOMPARE(result.value.first().status, QStringLiteral("??"));
+    QCOMPARE(changed, QStringList());
+    QVERIFY(!QFileInfo::exists(indexPath));
+    QCOMPARE(readBytes(QDir(fixture.root).filePath("new.txt")), bytes);
+}
+
+void VcsTests::worktreeDiffRejectsUnsafeIndexMetadata_data()
+{
+    QTest::addColumn<int>("metadataKind");
+    QTest::addColumn<bool>("againstIndex");
+    QTest::newRow("active-split-head") << 0 << false;
+    QTest::newRow("active-split-index") << 0 << true;
+    QTest::newRow("configured-split-head") << 1 << false;
+    QTest::newRow("configured-split-index") << 1 << true;
+    QTest::newRow("sparse-outside-head") << 2 << false;
+    QTest::newRow("sparse-outside-index") << 2 << true;
+}
+
+void VcsTests::worktreeDiffRejectsUnsafeIndexMetadata()
+{
+    REQUIRE_GIT();
+    QFETCH(int, metadataKind);
+    QFETCH(bool, againstIndex);
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    GitFixture fixture(temporary.filePath("index metadata repository"));
+    VERIFY_FIXTURE(fixture.init());
+    const QByteArray baseline("baseline bytes\n");
+    const QByteArray outsideChanged("manually materialized sparse path changed\n");
+    VERIFY_FIXTURE(fixture.write("inside/file.txt", baseline));
+    VERIFY_FIXTURE(fixture.write("outside/hidden.txt", baseline));
+    QVERIFY(!fixture.commit("Initial").isEmpty());
+    if (metadataKind == 0) {
+        VERIFY_FIXTURE(fixture.command({"update-index", "--split-index"}));
+        // An active split index can exist without core.splitIndex set.
+        const QByteArray configured = fixture.run({"config", "--get", "core.splitIndex"}, 1);
+        VERIFY_FIXTURE(fixture.success);
+        QVERIFY(configured.isEmpty());
+    } else if (metadataKind == 1) {
+        VERIFY_FIXTURE(fixture.command({"config", "core.splitIndex", "true"}));
+    } else {
+        VERIFY_FIXTURE(fixture.command({"sparse-checkout", "init", "--cone", "--sparse-index"}));
+        VERIFY_FIXTURE(fixture.command({"sparse-checkout", "set", "inside"}));
+        QVERIFY(!QFileInfo::exists(QDir(fixture.root).filePath("outside/hidden.txt")));
+        QVERIFY(fixture.run({"ls-files", "--sparse", "--stage"}).contains("outside/"));
+        VERIFY_FIXTURE(fixture.success);
+        // Materializing an excluded tracked path can make Git expand the
+        // sparse index and freshen ORIGINAL loose object mtimes despite a
+        // private index. This entire unsupported case must be detected first.
+        VERIFY_FIXTURE(fixture.write("outside/hidden.txt", outsideChanged));
+    }
+    GitBackend backend;
+    const auto repo = backend.detectRepo(fixture.root);
+    VERIFY_RESULT(repo);
+    const QString indexPath = QDir(repo.value.gitDirectory).filePath("index");
+    QVERIFY(!readBytes(indexPath).isEmpty());
+    const QStringList sharedFiles = QDir(repo.value.gitDirectory).entryList(
+        QStringList{QStringLiteral("sharedindex.*")}, QDir::Files | QDir::Hidden | QDir::System);
+    if (metadataKind == 0) {
+        QVERIFY(!sharedFiles.isEmpty());
+        // Deliberately use filesystem inventory only. Git's
+        // rev-parse --shared-index-path itself refreshes sharedindex mtime.
+        for (const QString &path : sharedFiles)
+            QVERIFY(forceOldFixtureMtime(QDir(repo.value.gitDirectory).filePath(path)));
+    } else {
+        QVERIFY(sharedFiles.isEmpty());
+    }
+    if (metadataKind == 2) {
+        QDirIterator objects(QDir(repo.value.commonDirectory).filePath("objects"),
+                             QDir::Files, QDirIterator::Subdirectories);
+        int objectCount = 0;
+        while (objects.hasNext()) {
+            QVERIFY(forceOldFixtureObjectMtime(objects.next()));
+            ++objectCount;
+        }
+        QVERIFY(objectCount > 0);
+    }
+    const QString inside = QDir(fixture.root).filePath("inside/file.txt");
+    QVERIFY(forceOldFixtureMtime(inside));
+    const auto before = metadataSnapshot(repo.value.gitDirectory);
+    QVERIFY(before.contains(QStringLiteral("index")));
+    const auto result = backend.diff(repo.value, againstIndex ? Source::index() : Source::at(repo.value.head),
+                                     Source::workingTree());
+    const auto changed = changedMetadata(before, metadataSnapshot(repo.value.gitDirectory));
+    qInfo() << "Actual unsafe-index worktree diff metadata changes" << changed
+            << "kind" << metadataKind << "index left" << againstIndex
+            << "result error" << int(result.error.code) << result.error.message;
+    QCOMPARE(readBytes(inside), baseline);
+    QCOMPARE(readBytes(QDir(fixture.root).filePath("outside/hidden.txt")),
+             metadataKind == 2 ? outsideChanged : baseline);
+    QCOMPARE(result.error.code, ErrorCode::Unsupported);
+    QVERIFY(result.value.isEmpty());
+    const QString error = errorText(result.error);
+    if (metadataKind == 2)
+        QVERIFY2(error.contains(QStringLiteral("sparse"), Qt::CaseInsensitive)
+                 || error.contains(QStringLiteral("稀疏")), qPrintable(error));
+    else
+        QVERIFY2(error.contains(QStringLiteral("split"), Qt::CaseInsensitive)
+                 || error.contains(QStringLiteral("分离索引")), qPrintable(error));
+    QCOMPARE(changed, QStringList());
 }
 
 void VcsTests::invalidPathsAndBinaryContent()

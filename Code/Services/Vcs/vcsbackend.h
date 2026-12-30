@@ -90,6 +90,10 @@ public:
     // that the captured index entry really is absent before making snapshots.
     Result<Comparison> compareStagedDeletion(const Repository &, const QString &leftPath, const Source &left,
                                             const QString &rightPath, const std::atomic_bool *cancel = nullptr) const;
+    // A previously listed working-tree deletion must still be absent
+    // in the actual captured working-tree content, not a synthetic Empty.
+    Result<Comparison> compareWorkingTreeDeletion(const Repository &, const QString &leftPath, const Source &left,
+                                                 const QString &rightPath, const std::atomic_bool *cancel = nullptr) const;
 private:
     Result<Comparison> compareImpl(const Repository &, const QString &leftPath, const Source &left,
                                   const QString &rightPath, const Source &right, const std::atomic_bool *cancel,
@@ -111,8 +115,11 @@ public:
     Options options() const { return m_options; }
 private:
     struct Output { QByteArray out, err; int exitCode = -1; };
-    Result<Output> run(const QString &directory, const QStringList &arguments, const std::atomic_bool *, const QByteArray &input = {}) const;
-    Error checkWorktreeFilters(const Repository &, const std::atomic_bool *) const;
+    Result<Output> run(const QString &directory, const QStringList &arguments, const std::atomic_bool *,
+                       const QByteArray &input = {}, const QString &privateIndex = {}) const;
+    Result<QSharedPointer<QTemporaryDir>> captureWorktreeIndex(const Repository &, const std::atomic_bool *) const;
+    Error checkWorktreeFilters(const Repository &, const std::atomic_bool *, const QString &privateIndex = {}) const;
+    Result<QVector<Change>> statusImpl(const Repository &, const std::atomic_bool *, const QString &privateIndex) const;
     Options m_options;
     QString m_executable;
 };

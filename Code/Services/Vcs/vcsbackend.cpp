@@ -168,7 +168,8 @@ Error GitBackend::availability() const {
     return m_executable.isEmpty() ? fail(ErrorCode::Unavailable, QStringLiteral("未检测到 git 可执行文件，请在版本控制设置中配置 Git 路径")) : Error{};
 }
 Result<GitBackend::Output> GitBackend::run(const QString &directory, const QStringList &arguments,
-                                         const std::atomic_bool *cancel, const QByteArray &input) const {
+                                         const std::atomic_bool *cancel, const QByteArray &input,
+                                         const QString &privateIndex) const {
     Result<Output> result;
     result.error = availability();
     if (!result.ok()) return result;
@@ -183,6 +184,9 @@ Result<GitBackend::Output> GitBackend::run(const QString &directory, const QStri
     environment.insert(QStringLiteral("GIT_TERMINAL_PROMPT"), QStringLiteral("0"));
     environment.insert(QStringLiteral("GIT_PAGER"), QStringLiteral("cat"));
     environment.insert(QStringLiteral("LC_ALL"), QStringLiteral("C"));
+    // Only an internally captured index can override the sanitized Git
+    // environment; never inherit an IDE's index or change process-wide state.
+    if (!privateIndex.isEmpty()) environment.insert(QStringLiteral("GIT_INDEX_FILE"), privateIndex);
     process.setProcessEnvironment(environment);
     for (const auto &argument : arguments) {
         if (argument.contains(QChar::Null)) {
@@ -193,6 +197,7 @@ Result<GitBackend::Output> GitBackend::run(const QString &directory, const QStri
                      QStringLiteral("-c"), QStringLiteral("core.fsmonitor=false"),
                      QStringLiteral("-c"), QStringLiteral("color.ui=false"),
                      QStringLiteral("-c"), QStringLiteral("core.quotePath=false")};
+    if (!privateIndex.isEmpty()) args << QStringLiteral("-c") << QStringLiteral("core.splitIndex=false");
     args.append(arguments);
     QElapsedTimer timer; timer.start();
     process.start(m_executable, args, QIODevice::ReadWrite);
@@ -277,12 +282,167 @@ Result<QString> GitBackend::resolveRevision(const Repository &repo, const QStrin
         result.error = fail(ErrorCode::InvalidRevision, QStringLiteral("Git 返回的修订哈希无效"));
     return result;
 }
-Error GitBackend::checkWorktreeFilters(const Repository &repo, const std::atomic_bool *cancel) const {
+Result<QSharedPointer<QTemporaryDir>> GitBackend::captureWorktreeIndex(const Repository &repo,
+                                                                      const std::atomic_bool *cancel) const {
+    Result<QSharedPointer<QTemporaryDir>> result;
+    result.error = availability();
+    if (!result.ok()) return result;
+    if (cancelled(cancel)) { result.error = fail(ErrorCode::Cancelled, QStringLiteral("Git 查询已取消")); return result; }
+    const QString root = QFileInfo(repo.root).canonicalFilePath();
+    const QString gitDirectory = QFileInfo(repo.gitDirectory).canonicalFilePath();
+    const QString commonDirectory = QFileInfo(repo.commonDirectory).canonicalFilePath();
+    if (root.isEmpty() || gitDirectory.isEmpty() || commonDirectory.isEmpty()
+        || !QFileInfo(root).isDir() || !QFileInfo(gitDirectory).isDir() || !QFileInfo(commonDirectory).isDir()) {
+        result.error = fail(ErrorCode::StaleSource, QStringLiteral("仓库索引路径无法确认，请刷新仓库后再比较。"));
+        return result;
+    }
+    // These checks must not read the index through Git. Even the apparent
+    // rev-parse --shared-index-path query freshens a real shared index.
+    const auto checkMetadata = [&]() -> Error {
+        for (const QString &directory : {gitDirectory, commonDirectory}) {
+            if (!QFileInfo(directory).isReadable())
+                return fail(ErrorCode::Io, QStringLiteral("无法检查 Git 索引元数据"), directory);
+            const QDir metadata(directory);
+            if (!metadata.entryList({QStringLiteral("sharedindex.*")},
+                    QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot).isEmpty())
+                return fail(ErrorCode::Unsupported,
+                    QStringLiteral("仓库存在分离索引（split-index）元数据，无法保证工作副本比较只读；请使用外部 Git 客户端审阅。"));
+            const QFileInfo sparse(metadata.filePath(QStringLiteral("info/sparse-checkout")));
+            if (sparse.exists() || sparse.isSymLink())
+                return fail(ErrorCode::Unsupported,
+                    QStringLiteral("仓库存在稀疏检出（sparse-checkout）元数据，无法保证工作副本比较只读；请使用外部 Git 客户端审阅。"));
+        }
+        for (const QString &key : {QStringLiteral("core.splitIndex"), QStringLiteral("core.sparseCheckout"),
+                                   QStringLiteral("index.sparse")}) {
+            const auto option = run(repo.root, {QStringLiteral("config"), QStringLiteral("--bool"),
+                                                QStringLiteral("--get"), key}, cancel);
+            if (!option.ok()) {
+                if (option.error.code == ErrorCode::Process && option.value.exitCode == 1 && option.value.err.isEmpty())
+                    continue; // A missing setting is the ordinary default.
+                return option.error;
+            }
+            const QString value = trimLine(option.value.out);
+            if (value == QStringLiteral("true"))
+                return fail(ErrorCode::Unsupported, key == QStringLiteral("core.splitIndex")
+                    ? QStringLiteral("仓库启用了分离索引（split-index），无法保证工作副本比较只读；请使用外部 Git 客户端审阅。")
+                    : QStringLiteral("仓库启用了稀疏检出或稀疏索引（sparse-checkout/index），无法保证工作副本比较只读；请使用外部 Git 客户端审阅。"));
+            if (value != QStringLiteral("false"))
+                return fail(ErrorCode::Process, QStringLiteral("无法确认 Git 索引配置"), key);
+        }
+        return {};
+    };
+    result.error = checkMetadata();
+    if (!result.ok()) return result;
+
+    const auto located = run(repo.root, {QStringLiteral("rev-parse"), QStringLiteral("--git-path"),
+                                        QStringLiteral("index")}, cancel);
+    if (!located.ok()) { result.error = located.error; return result; }
+    const QString indexPath = QDir(repo.root).absoluteFilePath(trimLine(located.value.out));
+    const QFileInfo indexInfo(indexPath);
+    if (indexInfo.fileName() != QStringLiteral("index")
+        || QFileInfo(indexInfo.absolutePath()).canonicalFilePath() != gitDirectory) {
+        result.error = fail(ErrorCode::StaleSource, QStringLiteral("仓库实际索引路径已变化，请刷新仓库后再比较。"));
+        return result;
+    }
+    if (indexInfo.isSymLink() || (indexInfo.exists() && !indexInfo.isFile())) {
+        result.error = fail(ErrorCode::Unsupported, QStringLiteral("仓库索引不是普通文件，无法创建只读审阅快照。"));
+        return result;
+    }
+    // Do not even create a temporary directory in a source worktree or
+    // its Git metadata. An unusual TMPDIR must fail before any file write.
+    const QString tempBase = QFileInfo(QDir::tempPath()).canonicalFilePath();
+    const auto safeTemp = [&](const QString &path) {
+        return !path.isEmpty() && !inside(root, path) && !inside(gitDirectory, path) && !inside(commonDirectory, path);
+    };
+    if (!safeTemp(tempBase) || !QFileInfo(tempBase).isDir()) {
+        result.error = fail(ErrorCode::Unsupported,
+            QStringLiteral("临时目录不在仓库和 Git 元数据之外，无法创建安全的只读索引快照。"));
+        return result;
+    }
+    auto lifetime = QSharedPointer<QTemporaryDir>::create(QDir(tempBase).filePath(QStringLiteral("lqcompare-vcs-index-XXXXXX")));
+    if (!lifetime->isValid() || !safeTemp(QFileInfo(lifetime->path()).canonicalFilePath())) {
+        result.error = fail(ErrorCode::Io, QStringLiteral("无法创建安全的 Git 临时索引目录"));
+        return result;
+    }
+    if (indexInfo.exists()) {
+        // Stream one regular index into private storage. No separate native
+        // Git refresh is allowed to mutate the captured source index.
+        constexpr qint64 MaximumIndexBytes = qint64(512) * 1024 * 1024;
+        QFile input(indexPath);
+        if (!input.open(QIODevice::ReadOnly)) {
+            result.error = fail(ErrorCode::Io, QStringLiteral("无法读取仓库索引"), input.errorString());
+            return result;
+        }
+        const QDateTime sourceMtime = input.fileTime(QFileDevice::FileModificationTime);
+        if (!sourceMtime.isValid()) {
+            result.error = fail(ErrorCode::Io, QStringLiteral("无法读取仓库索引时间戳"));
+            return result;
+        }
+        const qint64 size = input.size();
+        if (size < 0 || size > MaximumIndexBytes) {
+            result.error = fail(ErrorCode::TooLarge, QStringLiteral("Git 索引超过只读审阅的大小上限（512 MiB）。"));
+            return result;
+        }
+        QFile output(lifetime->filePath(QStringLiteral("index")));
+        if (!output.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
+            result.error = fail(ErrorCode::Io, QStringLiteral("无法创建 Git 临时索引"), output.errorString());
+            return result;
+        }
+        QElapsedTimer timer;
+        timer.start();
+        qint64 copied = 0;
+        while (!input.atEnd()) {
+            if (cancelled(cancel)) { result.error = fail(ErrorCode::Cancelled, QStringLiteral("Git 查询已取消")); return result; }
+            if (timer.elapsed() >= m_options.timeoutMs) {
+                result.error = fail(ErrorCode::Timeout, QStringLiteral("Git 索引快照读取超时")); return result;
+            }
+            const QByteArray chunk = input.read(64 * 1024);
+            if (input.error() != QFileDevice::NoError || chunk.isEmpty()) {
+                result.error = fail(ErrorCode::Io, QStringLiteral("读取仓库索引失败"), input.errorString()); return result;
+            }
+            copied += chunk.size();
+            if (copied > MaximumIndexBytes) {
+                result.error = fail(ErrorCode::TooLarge, QStringLiteral("Git 索引超过只读审阅的大小上限（512 MiB）。")); return result;
+            }
+            if (output.write(chunk) != chunk.size()) {
+                result.error = fail(ErrorCode::Io, QStringLiteral("写入 Git 临时索引失败"), output.errorString()); return result;
+            }
+        }
+        if (copied != size || !output.flush()) {
+            result.error = fail(ErrorCode::Io, QStringLiteral("Git 索引在读取期间变化或临时索引写入失败。"));
+            return result;
+        }
+        // Git uses the index file mtime to detect racy cached stat data.
+        // A fresh copy's newer timestamp can hide a same-size content edit.
+        // Preserve the source time (Qt's millisecond precision is
+        // conservative); reject any filesystem result newer than it.
+        if (!output.setFileTime(sourceMtime, QFileDevice::FileModificationTime)) {
+            result.error = fail(ErrorCode::Io, QStringLiteral("无法保留 Git 临时索引时间戳"), output.errorString());
+            return result;
+        }
+        output.close();
+        const auto privateMtime = QFileInfo(lifetime->filePath(QStringLiteral("index"))).lastModified();
+        if (!privateMtime.isValid() || privateMtime > sourceMtime) {
+            result.error = fail(ErrorCode::Io, QStringLiteral("Git 临时索引时间戳无法安全保留"));
+            return result;
+        }
+    }
+    // An unborn repository may have no index at all. Leave the private
+    // index path nonexistent (an empty file is not a valid Git index).
+    if (cancelled(cancel)) { result.error = fail(ErrorCode::Cancelled, QStringLiteral("Git 查询已取消")); return result; }
+    result.error = checkMetadata(); // Reject newly observed split/sparse metadata before any native index read.
+    if (!result.ok()) return result;
+    result.value = lifetime;
+    return result;
+}
+
+Error GitBackend::checkWorktreeFilters(const Repository &repo, const std::atomic_bool *cancel,
+                                       const QString &privateIndex) const {
     // Even --name-status and status can invoke a configured clean/process filter.
     // Such a helper is arbitrary code and can write to the user's worktree.
     // Fail explicitly instead of disabling conversions and reporting false changes.
     const auto output = run(repo.root, {QStringLiteral("config"), QStringLiteral("--null"), QStringLiteral("--get-regexp"),
-                                       QStringLiteral("^filter\\..*\\.(clean|process)$")}, cancel);
+                                       QStringLiteral("^filter\\..*\\.(clean|process)$")}, cancel, {}, privateIndex);
     if (!output.ok()) {
         if (output.error.code == ErrorCode::Process && output.value.exitCode == 1 && output.value.err.isEmpty()) return {};
         return output.error;
@@ -298,10 +458,10 @@ Error GitBackend::checkWorktreeFilters(const Repository &repo, const std::atomic
     // Git LFS commonly installs global filter definitions in every repository.
     // Only reject helpers used by tracked paths, so an unused global definition
     // does not disable ordinary repositories. Both plumbing queries are read-only.
-    const auto paths = run(repo.root, {QStringLiteral("ls-files"), QStringLiteral("--cached"), QStringLiteral("-z")}, cancel);
+    const auto paths = run(repo.root, {QStringLiteral("ls-files"), QStringLiteral("--cached"), QStringLiteral("-z")}, cancel, {}, privateIndex);
     if (!paths.ok()) return paths.error;
     if (paths.value.out.isEmpty()) return {};
-    const auto attributes = run(repo.root, {QStringLiteral("check-attr"), QStringLiteral("-z"), QStringLiteral("--stdin"), QStringLiteral("filter")}, cancel, paths.value.out);
+    const auto attributes = run(repo.root, {QStringLiteral("check-attr"), QStringLiteral("-z"), QStringLiteral("--stdin"), QStringLiteral("filter")}, cancel, paths.value.out, privateIndex);
     if (!attributes.ok()) return attributes.error;
     const auto fields = attributes.value.out.split('\0');
     for (int i = 0; i + 2 < fields.size(); i += 3) {
@@ -312,10 +472,14 @@ Error GitBackend::checkWorktreeFilters(const Repository &repo, const std::atomic
     return {};
 }
 Result<QVector<Change>> GitBackend::status(const Repository &repo, const std::atomic_bool *cancel) const {
+    return statusImpl(repo, cancel, {});
+}
+Result<QVector<Change>> GitBackend::statusImpl(const Repository &repo, const std::atomic_bool *cancel,
+                                               const QString &privateIndex) const {
     Result<QVector<Change>> result;
-    result.error = checkWorktreeFilters(repo, cancel);
+    result.error = checkWorktreeFilters(repo, cancel, privateIndex);
     if (!result.ok()) return result;
-    const auto output = run(repo.root, {QStringLiteral("status"), QStringLiteral("--porcelain=v1"), QStringLiteral("-z"), QStringLiteral("--untracked-files=all"), QStringLiteral("--ignored=matching")}, cancel);
+    const auto output = run(repo.root, {QStringLiteral("status"), QStringLiteral("--porcelain=v1"), QStringLiteral("-z"), QStringLiteral("--untracked-files=all"), QStringLiteral("--ignored=matching")}, cancel, {}, privateIndex);
     if (!output.ok()) { result.error = output.error; return result; }
     const auto fields = output.value.out.split('\0');
     for (int i = 0; i < fields.size() && !fields[i].isEmpty(); ++i) {
@@ -384,8 +548,17 @@ Result<QVector<Change>> GitBackend::diff(const Repository &repo, const Source &l
         }
         return result;
     }
+    QSharedPointer<QTemporaryDir> indexLifetime;
+    QString privateIndex;
     if (right.kind == SourceKind::WorkingTree) {
-        result.error = checkWorktreeFilters(repo, cancel);
+        // Native git diff can automatically refresh stat-only differences
+        // even with GIT_OPTIONAL_LOCKS=0. Give diff and its subsequent
+        // worktree status/filter queries one isolated index instead.
+        const auto captured = captureWorktreeIndex(repo, cancel);
+        if (!captured.ok()) { result.error = captured.error; return result; }
+        indexLifetime = captured.value;
+        privateIndex = indexLifetime->filePath(QStringLiteral("index"));
+        result.error = checkWorktreeFilters(repo, cancel, privateIndex);
         if (!result.ok()) return result;
     }
     QString leftRevision, rightRevision;
@@ -409,12 +582,12 @@ Result<QVector<Change>> GitBackend::diff(const Repository &repo, const Source &l
     else if (left.kind == SourceKind::Index && left.stage == 0 && right.kind == SourceKind::WorkingTree) {}
     else { result.error = fail(ErrorCode::Unsupported, QStringLiteral("不支持这组比较来源；冲突请使用明确的索引阶段读取文件")); return result; }
     args << QStringLiteral("--");
-    auto output = run(repo.root, args, cancel);
+    auto output = run(repo.root, args, cancel, {}, privateIndex);
     if (!output.ok()) { result.error = output.error; return result; }
     result = parseNameStatus(output.value.out);
     if (!result.ok()) return result;
     if (right.kind == SourceKind::WorkingTree) {
-        auto state = status(repo, cancel);
+        auto state = statusImpl(repo, cancel, privateIndex);
         if (!state.ok()) { result.error = state.error; return result; }
         QHash<QString, int> byPath;
         for (int i = 0; i < result.value.size(); ++i) byPath.insert(result.value[i].path, i);
@@ -520,6 +693,11 @@ Result<Comparison> Backend::compareStagedDeletion(const Repository &repo, const 
     return compareImpl(repo, leftPath, left, rightPath, Source::index(0), cancel, true);
 }
 
+Result<Comparison> Backend::compareWorkingTreeDeletion(const Repository &repo, const QString &leftPath, const Source &left,
+                                                        const QString &rightPath, const std::atomic_bool *cancel) const {
+    return compareImpl(repo, leftPath, left, rightPath, Source::workingTree(), cancel, true);
+}
+
 Result<Comparison> Backend::compareImpl(const Repository &repo, const QString &leftPath, const Source &left,
                                         const QString &rightPath, const Source &right, const std::atomic_bool *cancel,
                                         bool requireRightAbsent) const {
@@ -532,7 +710,9 @@ Result<Comparison> Backend::compareImpl(const Repository &repo, const QString &l
     // Validate the same FileContent that would become the right snapshot,
     // not a separate preflight read or a zero-byte size check.
     if (requireRightAbsent && b.value.exists) {
-        result.error = fail(ErrorCode::StaleSource, QStringLiteral("暂存区中的文件已不再处于删除状态，请刷新变更列表后再比较。"));
+        result.error = fail(ErrorCode::StaleSource, right.kind == SourceKind::WorkingTree
+            ? QStringLiteral("工作副本中的文件已不再处于删除状态，请刷新变更列表后再比较。")
+            : QStringLiteral("暂存区中的文件已不再处于删除状态，请刷新变更列表后再比较。"));
         return result;
     }
     auto lifetime = QSharedPointer<QTemporaryDir>::create(QDir::tempPath() + QStringLiteral("/lqcompare-vcs-XXXXXX"));

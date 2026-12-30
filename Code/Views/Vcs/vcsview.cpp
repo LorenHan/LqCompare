@@ -1088,24 +1088,28 @@ public:
         }
         Source sourceA = left, sourceB = right;
         const QString state = change.status.trimmed();
-        // The staged list can be older than the actual index. A staged
-        // deletion must read stage 0 and prove absence, not synthesize it.
+        // A loaded deletion list may be older than its mutable source.
+        // Read actual stage 0 / working-tree content and prove absence.
         const bool stagedDeletion = currentMode == Staged && state.startsWith('D')
             && sourceB.kind == SourceKind::Index && sourceB.stage == 0;
+        const bool workingTreeDeletion = (currentMode == Head || currentMode == Index)
+            && state.startsWith('D') && sourceB.kind == SourceKind::WorkingTree;
         if (state.startsWith('A') || state.startsWith('?')) sourceA = Source::empty();
-        if (state.startsWith('D') && !stagedDeletion) sourceB = Source::empty();
+        if (state.startsWith('D') && !stagedDeletion && !workingTreeDeletion) sourceB = Source::empty();
         const QString pathA = change.oldPath.isEmpty() ? change.path : change.oldPath;
         const QString pathB = change.path;
         const Repository repo = repository;
         const QString labelA = sourceA.kind == SourceKind::Empty ? QStringLiteral("空版本（新增文件）") : leftLabel;
-        const QString labelB = stagedDeletion || sourceB.kind == SourceKind::Empty
+        const QString labelB = stagedDeletion || workingTreeDeletion || sourceB.kind == SourceKind::Empty
             ? QStringLiteral("空版本（已删除文件）") : rightLabel;
         run(QStringLiteral("正在读取只读比较快照…"),
-            [repo, pathA, pathB, sourceA, sourceB, labelA, labelB, stagedDeletion](const Backend &backend, RepositoryCache &, const std::atomic_bool *cancel) {
+            [repo, pathA, pathB, sourceA, sourceB, labelA, labelB, stagedDeletion, workingTreeDeletion](const Backend &backend, RepositoryCache &, const std::atomic_bool *cancel) {
                 WorkResult result;
                 const auto comparison = stagedDeletion
                     ? backend.compareStagedDeletion(repo, pathA, sourceA, pathB, cancel)
-                    : backend.compare(repo, pathA, sourceA, pathB, sourceB, cancel);
+                    : workingTreeDeletion
+                        ? backend.compareWorkingTreeDeletion(repo, pathA, sourceA, pathB, cancel)
+                        : backend.compare(repo, pathA, sourceA, pathB, sourceB, cancel);
                 result.error = comparison.error;
                 result.comparison = comparison.value;
                 if (comparison.ok()) {
