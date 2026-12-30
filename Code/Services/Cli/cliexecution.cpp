@@ -188,7 +188,12 @@ ExecutionResult compareInputs(const Request &r)
             return errorResult(DataError, QStringLiteral("Folder comparison did not complete: %1").arg(compared.warnings.join(QStringLiteral("; "))), r.json);
         result.summary.insert(QStringLiteral("entries"), entries);
         result.summary.insert(QStringLiteral("recursive"), r.recursive);
-        if (!r.scanMask.isEmpty()) result.summary.insert("excluded", compared.excludedCount);
+        if (!r.scanMask.isEmpty()) {
+            result.summary.insert("mask", r.scanMask);
+            result.summary.insert("excluded", compared.excludedCount);
+        }
+        if (r.ignoreNameCase) result.summary.insert("ignoreNameCase", true);
+        if (r.details || r.timeToleranceMs >= 0) result.summary.insert("timeToleranceMs", options.timeToleranceMs);
         if (r.details || r.differencesOnly) result.summary.insert("showEntries", true);
     } else {
         Text::Document a, b; QString error;
@@ -207,6 +212,13 @@ ExecutionResult compareInputs(const Request &r)
         ignored = compared.ignoredBlocks + int(bom.ignored());
         result.summary.insert("bomDifference", bom.countedAsDifference());
         result.summary.insert("bomIgnored", bom.ignored());
+        result.summary.insert("bomPolicy", QString::fromLatin1(Text::bomPolicyIdentifier(rules.bomPolicy)));
+        if (!rules.replacements.isEmpty()) {
+            QStringList active;
+            for (auto rule : rules.replacements.enabledRules())
+                active.append(QString::fromLatin1(Text::replacementRuleIdentifier(rule)));
+            result.summary.insert("normalization", active.join(", "));
+        }
         result.summary.insert("alignment", QString::fromLatin1(Text::alignmentIdentifier(rules.alignment)));
         result.summary.insert("similarityPairingLimited", compared.similarityPairingLimited);
         if (r.details) {
@@ -284,10 +296,16 @@ bool writeReport(const QString &path, const QString &format, const ExecutionResu
         QString html = QStringLiteral("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>LqCompare summary</title>"
                                       "<style>body{font:16px sans-serif;max-width:70em;margin:2em auto}th,td{text-align:left;padding:.5em;border:1px solid #ddd}table{border-collapse:collapse}</style>"
                                       "<h1>LqCompare summary</h1><table>");
-        for (const QString &key : QStringList{"status", "type", "left", "right", "differences", "ignored", "exitCode"})
+        for (const QString &key : QStringList{"status", "type", "left", "right", "differences", "ignored", "exitCode",
+                                             "recursive", "mask", "excluded", "ignoreNameCase", "timeToleranceMs",
+                                             "alignment", "normalization", "bomPolicy", "leftEncoding", "rightEncoding",
+                                             "leftMixedEol", "rightMixedEol", "alignmentLimited", "similarityPairingLimited"}) {
+            if (!summary.contains(key)) continue;
             html += QStringLiteral("<tr><th>%1</th><td>%2</td></tr>").arg(key.toHtmlEscaped(), summary.value(key).toVariant().toString().toHtmlEscaped());
+        }
         html += QStringLiteral("</table>");
         if (summary.value("bomDifference").toBool()) html += QStringLiteral("<p>Byte order marks differ.</p>");
+        if (summary.value("bomIgnored").toBool()) html += QStringLiteral("<p>A difference in byte order mark presence was ignored.</p>");
         if (summary.value("showEntries").toBool()) html += detailTable(summary.value("entries").toArray());
         html += detailTable(summary.value("changes").toArray());
         if (summary.value("truncated").toBool())

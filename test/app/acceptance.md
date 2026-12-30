@@ -23,3 +23,5 @@ Use two disposable folders and launch the Release build. The application checks 
 19. Use `--details` on folders. Inspect the evidence, sizes and zero-based first differing offset for an equal-size pair. An unavailable offset is -1. HTML escapes special characters in paths.
 20. Use `--details` on files with mixed CRLF and LF endings. JSON identifies the affected side and reports the actual decoding used on each side.
 21. Set similarity alignment and its threshold inside a script's load or compare command. Verify the command accepts these rules and later steps inherit them until explicitly changed.
+22. Compare a real address, timestamp, list number or GUID against its literal placeholder. The file containing literal text such as `<HEX>` remains different even when the corresponding ignore rule and case folding are enabled.
+23. Inspect an HTML report for a masked comparison. Verify the mask, excluded count and timestamp tolerance are visible. A text report in HTML records ignored BOM differences and enabled normalization rules.

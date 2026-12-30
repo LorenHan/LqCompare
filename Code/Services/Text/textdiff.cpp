@@ -315,8 +315,12 @@ QString normalizedLine(const QString &text, const CompareOptions &options)
 {
     // 替换规则（TXT-012）排在链的**最前面**，先于大小写折叠与空白模式。
     // 理由见 `CompareOptions::replacements`：规则的正则是对原文写的。
-    // 空集合时 `apply()` 是一次短路，所以「没开规则」与「没有这一层」等价。
-    QString result = options.replacements.apply(text);
+    QString result = text;
+    if (!options.replacements.isEmpty()) {
+        // 原文中的尖括号不能与规则产生的 <NUM>、<DATE> 等占位符混淆。
+        result.replace(QLatin1Char('<'), QStringLiteral("<<"));
+        result = options.replacements.apply(result);
+    }
     if (options.ignoreCase) result = result.toCaseFolded();
     if (options.whitespace == Whitespace::IgnoreChanges) return result.simplified();
     if (options.whitespace == Whitespace::IgnoreAll) {

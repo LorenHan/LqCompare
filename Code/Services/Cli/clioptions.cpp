@@ -107,7 +107,7 @@ const QVector<Option> &options()
         {"ignore-whitespace", {}, {}, "Comparison", "Ignore all whitespace in text for this invocation."},
         {"ignore-space-change", {}, {}, "Comparison", "Trim lines and collapse whitespace runs without joining words."},
         {"alignment", {}, "algorithm", "Comparison", "Text line alignment: myers or patience."},
-        {"bom", {}, "policy", "Comparison", "Count byte order marks: automatic, ignore or difference."},
+        {"bom", {}, "policy", "Comparison", "Compare presence of a byte order mark: automatic, ignore or difference."},
         {"ignore-leading-numbers", {}, {}, "Comparison", "Normalize leading list numbers with a separator and space."},
         {"ignore-dates", {}, {}, "Comparison", "Normalize dates and ISO timestamps before comparing text."},
         {"ignore-guids", {}, {}, "Comparison", "Normalize GUIDs before comparing text."},
@@ -122,7 +122,7 @@ const QVector<Option> &options()
         {"left-encoding", {}, "codec", "Comparison", "Override --encoding on the left."},
         {"right-encoding", {}, "codec", "Comparison", "Override --encoding on the right."},
         {"no-recursive", {}, {}, "Comparison", "Compare immediate folder children only."},
-        {"mask", {}, "pattern", "Comparison", "Folder scan mask, for example *.cpp or -generated. Repeat for more patterns.", true},
+        {"mask", {}, "pattern", "Comparison", "Folder scan mask, for example *.cpp or -*.bak. Repeat for more patterns.", true},
         {"ignore-name-case", {}, {}, "Comparison", "Pair folder entries and match masks without case distinctions."},
         {"time-tolerance", {}, "ms", "Comparison", "Folder time tolerance in milliseconds. Does not affect byte equality."},
         {"differences-only", {}, {}, "Output", "Omit unchanged folder entries from headless reports."},
@@ -337,7 +337,7 @@ QString helpText(const QString &topic)
                               "Native order: left, right, ancestor, output. Use named paths for Git tools.\n"
                               "Use -- to stop option parsing. Shell quoting is handled by your shell.\n"
                               "Headless comparison supports two text files or two folders.\n"
-                              "Reports currently contain a comparison summary. All input paths are protected from writes.\n"
+                              "Add --details to JSON or HTML for text ranges or folder evidence. Input paths are protected from writes.\n"
                               "Windows accepts the listed / aliases; POSIX absolute paths remain paths (except /?).\n");
     }
     QString group;

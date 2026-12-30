@@ -45,6 +45,20 @@ class ComparisonTests(unittest.TestCase):
         self.compare("--ignore-space-change", code=1)
         self.compare("--ignore-whitespace")
 
+    def test_literal_placeholders(self):
+        for flag, left, literal in [
+            ("--ignore-leading-numbers", "3. item", "<NUM>item"),
+            ("--ignore-dates", "2026-01-01", "<DATE>"),
+            ("--ignore-addresses", "0xabc", "<HEX>"),
+            ("--ignore-guids", "12345678-abcd-1234-abcd-abcdef123456", "<GUID>"),
+        ]:
+            with self.subTest(flag=flag):
+                self.left.write_text(left)
+                self.right.write_text(literal)
+                self.compare(flag, code=1)
+                self.right.write_text(literal.lower())
+                self.compare(flag, "--ignore-case", "--ignore-whitespace", code=1)
+
     def test_encoding_and_bom(self):
         text = "caf\u00e9"
         self.left.write_bytes(text.encode("latin1"))
@@ -56,7 +70,8 @@ class ComparisonTests(unittest.TestCase):
         self.assertTrue(self.compare("--bom=difference", code=1)["bomDifference"])
         self.left.write_bytes(text.encode("utf-16"))
         self.assertTrue(self.compare(code=1)["bomDifference"])
-        self.compare("--bom=ignore")
+        self.compare("--bom=ignore", "--report=html", "--report-file=bom.html")
+        self.assertIn("byte order mark presence was ignored", (self.root / "bom.html").read_text(encoding="utf-8"))
 
     def test_details_and_html(self):
         self.left.write_bytes(b"start\nend\r\n")
@@ -89,6 +104,8 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(row["evidence"], "byte-different")
         self.assertTrue(row["nameCaseDifference"])
         self.assertIn("&amp;", (self.root / "result.html").read_text(encoding="utf-8"))
+        self.assertIn("<td>*.txt</td>", (self.root / "result.html").read_text(encoding="utf-8"))
+        self.assertIn("<th>excluded</th>", (self.root / "result.html").read_text(encoding="utf-8"))
         self.assertEqual(self.compare(*options, "--time-tolerance=15000", code=1)["entries"][0]["time"], "same")
         self.assertEqual(self.compare(*options, "--mask=-a&b.txt")["entries"], [])
         self.assertEqual(self.compare("--no-recursive", "--ignore-name-case", code=1)["differences"], 2)

@@ -26,7 +26,6 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
@@ -52,11 +51,8 @@ def check_prd_in_sync(actions) -> list[str]:
     def strip_timestamp(text: str) -> str:
         return re.sub(r"^> 生成时间：.*$", "> 生成时间：<ignored>", text, flags=re.MULTILINE)
 
-    with tempfile.NamedTemporaryFile("w+", encoding="utf-8", suffix=".md") as handle:
-        handle.write(render_prd(actions, "1970-01-01 00:00 UTC") + "\n")
-        handle.flush()
-        with open(handle.name, encoding="utf-8") as reader:
-            expected = reader.read()
+    # 直接比较生成文本，避免在 Windows 上重新打开仍被独占的临时文件。
+    expected = render_prd(actions, "1970-01-01 00:00 UTC") + "\n"
 
     if strip_timestamp(current) != strip_timestamp(expected):
         problems.append(
