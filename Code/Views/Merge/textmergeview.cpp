@@ -4,14 +4,19 @@
 #include "mergesaveapproval.h"
 
 #include <QAction>
+#include <QCheckBox>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QFileDialog>
 #include <QFontDatabase>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QPlainTextEdit>
+#include <QPushButton>
 #include <QScrollBar>
 #include <QScopedValueRollback>
 #include <QSignalBlocker>
@@ -131,8 +136,6 @@ TextMergeView::TextMergeView(TextMergeSession *session, QWidget *parent)
     m_save = editBar->addAction(tr("Save merge output")); m_save->setObjectName(QStringLiteral("mergeSave"));
     m_save->setShortcutContext(Qt::WidgetWithChildrenShortcut);
     m_save->setAutoRepeat(false);
-    connect(session, &TextMergeSession::localShortcutsChanged, this, &TextMergeView::setUseLocalShortcuts);
-    setUseLocalShortcuts(session->usesLocalShortcuts());
     addAction(m_save);
     auto *saveAs = editBar->addAction(tr("Save as…"));
     saveAs->setObjectName(QStringLiteral("mergeSaveAs"));
@@ -141,6 +144,23 @@ TextMergeView::TextMergeView(TextMergeSession *session, QWidget *parent)
     auto *showBase = editBar->addAction(tr("Show base"));
     showBase->setCheckable(true); showBase->setChecked(true);
     showBase->setObjectName(QStringLiteral("mergeShowBase"));
+    editBar->addSeparator();
+    const auto searchAction = [&](const QString &label, const QString &name) {
+        auto *item = editBar->addAction(label);
+        item->setObjectName(name);
+        item->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+        item->setAutoRepeat(false);
+        addAction(item);
+        return item;
+    };
+    m_find = searchAction(tr("Find…"), QStringLiteral("mergeFind"));
+    m_findNext = searchAction(tr("Find next"), QStringLiteral("mergeFindNext"));
+    m_findPrevious = searchAction(tr("Find previous"), QStringLiteral("mergeFindPrevious"));
+    connect(m_find, &QAction::triggered, this, &TextMergeView::promptFind);
+    connect(m_findNext, &QAction::triggered, this, [this] { repeatFind(false); });
+    connect(m_findPrevious, &QAction::triggered, this, [this] { repeatFind(true); });
+    connect(session, &TextMergeSession::localShortcutsChanged, this, &TextMergeView::setUseLocalShortcuts);
+    setUseLocalShortcuts(session->usesLocalShortcuts());
     auto *main = new QSplitter(Qt::Horizontal, this);
     layout->addWidget(main, 1);
     m_conflicts = new QListWidget(main);
@@ -179,10 +199,24 @@ TextMergeView::TextMergeView(TextMergeSession *session, QWidget *parent)
     m_baseContainer = pane(tr("BASE · read only"), session->basePath(), QStringLiteral("mergeBasePane"), false, &m_base);
     pane(tr("RIGHT · read only"), session->rightPath(), QStringLiteral("mergeRightPane"), false, &m_right);
     pane(tr("MERGED OUTPUT · editable"), session->outputPath(), QStringLiteral("mergeOutputPane"), true, &m_output);
+    // The result is the initial target if no pane has been chosen yet.
+    // Subsequent real focus/clicks keep the last visible pane across Ribbon
+    // or toolbar actions. Peer navigation never changes the active target.
+    m_findPane = m_output;
+    for (auto *editor : {m_left, m_base, m_right, m_output}) {
+        editor->installEventFilter(this);
+        editor->viewport()->installEventFilter(this);
+    }
     m_output->setUndoRedoEnabled(false);
     main->setStretchFactor(0, 0); main->setStretchFactor(1, 1);
     main->setSizes({190, 1000});
-    connect(showBase, &QAction::toggled, m_baseContainer, &QWidget::setVisible);
+    connect(showBase, &QAction::toggled, this, [this](bool show) {
+        const bool wasTarget = m_findPane == m_base;
+        m_baseContainer->setVisible(show);
+        // Do not redirect the last Base search to another pane merely
+        // because Qt moved keyboard focus while hiding it.
+        if (!show && wasTarget) m_findPane = nullptr;
+    });
     m_status = new QLabel(this);
     m_status->setWordWrap(true); m_status->setTextFormat(Qt::PlainText);
     m_status->setObjectName(QStringLiteral("mergeStatus"));
@@ -236,7 +270,194 @@ TextMergeView::TextMergeView(TextMergeSession *session, QWidget *parent)
 void TextMergeView::setUseLocalShortcuts(bool enabled)
 {
     m_save->setShortcut(enabled ? QKeySequence(QKeySequence::Save) : QKeySequence());
+    m_find->setShortcut(enabled ? QKeySequence(QKeySequence::Find) : QKeySequence());
+    m_findNext->setShortcut(enabled ? QKeySequence(Qt::Key_F3) : QKeySequence());
+    m_findPrevious->setShortcut(enabled ? QKeySequence(Qt::SHIFT | Qt::Key_F3) : QKeySequence());
+    updateFindActions();
 }
+void TextMergeView::updateFindActions()
+{
+    const bool open = m_session && m_session->state() == CompareSession::State::Open;
+    m_find->setEnabled(open);
+    m_findNext->setEnabled(open && hasSearchText());
+    m_findPrevious->setEnabled(open && hasSearchText());
+}
+
+bool TextMergeView::eventFilter(QObject *watched, QEvent *event)
+{
+    const bool focusOrClick = event->type() == QEvent::FocusIn || event->type() == QEvent::MouseButtonPress;
+    bool deliberateKey = event->type() == QEvent::KeyPress;
+    if (event->type() == QEvent::ShortcutOverride) {
+        const auto *key = static_cast<QKeyEvent *>(event);
+        deliberateKey = key->matches(QKeySequence::Find)
+            || (key->key() == Qt::Key_F3 && (key->modifiers() == Qt::NoModifier || key->modifiers() == Qt::ShiftModifier));
+    }
+    if (focusOrClick || deliberateKey) {
+        for (auto *pane : {m_left, m_base, m_right, m_output}) {
+            if (pane && pane->isVisible() && (watched == pane || watched == pane->viewport())
+                && (focusOrClick || pane->hasFocus())) m_findPane = pane;
+        }
+    }
+    return QWidget::eventFilter(watched, event);
+}
+
+QPlainTextEdit *TextMergeView::activeFindPane() const
+{
+    return m_session && m_session->state() == CompareSession::State::Open && m_findPane
+        && m_findPane->isVisible() && !m_refreshing ? m_findPane : nullptr;
+}
+
+QString TextMergeView::findPaneName(QPlainTextEdit *pane) const
+{
+    return pane == m_left ? tr("left") : pane == m_right ? tr("right")
+        : pane == m_base ? tr("base") : tr("output");
+}
+
+void TextMergeView::promptFind()
+{
+    QPointer<QPlainTextEdit> pane(activeFindPane());
+    if (!pane) {
+        if (m_session && m_session->state() == CompareSession::State::Open)
+            m_session->setStatusText(tr("Choose a visible merge pane before finding text."));
+        return;
+    }
+    const QPointer<TextMergeView> owner(this);
+    // Heap ownership also makes it safe if the original session/view closes
+    // during the native modal loop. Never apply its query to another pane.
+    QPointer<QDialog> dialog(new QDialog(this));
+    dialog->setObjectName(QStringLiteral("textFindDialog"));
+    dialog->setWindowTitle(tr("Find in %1 merge pane").arg(findPaneName(pane.data())));
+    auto *layout = new QVBoxLayout(dialog.data());
+    auto *label = new QLabel(tr("Find in %1 merge pane:").arg(findPaneName(pane.data())), dialog.data());
+    auto *input = new QLineEdit(dialog.data());
+    input->setObjectName(QStringLiteral("findTextInput"));
+    input->setText(m_searchText);
+    label->setBuddy(input);
+    layout->addWidget(label);
+    layout->addWidget(input);
+    auto *matchCase = new QCheckBox(tr("Match case"), dialog.data());
+    matchCase->setObjectName(QStringLiteral("findMatchCase"));
+    matchCase->setChecked(m_searchCaseSensitive);
+    layout->addWidget(matchCase);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dialog.data());
+    buttons->button(QDialogButtonBox::Ok)->setDefault(true);
+    layout->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, dialog.data(), &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, dialog.data(), &QDialog::reject);
+    input->setFocus(Qt::OtherFocusReason);
+    input->selectAll();
+    const int result = dialog->exec();
+    if (!dialog) return;
+    const QString text = input->text();
+    const bool caseSensitive = matchCase->isChecked();
+    delete dialog.data();
+    if (!owner || result != QDialog::Accepted || text.isEmpty() || !pane
+        || owner->activeFindPane() != pane.data()) return;
+    const bool first = !owner->hasSearchText();
+    // An explicit nonempty query is remembered even on a miss. Cancel and
+    // an accepted empty input leave both the previous query and mode alone.
+    owner->m_searchText = text;
+    owner->m_searchCaseSensitive = caseSensitive;
+    owner->updateFindActions();
+    if (first) emit owner->searchAvailabilityChanged();
+    if (owner && pane && owner->activeFindPane() == pane.data())
+        owner->findInPane(pane.data(), text, false, caseSensitive);
+}
+
+void TextMergeView::repeatFind(bool backward)
+{
+    if (!hasSearchText()) return;
+    auto *pane = activeFindPane();
+    if (!pane) {
+        if (m_session && m_session->state() == CompareSession::State::Open)
+            m_session->setStatusText(tr("Choose a visible merge pane before finding text."));
+        return;
+    }
+    findInPane(pane, m_searchText, backward, m_searchCaseSensitive);
+}
+
+bool TextMergeView::findInPane(QPlainTextEdit *pane, const QString &text, bool backward, bool caseSensitive)
+{
+    if (pane != activeFindPane() || !pane || text.isEmpty()) return false;
+    const auto &source = pane == m_left ? m_session->leftDocument()
+        : pane == m_right ? m_session->rightDocument()
+        : pane == m_base ? m_session->baseDocument() : m_session->outputDocument();
+    // The session owns the real text/EOL representation. Verify the exact
+    // UTF-16 editor mapping rather than searching the display or Qt's
+    // whitespace-folding QTextDocument::find.
+    const QString raw = source.normalizedText();
+    if (pane->document()->characterCount() - 1 != raw.size() || mergeEditorText(pane) != raw) {
+        m_session->setStatusText(tr("The %1 merge pane is not ready for an exact text search.").arg(findPaneName(pane)));
+        return false;
+    }
+    if (text.contains(QLatin1Char('\n')) || text.contains(QLatin1Char('\r'))
+        || text.contains(QChar::ParagraphSeparator)) {
+        m_session->setStatusText(tr("Enter a single-line literal search in the %1 merge pane.").arg(findPaneName(pane)));
+        return false;
+    }
+    const auto cursor = pane->textCursor();
+    const auto sensitivity = caseSensitive ? Qt::CaseSensitive : Qt::CaseInsensitive;
+    const int length = text.size();
+    const int origin = backward ? cursor.selectionStart() : cursor.selectionEnd();
+    const auto before = [&](int end) {
+        return end < length ? -1 : raw.lastIndexOf(text, end - length, sensitivity);
+    };
+    int found = backward ? before(origin) : raw.indexOf(text, origin, sensitivity);
+    const bool wrapped = found < 0;
+    if (wrapped) found = backward ? before(raw.size()) : raw.indexOf(text, 0, sensitivity);
+    if (found < 0) {
+        m_session->setStatusText(tr("Text not found in the %1 merge pane: %2").arg(findPaneName(pane), text));
+        return false;
+    }
+    const int end = found + length;
+    QTextCursor match(pane->document());
+    match.setPosition(found);
+    match.setPosition(end, QTextCursor::KeepAnchor);
+    if (pane == m_output) {
+        // The ordinary caret lookup deliberately retains a co-positioned
+        // zero-width conflict. A text search has an actual nonempty range:
+        // only one positive range containing the complete match may own it.
+        // Cross-range or unmapped hits clear the active decision instead.
+        int target = -1;
+        const auto &ranges = m_session->outputRanges();
+        for (int i = 0; i < ranges.size(); ++i) {
+            const auto &range = ranges[i];
+            if (range.length <= 0 || range.start >= end || range.start + range.length <= found) continue;
+            if (target >= 0 || range.start > found || range.start + range.length < end) {
+                target = -1;
+                break;
+            }
+            target = i;
+        }
+        const bool moved = target != m_session->currentBlock();
+        {
+            const QScopedValueRollback<bool> refreshing(m_refreshing, true);
+            pane->setTextCursor(match);
+            if (moved) {
+                if (target >= 0) m_session->selectBlock(target);
+                else m_session->clearBlockSelection();
+            }
+        }
+        refresh();
+        if (moved) highlight(true, pane);
+    } else {
+        // Select the exact original-row owner explicitly even if Qt did not
+        // emit cursorPositionChanged for an already-selected match.
+        {
+            const QScopedValueRollback<bool> refreshing(m_refreshing, true);
+            pane->setTextCursor(match);
+        }
+        selectSourcePosition(pane);
+    }
+    pane->ensureCursorVisible();
+    pane->setFocus();
+    m_session->setStatusText(wrapped
+        ? tr("Search wrapped to the %1 of the %2 merge pane.")
+              .arg(backward ? tr("end") : tr("start"), findPaneName(pane))
+        : tr("Found text in the %1 merge pane.").arg(findPaneName(pane)));
+    return true;
+}
+
 void TextMergeView::refresh()
 {
     if (!m_session || m_refreshing) return;
@@ -290,6 +511,7 @@ void TextMergeView::refresh()
     m_reopen->setEnabled(conflict && ranges[current].resolution != Merge::Resolution::Unresolved);
     m_undo->setEnabled(m_session->canUndo()); m_redo->setEnabled(m_session->canRedo());
     m_save->setEnabled(m_session->canSave());
+    updateFindActions();
     m_output->setReadOnly(!open);
     highlight(false);
     m_refreshing = false;

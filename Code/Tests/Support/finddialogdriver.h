@@ -26,6 +26,7 @@ struct FindDialogResult {
     bool inputModalActive = false;
     QString focusDiagnostic;
     QString initialText;
+    QString dialogTitle;
     QString diagnostic;
     bool ok(bool expectAccepted) const
     {
@@ -103,6 +104,7 @@ FindDialogResult answerFindDialog(const QString &text, bool accept, Trigger trig
                     return;
             }
             prepared = true;
+            result.dialogTitle = modal->windowTitle();
             result.initialText = textValue();
             result.matchCaseAvailable = matchCase && matchCase->isVisible() && matchCase->isEnabled();
             result.initialMatchCase = matchCase && matchCase->isChecked();

@@ -46,6 +46,7 @@ public:
     // actions remain usable; standalone views keep local bindings by default.
     void setUseLocalShortcuts(bool enabled);
     bool usesLocalShortcuts() const { return m_useLocalShortcuts; }
+    bool hasSearchText() const;
 
     bool setOutputPath(const QString &path, bool overwrite = false, QString *error = nullptr,
                        const Merge::OutputFile *approval = nullptr);
@@ -59,6 +60,9 @@ public:
     void selectOutputPosition(int position);
 
 public slots:
+    void findText();
+    void findNext();
+    void findPrevious();
     void previousConflict();
     void nextConflict();
     void undo();
@@ -69,6 +73,7 @@ signals:
     void currentBlockChanged(int block);
     void outputPathChanged();
     void localShortcutsChanged(bool enabled);
+    void searchAvailabilityChanged();
 
 protected:
     QWidget *createView(QWidget *parent) override;

@@ -172,10 +172,11 @@ void MainWindow::updateCommandState()
         registry.setEnabled(QString::fromLatin1(id), navigable, tr("Open a supported comparison first."));
     registry.setEnabled(QStringLiteral("nav.gotoline"), text || (table && table->canGoToRecord()));
     const bool tableFind = table && table->canFindCells();
-    registry.setEnabled(QStringLiteral("edit.find"), text || tableFind);
+    const bool mergeFind = ready && merge;
+    registry.setEnabled(QStringLiteral("edit.find"), text || tableFind || mergeFind);
     for (const auto &id : {"edit.findnext", "edit.findprevious"})
         registry.setEnabled(QString::fromLatin1(id), ready && ((text && text->hasSearchText())
-                            || (tableFind && table->hasSearchText())),
+                            || (tableFind && table->hasSearchText()) || (mergeFind && merge->hasSearchText())),
                             tr("Find text in the current comparison first."));
     registry.setEnabled(QStringLiteral("file.editable"), text && !text->isSideReadOnly(false));
     registry.setEnabled(QStringLiteral("edit.undo"), (text && text->canUndo()) || (merge && merge->canUndo()));
@@ -402,12 +403,13 @@ void MainWindow::registerCommands()
              else if (auto *merge = qobject_cast<TextMergeSession *>(m_sessions->currentSession())) merge->redo(); }});
 
     add({"edit.find", "TXT-028", "文本比对", tr("Find"),
-         tr("Find text in the active text pane or visible cells of the active table pane."), icon("ribbon_search.svg"),
+         tr("Find text in the active text or merge pane, or visible cells of the active table pane."), icon("ribbon_search.svg"),
          QKeySequence::Find,
          [this]() {
              auto *session = m_sessions->currentSession();
              if (auto *text = qobject_cast<TextCompareSession *>(session)) text->findText();
              else if (auto *table = qobject_cast<TableCompareSession *>(session)) table->findText();
+             else if (auto *merge = qobject_cast<TextMergeSession *>(session)) merge->findText();
          }});
 
     add({"edit.findnext", "TXT-028", "文本比对", tr("Find Next"),
@@ -417,6 +419,7 @@ void MainWindow::registerCommands()
              auto *session = m_sessions->currentSession();
              if (auto *text = qobject_cast<TextCompareSession *>(session)) text->findNext();
              else if (auto *table = qobject_cast<TableCompareSession *>(session)) table->findNext();
+             else if (auto *merge = qobject_cast<TextMergeSession *>(session)) merge->findNext();
          }});
 
     add({"edit.findprevious", "TXT-028", "文本比对", tr("Find Previous"),
@@ -426,6 +429,7 @@ void MainWindow::registerCommands()
              auto *session = m_sessions->currentSession();
              if (auto *text = qobject_cast<TextCompareSession *>(session)) text->findPrevious();
              else if (auto *table = qobject_cast<TableCompareSession *>(session)) table->findPrevious();
+             else if (auto *merge = qobject_cast<TextMergeSession *>(session)) merge->findPrevious();
          }});
 
     // --- View --------------------------------------------------------------
@@ -790,6 +794,7 @@ CompareSession *MainWindow::openDocument(const SessionDocument &document, const 
         merge->setUseLocalShortcuts(false);
         connect(merge, &TextMergeSession::mergeChanged, this, &MainWindow::updateCommandState);
         connect(merge, &TextMergeSession::currentBlockChanged, this, &MainWindow::updateCommandState);
+        connect(merge, &TextMergeSession::searchAvailabilityChanged, this, &MainWindow::updateCommandState);
     }
     for (auto it = document.settings.cbegin(); it != document.settings.cend(); ++it)
         session->sessionSettings()->setValue(it.key(), it.value());

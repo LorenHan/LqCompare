@@ -12,7 +12,18 @@ class TextMergeView : public QWidget {
     Q_OBJECT
 public:
     explicit TextMergeView(TextMergeSession *session, QWidget *parent = nullptr);
+    bool hasSearchText() const { return !m_searchText.isEmpty(); }
+    void promptFind();
+    void repeatFind(bool backward);
+signals:
+    void searchAvailabilityChanged();
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override;
 private:
+    void updateFindActions();
+    QPlainTextEdit *activeFindPane() const;
+    QString findPaneName(QPlainTextEdit *pane) const;
+    bool findInPane(QPlainTextEdit *pane, const QString &text, bool backward, bool caseSensitive);
     void setUseLocalShortcuts(bool enabled);
     void refresh();
     void highlight(bool navigate, QPlainTextEdit *origin = nullptr);
@@ -27,6 +38,10 @@ private:
     QAction *m_acceptLeft = nullptr, *m_acceptRight = nullptr, *m_acceptBase = nullptr;
     QAction *m_leftRight = nullptr, *m_rightLeft = nullptr, *m_resolve = nullptr, *m_reopen = nullptr;
     QAction *m_undo = nullptr, *m_redo = nullptr, *m_save = nullptr;
+    QAction *m_find = nullptr, *m_findNext = nullptr, *m_findPrevious = nullptr;
+    QPlainTextEdit *m_findPane = nullptr;
+    QString m_searchText;
+    bool m_searchCaseSensitive = false;
     int m_outputRevision = -1;
     bool m_refreshing = false;
 };

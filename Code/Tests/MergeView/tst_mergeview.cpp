@@ -6,7 +6,9 @@
 #include <QLineEdit>
 #include <QFile>
 #include "../Support/savefilepickerdriver.h"
+#include "../Support/finddialogdriver.h"
 #include <QPlainTextEdit>
+#include <QScrollBar>
 #include <QTemporaryDir>
 #include <QTextBlock>
 #include <QToolBar>
@@ -101,6 +103,8 @@ private slots:
     void typingIntoEmptyConflictKeepsSelection();
     void pasteIntoZeroWidthConflictPreservesItsOwnership();
     void typingKeepsNonbreakingSpaceInMergeOutput();
+    void activePaneFindPreservesMergeDecisions_data();
+    void activePaneFindPreservesMergeDecisions();
     void localShortcutsCanBeDelegated();
     void standaloneShortcutsExecuteOnce();
     void globalShortcutsExecuteOnce_data();
@@ -952,6 +956,263 @@ void MergeViewTests::typingKeepsNonbreakingSpaceInMergeOutput()
     QFile written(f.output);
     QVERIFY(written.open(QIODevice::ReadOnly));
     QCOMPARE(written.readAll(), original.toUtf8() + QByteArray("tail"));
+}
+
+void MergeViewTests::activePaneFindPreservesMergeDecisions_data()
+{
+    QTest::addColumn<int>("mode");
+    QTest::newRow("left-case-repeat-wrap") << 0;
+    QTest::newRow("base-case-repeat-wrap") << 1;
+    QTest::newRow("right-case-repeat-wrap") << 2;
+    QTest::newRow("output-case-repeat-wrap") << 3;
+    QTest::newRow("cancel-empty-miss-preserve-all-cursors") << 4;
+    QTest::newRow("raw-nbsp-line-separator-and-emoji") << 5;
+    QTest::newRow("found-source-real-second-conflict-decision") << 6;
+    QTest::newRow("output-real-hit-not-adjacent-zero-width-conflict") << 7;
+    QTest::newRow("hidden-base-repeat-visible-right") << 8;
+    QTest::newRow("existing-native-source-navigation-control") << 9;
+}
+
+void MergeViewTests::activePaneFindPreservesMergeDecisions()
+{
+    QFETCH(int, mode);
+    QByteArray base("B Needle first\nsame needle lower\nB Needle second\nstable tail\n"),
+        left("L Needle first\nsame needle lower\nL Needle second\nstable tail\n"),
+        right("R Needle first\nsame needle lower\nR Needle second\nstable tail\n");
+    if (mode == 5) {
+        const auto anchor = QStringLiteral("equal a\u00a0b · sep\u2028end \U0001f600\n").toUtf8();
+        base = QByteArray("B a b\n") + anchor + "B second\nstable tail\n";
+        left = QByteArray("L a b\n") + anchor + "L second\nstable tail\n";
+        right = QByteArray("R a b\n") + anchor + "R second\nstable tail\n";
+    } else if (mode == 7) {
+        base = "tail\n";
+        left = "left insertion\ntail\n";
+        right = "right insertion\ntail\n";
+    }
+    const QByteArray oldOutput("existing destination untouched\n");
+    Fixture f;
+    QVERIFY(f.write(base, left, right));
+    QVERIFY(writeFile(f.output, oldOutput));
+    TextMergeSession s(f.base, f.left, f.right, f.output);
+    QVERIFY(s.open());
+    const auto ids = conflicts(s);
+    QCOMPARE(ids.size(), mode == 7 ? 1 : 2);
+    QScopedPointer<QWidget> view(s.createWidget());
+    QVERIFY(view);
+    view->resize(1700, 700);
+    view->show();
+    view->activateWindow();
+    QVERIFY(QTest::qWaitForWindowActive(view.data()));
+    const QStringList names{QStringLiteral("mergeLeftPane"), QStringLiteral("mergeBasePane"),
+        QStringLiteral("mergeRightPane"), QStringLiteral("mergeOutputPane")};
+    const QStringList labels{QStringLiteral("left"), QStringLiteral("base"), QStringLiteral("right"), QStringLiteral("output")};
+    QList<QPlainTextEdit *> panes;
+    for (const auto &name : names) {
+        auto *pane = view->findChild<QPlainTextEdit *>(name);
+        QVERIFY(pane && pane->isVisible());
+        panes.append(pane);
+    }
+    auto *choice = view->findChild<QAction *>(QStringLiteral("mergeAcceptLeft"));
+    auto *bar = view->findChild<QToolBar *>(QStringLiteral("mergeActions"));
+    auto *list = view->findChild<QListWidget *>(QStringLiteral("mergeConflictList"));
+    QVERIFY(choice && bar && list);
+    QVERIFY(panes[0]->isReadOnly() && panes[1]->isReadOnly() && panes[2]->isReadOnly() && !panes[3]->isReadOnly());
+    const int paneNumber = mode <= 3 ? mode : mode == 7 ? 3 : mode == 8 ? 1 : 0;
+    auto *active = panes[paneNumber];
+    QVERIFY(clickMergeSourceLine(active, 0, 0));
+    QTRY_VERIFY(active->hasFocus());
+    QCoreApplication::processEvents();
+    const auto outputBefore = s.outputText();
+    const auto revision = s.dirtyRevision();
+    const auto undoBefore = s.canUndo(), redoBefore = s.canRedo(), dirtyBefore = s.isDirty();
+    const int unresolvedBefore = s.unresolvedCount();
+    auto ranges = [&] {
+        QVector<qint64> result;
+        for (const auto &range : s.outputRanges())
+            result << range.start << range.length << int(range.resolution) << int(range.manuallyEdited) << int(range.manualGroup);
+        return result;
+    };
+    const auto rangesBefore = ranges();
+    const QString clipboardBefore = QStringLiteral("merge Find clipboard sentinel");
+    QApplication::clipboard()->setText(clipboardBefore);
+    QSignalSpy changes(&s, &TextMergeSession::mergeChanged);
+    auto unchanged = [&] {
+        return s.outputText() == outputBefore && s.dirtyRevision() == revision && s.isDirty() == dirtyBefore
+            && s.canUndo() == undoBefore && s.canRedo() == redoBefore
+            && s.unresolvedCount() == unresolvedBefore && ranges() == rangesBefore && changes.isEmpty()
+            && readFile(f.base) == base && readFile(f.left) == left && readFile(f.right) == right
+            && readFile(f.output) == oldOutput && QApplication::clipboard()->text() == clipboardBefore;
+    };
+    auto cursorState = [&] {
+        QVector<int> result;
+        for (auto *pane : panes) {
+            const auto cursor = pane->textCursor();
+            result << cursor.position() << cursor.anchor() << pane->horizontalScrollBar()->value()
+                   << pane->verticalScrollBar()->value();
+        }
+        result << s.currentBlock() << list->currentRow();
+        return result;
+    };
+    auto hit = [&](QPlainTextEdit *pane, int line, const QString &needle) {
+        const auto block = pane->document()->findBlockByNumber(line);
+        const auto cursor = pane->textCursor();
+        const auto raw = pane->document()->toRawText();
+        const int col = block.text().indexOf(needle, 0, Qt::CaseSensitive);
+        return block.isValid() && col >= 0 && cursor.hasSelection()
+            && cursor.selectionStart() == block.position() + col
+            && cursor.selectionEnd() == cursor.selectionStart() + needle.size()
+            && raw.mid(cursor.selectionStart(), needle.size()) == needle;
+    };
+    auto find = [&](const QString &needle, bool matchCase, bool accept = true) {
+        auto result = TestSupport::answerFindDialog(needle, accept, [&] {
+            QTest::keySequence(active, QKeySequence::Find);
+        }, false, matchCase, true);
+        TestSupport::settleFindDialogOwner(view.data());
+        return result;
+    };
+    auto ready = [&] {
+        return QTest::qWaitForWindowActive(view.data()) && active->hasFocus();
+    };
+    if (mode == 9) {
+        // A genuine old workflow remains able to locate the second conflict.
+        QVERIFY(clickMergeSourceLine(active, 2, 0));
+        QCOMPARE(s.currentBlock(), ids[1]);
+        QCOMPARE(list->currentRow(), 1);
+        QVERIFY(choice->isEnabled());
+        QVERIFY(unchanged());
+        return;
+    }
+    const QString firstQuery = mode == 5 ? QStringLiteral("a\u00a0b")
+        : mode == 6 ? QStringLiteral("L Needle second")
+        : mode == 7 ? QStringLiteral("tail") : QStringLiteral("Needle");
+    const auto first = find(firstQuery, true);
+    QVERIFY2(first.ok(true), qPrintable(first.diagnostic + first.focusDiagnostic));
+    QVERIFY(first.matchCaseAvailable && !first.initialMatchCase && first.inputFocused);
+    QVERIFY(first.initialText.isEmpty());
+    QVERIFY2(first.dialogTitle.contains(labels[paneNumber], Qt::CaseInsensitive), qPrintable(first.dialogTitle));
+    QVERIFY(QTest::qWaitForWindowActive(view.data()));
+    QTRY_VERIFY(active->hasFocus());
+    if (mode == 7) {
+        QCOMPARE(s.outputRanges()[ids[0]].length, 0);
+        QVERIFY(hit(active, 0, firstQuery));
+        // At the same offset as a zero-width unresolved insertion conflict,
+        // the real tail text belongs to a different positive-length range.
+        int actual = -1;
+        for (int i = 0; i < s.outputRanges().size(); ++i) {
+            const auto &range = s.outputRanges()[i];
+            if (range.length > 0 && range.start <= active->textCursor().selectionStart()
+                && range.start + range.length >= active->textCursor().selectionEnd()) {
+                QVERIFY(actual < 0);
+                actual = i;
+            }
+        }
+        QVERIFY(actual >= 0 && actual != ids[0]);
+        QCOMPARE(s.mergeResult().blocks[actual].kind, Merge::Kind::Unchanged);
+        QCOMPARE(s.currentBlock(), actual);
+        QVERIFY(!choice->isEnabled() && list->currentRow() == -1);
+        QVERIFY(unchanged());
+        return;
+    }
+    if (mode == 5) {
+        QVERIFY(hit(active, 1, firstQuery)); // ordinary ASCII space on line 1 is not NBSP.
+        QVERIFY(!choice->isEnabled());
+        QVERIFY(unchanged());
+        for (const auto &rawNeedle : {QStringLiteral("sep\u2028end"), QStringLiteral("\U0001f600")}) {
+            QVERIFY(ready());
+            const auto answer = find(rawNeedle, true);
+            QVERIFY2(answer.ok(true), qPrintable(answer.diagnostic));
+            QVERIFY(QTest::qWaitForWindowActive(view.data()));
+            QTRY_VERIFY(active->hasFocus());
+            QVERIFY(hit(active, 1, rawNeedle));
+            QVERIFY(!choice->isEnabled() && unchanged());
+        }
+        return;
+    }
+    if (mode == 6) {
+        QVERIFY(hit(active, 2, firstQuery));
+        QCOMPARE(s.currentBlock(), ids[1]);
+        QCOMPARE(list->currentRow(), 1);
+        QVERIFY(choice->isEnabled() && unchanged());
+        auto *button = bar->widgetForAction(choice);
+        QVERIFY(button && button->isVisible() && button->isEnabled());
+        QTest::mouseClick(button, Qt::LeftButton);
+        QCOMPARE(s.outputText(), QStringLiteral("B Needle first\nsame needle lower\nL Needle second\nstable tail\n"));
+        QCOMPARE(s.outputRanges()[ids[0]].resolution, Resolution::Unresolved);
+        QCOMPARE(s.outputRanges()[ids[1]].resolution, Resolution::Left);
+        QCOMPARE(s.unresolvedCount(), 1);
+        QCOMPARE(readFile(f.base), base);
+        QCOMPARE(readFile(f.left), left);
+        QCOMPARE(readFile(f.right), right);
+        QCOMPARE(readFile(f.output), oldOutput);
+        verifyRanges(s);
+        return;
+    }
+    QVERIFY(hit(active, 0, firstQuery));
+    QCOMPARE(s.currentBlock(), ids[0]);
+    QVERIFY(unchanged());
+    if (mode == 8) {
+        auto *showBase = view->findChild<QAction *>(QStringLiteral("mergeShowBase"));
+        QVERIFY(showBase && showBase->isChecked());
+        QWidget *toggle = nullptr;
+        for (auto *toolbar : view->findChildren<QToolBar *>()) {
+            if (auto *candidate = toolbar->widgetForAction(showBase)) { toggle = candidate; break; }
+        }
+        QVERIFY(toggle && toggle->isVisible() && toggle->isEnabled());
+        QTest::mouseClick(toggle, Qt::LeftButton);
+        QVERIFY(!panes[1]->isVisible());
+        active = panes[2];
+        QVERIFY(clickMergeSourceLine(active, 0, 0));
+        QTRY_VERIFY(active->hasFocus());
+        QTest::keyClick(active, Qt::Key_F3);
+        QTRY_VERIFY(hit(active, 0, firstQuery));
+        const auto answer = find(QStringLiteral("Needle"), true, false);
+        QVERIFY2(answer.ok(false), qPrintable(answer.diagnostic));
+        QVERIFY(answer.dialogTitle.contains(QStringLiteral("right"), Qt::CaseInsensitive));
+        QVERIFY(unchanged());
+        return;
+    }
+    if (mode == 4) {
+        const auto stable = cursorState();
+        const auto cancelled = find(QStringLiteral("replacement query"), false, false);
+        QVERIFY2(cancelled.ok(false), qPrintable(cancelled.diagnostic));
+        QVERIFY(cancelled.initialMatchCase);
+        QVERIFY(QTest::qWaitForWindowActive(view.data()));
+        QTRY_VERIFY(active->hasFocus());
+        QVERIFY(cursorState() == stable && unchanged());
+        const auto empty = find(QString(), false, true);
+        QVERIFY2(empty.ok(true), qPrintable(empty.diagnostic));
+        QVERIFY(empty.initialMatchCase);
+        QCOMPARE(empty.initialText, firstQuery);
+        QVERIFY(QTest::qWaitForWindowActive(view.data()));
+        QTRY_VERIFY(active->hasFocus());
+        QVERIFY(cursorState() == stable && unchanged());
+        QTest::keyClick(active, Qt::Key_F3);
+        QTRY_VERIFY(hit(active, 2, firstQuery));
+        const auto atSecond = cursorState();
+        const auto miss = find(QStringLiteral("absent literal token"), true);
+        QVERIFY2(miss.ok(true), qPrintable(miss.diagnostic));
+        QVERIFY(QTest::qWaitForWindowActive(view.data()));
+        QTRY_VERIFY(active->hasFocus());
+        QVERIFY(cursorState() == atSecond && unchanged());
+        QVERIFY(s.statusText().contains(QStringLiteral("not found"), Qt::CaseInsensitive));
+        QTest::keyClick(active, Qt::Key_F3);
+        QVERIFY(cursorState() == atSecond && unchanged());
+        return;
+    }
+    QTest::keyClick(active, Qt::Key_F3);
+    QTRY_VERIFY(hit(active, 2, firstQuery)); // case-sensitive repeat skips lowercase equal row
+    QCOMPARE(s.currentBlock(), ids[1]);
+    QCOMPARE(list->currentRow(), 1);
+    QVERIFY(unchanged());
+    QTest::keyClick(active, Qt::Key_F3);
+    QTRY_VERIFY(hit(active, 0, firstQuery));
+    QVERIFY(s.statusText().contains(QStringLiteral("wrapped"), Qt::CaseInsensitive));
+    QCOMPARE(s.currentBlock(), ids[0]);
+    QTest::keyClick(active, Qt::Key_F3, Qt::ShiftModifier);
+    QTRY_VERIFY(hit(active, 2, firstQuery));
+    QVERIFY(s.statusText().contains(QStringLiteral("wrapped"), Qt::CaseInsensitive));
+    QCOMPARE(s.currentBlock(), ids[1]);
+    QVERIFY(unchanged());
 }
 
 void MergeViewTests::localShortcutsCanBeDelegated()

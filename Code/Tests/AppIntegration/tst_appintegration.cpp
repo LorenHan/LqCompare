@@ -3085,6 +3085,167 @@ private slots:
         QCOMPARE(readFile(rightPath), rightBytes);
     }
 
+    void mergeFindRegistryTracksPaneAndSession_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::newRow("left-registry-and-native-repeat") << 0;
+        QTest::newRow("output-registry-and-native-repeat") << 1;
+        QTest::newRow("existing-text-find-registry-control") << 2;
+    }
+
+    void mergeFindRegistryTracksPaneAndSession()
+    {
+        QFETCH(int, mode);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QByteArray baseBytes("B Needle first\nsame anchor\nB Needle second\n"),
+            leftBytes("L Needle first\nsame anchor\nL Needle second\n"),
+            rightBytes("R Needle first\nsame anchor\nR Needle second\n"),
+            oldOutput("confirmed existing output\n");
+        Cli::Request request;
+        request.sessionType = QStringLiteral("text-merge");
+        request.base = directory.filePath("base.txt");
+        request.left = directory.filePath("left.txt");
+        request.right = directory.filePath("right.txt");
+        request.output = directory.filePath("output.txt");
+        writeFile(request.base, baseBytes);
+        writeFile(request.left, leftBytes);
+        writeFile(request.right, rightBytes);
+        writeFile(request.output, oldOutput);
+        MainWindow window;
+        window.resize(1700, 850);
+        window.show();
+        window.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&window));
+        auto *area = sessions(window);
+        QVERIFY(area);
+        auto &registry = CommandRegistry::instance();
+        auto bound = [&](const QString &id) -> QAction * {
+            for (auto *candidate : window.findChildren<QAction *>())
+                if (candidate->property("commandId").toString() == id
+                    && candidate->objectName() == QStringLiteral("cmd_") + id) return candidate;
+            return nullptr;
+        };
+        auto *findAction = bound(QStringLiteral("edit.find"));
+        auto *next = bound(QStringLiteral("edit.findnext"));
+        auto *previous = bound(QStringLiteral("edit.findprevious"));
+        QVERIFY(findAction && next && previous);
+        if (mode == 2) {
+            auto *text = qobject_cast<TextCompareSession *>(window.openComparison("text", request.left, request.right));
+            QVERIFY(text && text->widget());
+            auto *pane = text->widget()->findChild<TextPane *>("leftTextPane");
+            QVERIFY(pane && text->goToLine(1, true));
+            QTRY_VERIFY(pane->hasFocus());
+            QVERIFY(registry.find("edit.find") && registry.find("edit.find")->enabled && findAction->isEnabled());
+            const auto search = TestSupport::answerFindDialog(QStringLiteral("Needle"), true, [&] {
+                QTest::keySequence(pane, QKeySequence::Find);
+            }, false, true, true);
+            QVERIFY2(search.ok(true), qPrintable(search.diagnostic));
+            TestSupport::settleFindDialogOwner(&window);
+            QVERIFY(QTest::qWaitForWindowActive(&window));
+            QTRY_VERIFY(pane->hasFocus());
+            QVERIFY(next->isEnabled() && previous->isEnabled());
+            QTest::keyClick(pane, Qt::Key_F3);
+            QTRY_COMPARE(pane->lineNumbers().value(pane->textCursor().blockNumber(), -1), 2);
+            QVERIFY(!text->isDirty());
+            QCOMPARE(readFile(request.left), leftBytes);
+            QCOMPARE(readFile(request.right), rightBytes);
+            return;
+        }
+        QVERIFY(window.openRequest(request));
+        auto *first = qobject_cast<TextMergeSession *>(area->currentSession());
+        QVERIFY(first && first->widget());
+        const auto paneName = mode == 0 ? QStringLiteral("mergeLeftPane") : QStringLiteral("mergeOutputPane");
+        auto *pane = first->widget()->findChild<QPlainTextEdit *>(paneName);
+        QVERIFY(pane && pane->isVisible());
+        auto focusAtStart = [](QPlainTextEdit *edit) {
+            edit->moveCursor(QTextCursor::Start);
+            edit->setFocus();
+        };
+        focusAtStart(pane);
+        QTRY_VERIFY(pane->hasFocus());
+        QVERIFY(registry.find("edit.find") && registry.find("edit.find")->enabled);
+        QVERIFY(findAction->isEnabled());
+        QVERIFY(!next->isEnabled() && !previous->isEnabled());
+        const auto baselineOutput = first->outputText();
+        const auto baselineRevision = first->dirtyRevision();
+        QSignalSpy changed(first, &TextMergeSession::mergeChanged);
+        const QString sentinel = QStringLiteral("merge registry Find clipboard sentinel");
+        QApplication::clipboard()->setText(sentinel);
+        auto hit = [](QPlainTextEdit *active, int line, const QString &needle) {
+            return active->textCursor().blockNumber() == line
+                && active->textCursor().selectedText() == needle;
+        };
+        // The actual window-bound QAction, not a direct session helper, opens
+        // a native Find dialog targeting the last focused visible merge pane.
+        const auto search = TestSupport::answerFindDialog(QStringLiteral("Needle"), true, [&] {
+            findAction->trigger();
+        }, false, true, true);
+        QVERIFY2(search.ok(true), qPrintable(search.diagnostic));
+        QVERIFY(search.matchCaseAvailable && search.initialText.isEmpty());
+        QVERIFY(search.dialogTitle.contains(mode == 0 ? QStringLiteral("left") : QStringLiteral("output"), Qt::CaseInsensitive));
+        TestSupport::settleFindDialogOwner(&window);
+        QVERIFY(QTest::qWaitForWindowActive(&window));
+        QTRY_VERIFY(pane->hasFocus());
+        QVERIFY(hit(pane, 0, QStringLiteral("Needle")));
+        QVERIFY(next->isEnabled() && previous->isEnabled());
+        QTest::keyClick(pane, Qt::Key_F3);
+        QTRY_VERIFY(hit(pane, 2, QStringLiteral("Needle")));
+        next->trigger(); QTRY_VERIFY(hit(pane, 0, QStringLiteral("Needle")));
+        previous->trigger(); QTRY_VERIFY(hit(pane, 2, QStringLiteral("Needle")));
+        QTest::keyClick(pane, Qt::Key_F3, Qt::ShiftModifier);
+        QTRY_VERIFY(hit(pane, 0, QStringLiteral("Needle")));
+
+        // A new merge tab has no previous search term or enabled repeat.
+        Cli::Request other = request;
+        other.output = directory.filePath("second-output.txt");
+        other.base = directory.filePath("second-base.txt");
+        other.left = directory.filePath("second-left.txt");
+        other.right = directory.filePath("second-right.txt");
+        const QByteArray secondBase("B Other first\nsame other anchor\nB Other second\n"),
+            secondLeft("L Other first\nsame other anchor\nL Other second\n"),
+            secondRight("R Other first\nsame other anchor\nR Other second\n");
+        writeFile(other.base, secondBase);writeFile(other.left, secondLeft);writeFile(other.right, secondRight);
+        QVERIFY(window.openRequest(other));
+        auto *second = qobject_cast<TextMergeSession *>(area->currentSession());
+        QVERIFY(second && second != first && second->widget());
+        auto *secondPane = second->widget()->findChild<QPlainTextEdit *>(paneName);
+        QVERIFY(secondPane);
+        focusAtStart(secondPane);
+        QTRY_VERIFY(secondPane->hasFocus());
+        QVERIFY(findAction->isEnabled() && !next->isEnabled() && !previous->isEnabled());
+        const auto secondQuery = TestSupport::answerFindDialog(QStringLiteral("Other"), true, [&] {
+            QTest::keySequence(secondPane, QKeySequence::Find);
+        }, false, true, true);
+        QVERIFY2(secondQuery.ok(true), qPrintable(secondQuery.diagnostic));
+        QVERIFY(secondQuery.initialText.isEmpty() && !secondQuery.initialMatchCase);
+        TestSupport::settleFindDialogOwner(&window);
+        QVERIFY(QTest::qWaitForWindowActive(&window));
+        QTRY_VERIFY(secondPane->hasFocus());
+        QVERIFY(hit(secondPane, 0, QStringLiteral("Other")));
+        QTest::keyClick(secondPane, Qt::Key_F3);
+        QTRY_VERIFY(hit(secondPane, 2, QStringLiteral("Other"))); // lowercase anchor is not a case-sensitive match
+
+        area->setCurrentWidget(first->widget());
+        pane->setFocus();
+        QTRY_VERIFY(pane->hasFocus());
+        QVERIFY(next->isEnabled() && previous->isEnabled());
+        QTest::keyClick(pane, Qt::Key_F3);
+        QTRY_VERIFY(hit(pane, 2, QStringLiteral("Needle")));
+        QCOMPARE(first->outputText(), baselineOutput);
+        QCOMPARE(first->dirtyRevision(), baselineRevision);
+        QVERIFY(!first->isDirty() && !first->canUndo() && first->unresolvedCount() == 2 && changed.isEmpty());
+        QVERIFY(!second->isDirty() && !second->canUndo() && second->unresolvedCount() == 2 && !QFile::exists(other.output));
+        QCOMPARE(readFile(request.base), baseBytes);
+        QCOMPARE(readFile(request.left), leftBytes);
+        QCOMPARE(readFile(request.right), rightBytes);
+        QCOMPARE(readFile(request.output), oldOutput);
+        QCOMPARE(readFile(other.base), secondBase);
+        QCOMPARE(readFile(other.left), secondLeft);
+        QCOMPARE(readFile(other.right), secondRight);
+        QCOMPARE(QApplication::clipboard()->text(), sentinel);
+    }
+
     void tableFindCommandsFollowActivePaneAndSession_data()
     {
         QTest::addColumn<bool>("leftSide");

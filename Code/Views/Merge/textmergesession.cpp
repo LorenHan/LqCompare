@@ -48,7 +48,33 @@ TextMergeSession::TextMergeSession(const QString &base, const QString &left,
     setTitle(tr("Text merge"));
 }
 
-QWidget *TextMergeSession::createView(QWidget *parent) { return new TextMergeView(this, parent); }
+QWidget *TextMergeSession::createView(QWidget *parent)
+{
+    auto *view = new TextMergeView(this, parent);
+    connect(view, &TextMergeView::searchAvailabilityChanged, this, &TextMergeSession::searchAvailabilityChanged);
+    return view;
+}
+
+bool TextMergeSession::hasSearchText() const
+{
+    const auto *view = qobject_cast<TextMergeView *>(widget());
+    return view && view->hasSearchText();
+}
+
+void TextMergeSession::findText()
+{
+    if (auto *view = qobject_cast<TextMergeView *>(widget())) view->promptFind();
+}
+
+void TextMergeSession::findNext()
+{
+    if (auto *view = qobject_cast<TextMergeView *>(widget())) view->repeatFind(false);
+}
+
+void TextMergeSession::findPrevious()
+{
+    if (auto *view = qobject_cast<TextMergeView *>(widget())) view->repeatFind(true);
+}
 
 void TextMergeSession::setUseLocalShortcuts(bool enabled)
 {
