@@ -30,6 +30,7 @@
 #include "patch.h"
 #include "syncpreviewdialog.h"
 #include "clioptions.h"
+#include "compareconclusion.h"
 #include "cliexecution.h"
 #include <QDialogButtonBox>
 #include <QFormLayout>
@@ -1218,10 +1219,22 @@ bool MainWindow::openRequest(const Cli::Request &request, const QString &working
     document.settings.insert(QStringLiteral("text.whitespace"),int(request.textOptions.whitespace));
     document.settings.insert(QStringLiteral("text.alignSimilarLines"),request.textOptions.alignSimilarLines);
     document.settings.insert(QStringLiteral("text.similarityThreshold"),request.textOptions.similarityThreshold);
-    if (!request.encoding.isEmpty()) {
-        document.settings.insert(QStringLiteral("text.leftEncoding"),QString::fromLatin1(request.encoding));
-        document.settings.insert(QStringLiteral("text.rightEncoding"),QString::fromLatin1(request.encoding));
+    if (document.typeId == "text") {
+        document.settings.insert("text.bomPolicy", QString::fromLatin1(Text::bomPolicyIdentifier(request.textOptions.bomPolicy)));
+        document.settings.insert("text.alignment", QString::fromLatin1(Text::alignmentIdentifier(request.textOptions.alignment)));
+        for (auto rule : request.textOptions.replacements.enabledRules())
+            document.settings.insert(QStringLiteral("text.ignore.") + Text::replacementRuleIdentifier(rule), true);
     }
+    if (document.typeId == "folder") {
+        if (!request.recursive) document.settings.insert("folder.recursive", false);
+        if (!request.scanMask.isEmpty()) document.settings.insert("folder.scanMaskDeclaration", request.scanMask);
+        if (request.ignoreNameCase) document.settings.insert("folder.nameCaseSensitivity", int(Qt::CaseInsensitive));
+        if (request.timeToleranceMs >= 0) document.settings.insert("folder.timeToleranceMs", request.timeToleranceMs);
+    }
+    const auto leftCodec = request.leftEncoding.isEmpty() ? request.encoding : request.leftEncoding;
+    const auto rightCodec = request.rightEncoding.isEmpty() ? request.encoding : request.rightEncoding;
+    if (!leftCodec.isEmpty()) document.settings.insert("text.leftEncoding", QString::fromLatin1(leftCodec));
+    if (!rightCodec.isEmpty()) document.settings.insert("text.rightEncoding", QString::fromLatin1(rightCodec));
     auto *session=openDocument(document);
     if (auto *text=qobject_cast<TextCompareSession *>(session)) text->setReadOnly(request.leftReadOnly,request.rightReadOnly);
     return session && session->property("openedSuccessfully").toBool();

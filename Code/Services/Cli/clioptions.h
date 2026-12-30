@@ -47,6 +47,12 @@ struct Request {
     QString scriptFile;
     QMap<QString, QString> scriptArguments;
     bool continueOnError = false;
+    QByteArray leftEncoding, rightEncoding;
+    QString scanMask;
+    bool ignoreNameCase = false;
+    int timeToleranceMs = -1;
+    bool differencesOnly = false;
+    bool details = false;
 };
 
 struct ParseResult {

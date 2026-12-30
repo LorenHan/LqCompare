@@ -1,4 +1,5 @@
 #include "cliexecution.h"
+#include "compareconclusion.h"
 #include "foldercompare.h"
 #include "entrystatus.h"
 #include "textdocument.h"
@@ -15,6 +16,44 @@
 
 namespace LqCompare { namespace Cli {
 namespace {
+constexpr int MaximumDetailRows = 4096;
+
+void addTextDetails(QJsonObject &summary, const Text::Result &compared,
+                    const QVector<Text::DifferenceRun> &runs)
+{
+    QJsonArray rows;
+    for (const auto &run : runs) {
+        if (rows.size() == MaximumDetailRows) break;
+        const auto &first = compared.blocks.at(run.firstBlock);
+        const auto &last = compared.blocks.at(run.lastBlock);
+        const int left = last.leftStart + last.leftCount - first.leftStart;
+        const int right = last.rightStart + last.rightCount - first.rightStart;
+        rows.append(QJsonObject{{"change", !left ? "insert" : !right ? "delete" : "replace"},
+                                {"leftStart", first.leftStart + 1}, {"leftCount", left},
+                                {"rightStart", first.rightStart + 1}, {"rightCount", right}});
+    }
+    summary.insert("changes", rows);
+    summary.insert("truncated", rows.size() != runs.size());
+}
+
+QString detailTable(const QJsonArray &entries)
+{
+    if (entries.isEmpty()) return {};
+    const auto keys = entries.first().toObject().keys();
+    QString table = QStringLiteral("<h2>Comparison details</h2><table><thead><tr>");
+    for (const auto &key : keys)
+        table += QStringLiteral("<th>%1</th>").arg(key.toHtmlEscaped());
+    table += QStringLiteral("</tr></thead><tbody>");
+    for (const auto &entry : entries) {
+        const auto row = entry.toObject();
+        table += QStringLiteral("<tr>");
+        for (const auto &key : keys)
+            table += QStringLiteral("<td>%1</td>").arg(row.value(key).toVariant().toString().toHtmlEscaped());
+        table += QStringLiteral("</tr>");
+    }
+    return table + QStringLiteral("</tbody></table>");
+}
+
 QString escapedField(QString value)
 {
     return value.replace('\\', QStringLiteral("\\\\")).replace('\t', QStringLiteral("\\t"))
@@ -93,24 +132,39 @@ ExecutionResult compareInputs(const Request &r)
     result.summary = {{"type", left.isDir() ? "folder" : "text"},
                       {"left", left.absoluteFilePath()}, {"right", right.absoluteFilePath()}};
     int differences = 0, ignored = 0;
+    const auto &rules = r.textOptions;
+    const bool textRules = rules.ignoreCase || rules.whitespace != Text::Whitespace::Exact
+        || !rules.ignoreEol || rules.ignoreFinalNewline || !rules.replacements.isEmpty()
+        || rules.bomPolicy != Text::BomPolicy::Automatic || rules.alignment != Text::Alignment::Myers
+        || !rules.alignSimilarLines || rules.similarityThreshold != Text::CompareOptions().similarityThreshold;
+    const bool encoding = !r.encoding.isEmpty() || !r.leftEncoding.isEmpty() || !r.rightEncoding.isEmpty();
+    if (!left.isDir() && (!r.recursive || !r.scanMask.isEmpty() || r.ignoreNameCase
+                          || r.timeToleranceMs >= 0 || r.differencesOnly))
+        return errorResult(UsageError, QStringLiteral("Folder comparison options require two folders."), r.json);
+    const auto leftCodec = r.leftEncoding.isEmpty() ? r.encoding : r.leftEncoding;
+    const auto rightCodec = r.rightEncoding.isEmpty() ? r.encoding : r.rightEncoding;
     if (left.isDir()) {
-        if (r.textOptions.ignoreCase || r.textOptions.whitespace != Text::Whitespace::Exact
-            || !r.textOptions.ignoreEol || r.textOptions.ignoreFinalNewline || !r.encoding.isEmpty())
+        if (textRules || encoding)
             return errorResult(UsageError, QStringLiteral("Text comparison rules and encodings are not supported by headless folder comparison."), r.json);
         Folder::Options options;
         options.recursive = r.recursive;
+        options.scanMaskDeclaration = r.scanMask;
+        if (r.ignoreNameCase) options.nameCaseSensitivity = Qt::CaseInsensitive;
+        if (r.timeToleranceMs >= 0) options.timeToleranceMs = r.timeToleranceMs;
         const Folder::Result compared = Folder::compare(r.left, r.right, options);
         if (!compared.error.isEmpty()) return errorResult(DataError, compared.error, r.json);
         if (compared.cancelled)
             return errorResult(DataError, QStringLiteral("Folder comparison was cancelled."), r.json);
         QJsonArray entries;
         for (const Folder::Entry &entry : compared.entries) {
+            if (!entry.inComparison()) continue;
             const bool excludedSubdirectory = !r.recursive && entry.isDirectory()
                     && entry.status == Folder::Status::Unknown;
             if (entry.status == Folder::Status::Error
                 || (entry.status == Folder::Status::Unknown && !excludedSubdirectory))
                 return errorResult(DataError, QStringLiteral("Unable to compare '%1': %2").arg(entry.relativePath, entry.explanation), r.json);
             if (entry.status != Folder::Status::Same && !excludedSubdirectory) ++differences;
+            else if (r.differencesOnly) continue;
             // Machine status is deliberately independent of translated labels.
             // 标识符取自主状态表（唯一的事实来源）：此前这里是一个自带
             // `default: break;` 的 switch，新增状态会静默输出空串，
@@ -118,26 +172,50 @@ ExecutionResult compareInputs(const Request &r)
             const QString status = Folder::statusIdentifier(entry.status);
             if (status.isEmpty())
                 return errorResult(DataError, QStringLiteral("Unknown folder status for '%1'.").arg(entry.relativePath), r.json);
-            entries.append(QJsonObject{{"path", entry.relativePath}, {"status", status}, {"directory", entry.isDirectory()}});
+            QJsonObject row{{"path", entry.relativePath}, {"status", status}, {"directory", entry.isDirectory()}};
+            if (r.details) {
+                row.insert("evidence", Folder::contentEvidenceIdentifier(entry.contentEvidence));
+                row.insert("firstDifference", entry.firstDifference);
+                row.insert("leftBytes", entry.left.kind == Folder::Kind::File ? QJsonValue(double(entry.left.info.size)) : QJsonValue());
+                row.insert("rightBytes", entry.right.kind == Folder::Kind::File ? QJsonValue(double(entry.right.info.size)) : QJsonValue());
+            }
+            if (r.details || r.timeToleranceMs >= 0)
+                row.insert("time", Folder::timeRelationIdentifier(entry.timeRelation));
+            if (r.ignoreNameCase) row.insert("nameCaseDifference", entry.nameCaseDifference);
+            entries.append(row);
         }
         if (!compared.complete && r.recursive)
             return errorResult(DataError, QStringLiteral("Folder comparison did not complete: %1").arg(compared.warnings.join(QStringLiteral("; "))), r.json);
         result.summary.insert(QStringLiteral("entries"), entries);
         result.summary.insert(QStringLiteral("recursive"), r.recursive);
+        if (!r.scanMask.isEmpty()) result.summary.insert("excluded", compared.excludedCount);
+        if (r.details || r.differencesOnly) result.summary.insert("showEntries", true);
     } else {
-        if (!r.recursive) return errorResult(UsageError, QStringLiteral("--no-recursive applies only to folder comparisons."), r.json);
         Text::Document a, b; QString error;
-        if (!Text::Document::load(r.left, &a, &error, r.encoding))
+        if (!Text::Document::load(r.left, &a, &error, leftCodec))
             return errorResult(DataError, QStringLiteral("Cannot read '%1': %2").arg(r.left, error), r.json);
-        if (!Text::Document::load(r.right, &b, &error, r.encoding))
+        if (!Text::Document::load(r.right, &b, &error, rightCodec))
             return errorResult(DataError, QStringLiteral("Cannot read '%1': %2").arg(r.right, error), r.json);
         if (!a.canEdit() || !b.canEdit())
             return errorResult(DataError, QStringLiteral("Input is binary or could not be decoded losslessly; specify a valid --encoding for text."), r.json);
         const Text::Result compared = Text::compare(a.lines(), b.lines(), r.textOptions);
         // 数「一处改动」而不是「差异块」：TXT-005 起一处改动可能由相邻的若干块拼成，
         // 数块会让摘要里的数字比用户数得出来的多。与界面状态栏同源（Text::differenceRuns）。
-        differences = Text::differenceRuns(compared).size();
-        ignored = compared.ignoredBlocks;
+        const auto runs = Text::differenceRuns(compared);
+        const auto bom = Text::evaluateBom(rules.bomPolicy, Text::observeBom(a, b));
+        differences = runs.size() + int(bom.countedAsDifference());
+        ignored = compared.ignoredBlocks + int(bom.ignored());
+        result.summary.insert("bomDifference", bom.countedAsDifference());
+        result.summary.insert("bomIgnored", bom.ignored());
+        result.summary.insert("alignment", QString::fromLatin1(Text::alignmentIdentifier(rules.alignment)));
+        result.summary.insert("similarityPairingLimited", compared.similarityPairingLimited);
+        if (r.details) {
+            addTextDetails(result.summary, compared, runs);
+            result.summary.insert("leftEncoding", QString::fromLatin1(a.codecName()));
+            result.summary.insert("rightEncoding", QString::fromLatin1(b.codecName()));
+            result.summary.insert("leftMixedEol", a.hasMixedEndings());
+            result.summary.insert("rightMixedEol", b.hasMixedEndings());
+        }
         result.summary.insert(QStringLiteral("alignmentLimited"), compared.alignmentLimited);
         result.summary.insert(QStringLiteral("leftLines"), a.lines().size());
         result.summary.insert(QStringLiteral("rightLines"), b.lines().size());
@@ -208,7 +286,13 @@ bool writeReport(const QString &path, const QString &format, const ExecutionResu
                                       "<h1>LqCompare summary</h1><table>");
         for (const QString &key : QStringList{"status", "type", "left", "right", "differences", "ignored", "exitCode"})
             html += QStringLiteral("<tr><th>%1</th><td>%2</td></tr>").arg(key.toHtmlEscaped(), summary.value(key).toVariant().toString().toHtmlEscaped());
-        html += QStringLiteral("</table></html>\n");
+        html += QStringLiteral("</table>");
+        if (summary.value("bomDifference").toBool()) html += QStringLiteral("<p>Byte order marks differ.</p>");
+        if (summary.value("showEntries").toBool()) html += detailTable(summary.value("entries").toArray());
+        html += detailTable(summary.value("changes").toArray());
+        if (summary.value("truncated").toBool())
+            html += QStringLiteral("<p>Only the first %1 changes are shown. Totals cover all changes.</p>").arg(MaximumDetailRows);
+        html += QStringLiteral("</html>\n");
         bytes = html.toUtf8();
     } else {
         if (error) *error = QStringLiteral("Unsupported summary format '%1'.").arg(format);

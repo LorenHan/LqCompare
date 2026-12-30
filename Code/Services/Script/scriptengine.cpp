@@ -214,6 +214,9 @@ bool prepareComparison(const QStringList &args, const Cli::Request &current,
         QStringLiteral("ignore-space-change"), QStringLiteral("ignore-all-space"), QStringLiteral("whitespace"),
         QStringLiteral("ignore-eol"), QStringLiteral("exact-eol"), QStringLiteral("compare-eol"), QStringLiteral("ignore-final-newline"),
         QStringLiteral("encoding"), QStringLiteral("recursive"), QStringLiteral("no-recursive"),
+        "left-encoding", "right-encoding", "bom", "alignment", "mask", "ignore-name-case",
+        "time-tolerance", "differences-only", "details", "similar-lines", "no-similar-lines",
+        "similarity-threshold", "ignore-leading-numbers", "ignore-dates", "ignore-guids", "ignore-addresses",
         QStringLiteral("left-readonly"), QStringLiteral("right-readonly"), QStringLiteral("readonly"),
         QStringLiteral("left-read-only"), QStringLiteral("right-read-only"), QStringLiteral("read-only"),
         QStringLiteral("leftreadonly"), QStringLiteral("rightreadonly"),
@@ -245,6 +248,19 @@ bool prepareComparison(const QStringList &args, const Cli::Request &current,
     if (containsAny(keys, {"ignore-eol", "exact-eol", "compare-eol"})) request->textOptions.ignoreEol = value.textOptions.ignoreEol;
     if (keys.contains(QStringLiteral("ignore-final-newline"))) request->textOptions.ignoreFinalNewline = value.textOptions.ignoreFinalNewline;
     if (keys.contains(QStringLiteral("encoding"))) request->encoding = value.encoding;
+    if (keys.contains("left-encoding")) request->leftEncoding = value.leftEncoding;
+    if (keys.contains("right-encoding")) request->rightEncoding = value.rightEncoding;
+    if (keys.contains("bom")) request->textOptions.bomPolicy = value.textOptions.bomPolicy;
+    if (keys.contains("alignment")) request->textOptions.alignment = value.textOptions.alignment;
+    if (containsAny(keys, {"similar-lines", "no-similar-lines"}))
+        request->textOptions.alignSimilarLines = value.textOptions.alignSimilarLines;
+    if (keys.contains("similarity-threshold")) request->textOptions.similarityThreshold = value.textOptions.similarityThreshold;
+    for (auto rule : value.textOptions.replacements.enabledRules()) request->textOptions.replacements.setEnabled(rule, true);
+    if (keys.contains("mask")) request->scanMask = value.scanMask;
+    if (keys.contains("ignore-name-case")) request->ignoreNameCase = true;
+    if (keys.contains("time-tolerance")) request->timeToleranceMs = value.timeToleranceMs;
+    if (keys.contains("differences-only")) request->differencesOnly = true;
+    if (keys.contains("details")) request->details = true;
     if (containsAny(keys, {"recursive", "no-recursive"})) request->recursive = value.recursive;
     if (containsAny(keys, {"left-readonly", "left-read-only", "leftreadonly", "readonly", "read-only"})) request->leftReadOnly = value.leftReadOnly;
     if (containsAny(keys, {"right-readonly", "right-read-only", "rightreadonly", "readonly", "read-only"})) request->rightReadOnly = value.rightReadOnly;

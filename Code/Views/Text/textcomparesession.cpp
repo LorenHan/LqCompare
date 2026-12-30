@@ -43,6 +43,12 @@ TextCompareSession::TextCompareSession(const QString &left, const QString &right
         // 出厂值从 `CompareOptions` 取，不在这一行再写一个 true / 50：
         // 默认值只能有一个来源，否则界面、命令行与文档会各说各话。
         const Text::CompareOptions defaults;
+        m_options.alignment = settings->value("text.alignment").toString() == "patience"
+            ? Text::Alignment::Patience : Text::Alignment::Myers;
+        for (auto rule : Text::availableReplacementRules()) {
+            const auto key = QStringLiteral("text.ignore.") + Text::replacementRuleIdentifier(rule);
+            m_options.replacements.setEnabled(rule, settings->value(key, false).toBool());
+        }
         m_options.alignSimilarLines = settings->value(QStringLiteral("text.alignSimilarLines"),
                                                       defaults.alignSimilarLines).toBool();
         // 阈值走 `clampSimilarityThreshold()`：会话文件是用户手改得动的，
@@ -140,6 +146,11 @@ void TextCompareSession::setComparisonOptions(const Text::CompareOptions &option
     auto *settings = sessionSettings();
     const QSignalBlocker blocker(settings);
     settings->setValue(QStringLiteral("text.ignoreCase"), options.ignoreCase);
+    settings->setValue("text.alignment", QString::fromLatin1(Text::alignmentIdentifier(options.alignment)));
+    for (auto rule : Text::availableReplacementRules()) {
+        const auto key = QStringLiteral("text.ignore.") + Text::replacementRuleIdentifier(rule);
+        settings->setValue(key, options.replacements.isEnabled(rule));
+    }
     settings->setValue(QStringLiteral("text.ignoreEol"), options.ignoreEol);
     settings->setValue(QStringLiteral("text.ignoreFinalNewline"), options.ignoreFinalNewline);
     settings->setValue(QStringLiteral("text.whitespace"), static_cast<int>(options.whitespace));

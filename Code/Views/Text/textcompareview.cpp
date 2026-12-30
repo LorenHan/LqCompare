@@ -14,6 +14,7 @@
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QMessageBox>
 #include <QMimeData>
 #include <QPainter>
@@ -320,10 +321,52 @@ TextCompareView::TextCompareView(TextCompareSession *session, QWidget *parent)
     rules->addWidget(m_bomPolicy);
     rules->addWidget(m_alignSimilar);
     rules->addWidget(m_similarity);
+    auto *advanced = new QPushButton(tr("Rules"), this);
+    advanced->setObjectName(QStringLiteral("textAdvancedRules"));
+    auto *menu = new QMenu(advanced);
+    advanced->setMenu(menu);
+    auto *patience = menu->addAction(tr("Patience alignment"));
+    patience->setCheckable(true);
+    connect(patience, &QAction::triggered, session, [session](bool enabled) {
+        auto options = session->comparisonOptions();
+        options.alignment = enabled ? Text::Alignment::Patience : Text::Alignment::Myers;
+        session->setComparisonOptions(options);
+    });
+    menu->addSeparator();
+    const auto addRule = [menu, session](const QString &label, Text::ReplacementRule rule) {
+        auto *action = menu->addAction(label);
+        action->setObjectName(QString::fromLatin1(Text::replacementRuleIdentifier(rule)));
+        action->setCheckable(true);
+        connect(action, &QAction::triggered, session, [session, rule](bool enabled) {
+            auto options = session->comparisonOptions();
+            options.replacements.setEnabled(rule, enabled);
+            session->setComparisonOptions(options);
+        });
+        connect(menu, &QMenu::aboutToShow, session, [session, action, rule] {
+            action->setChecked(session->comparisonOptions().replacements.isEnabled(rule));
+        });
+    };
+    addRule(tr("Ignore list numbering"), Text::ReplacementRule::LeadingNumber);
+    addRule(tr("Ignore dates and timestamps"), Text::ReplacementRule::DateTime);
+    addRule(tr("Ignore GUIDs"), Text::ReplacementRule::Guid);
+    addRule(tr("Ignore 0x addresses"), Text::ReplacementRule::HexAddress);
+    menu->addSeparator();
+    menu->addAction(tr("Reset comparison rules"), session, [session] {
+        session->setComparisonOptions(Text::CompareOptions());
+    });
+    const auto syncRules = [session, patience, advanced] {
+        const auto options = session->comparisonOptions();
+        patience->setChecked(options.alignment == Text::Alignment::Patience);
+        const int count = options.replacements.enabledRules().size() + int(patience->isChecked());
+        advanced->setText(count ? tr("Rules (%1)").arg(count) : tr("Rules"));
+    };
+    connect(session, &TextCompareSession::comparisonChanged, advanced, syncRules);
+    syncRules();
+    rules->addWidget(advanced);
     rules->addStretch();
     layout->addLayout(rules);
     const auto optionsChanged = [this] {
-        Text::CompareOptions options;
+        auto options = m_session->comparisonOptions();
         options.ignoreCase = m_ignoreCase->isChecked();
         options.ignoreEol = m_ignoreEol->isChecked();
         options.ignoreFinalNewline = m_ignoreFinal->isChecked();

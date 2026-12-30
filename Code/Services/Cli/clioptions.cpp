@@ -1,4 +1,6 @@
 #include "clioptions.h"
+#include "compareconclusion.h"
+#include "maskfilter.h"
 #include "linesimilarity.h"
 #include "sessiontype.h"
 #include <QSet>
@@ -103,6 +105,13 @@ const QVector<Option> &options()
         {"wait", {}, {}, "Execution", "Wait for GUI completion (handled by the application)."},
         {"ignore-case", {}, {}, "Comparison", "Ignore text case for this invocation."},
         {"ignore-whitespace", {}, {}, "Comparison", "Ignore all whitespace in text for this invocation."},
+        {"ignore-space-change", {}, {}, "Comparison", "Trim lines and collapse whitespace runs without joining words."},
+        {"alignment", {}, "algorithm", "Comparison", "Text line alignment: myers or patience."},
+        {"bom", {}, "policy", "Comparison", "Count byte order marks: automatic, ignore or difference."},
+        {"ignore-leading-numbers", {}, {}, "Comparison", "Normalize leading list numbers with a separator and space."},
+        {"ignore-dates", {}, {}, "Comparison", "Normalize dates and ISO timestamps before comparing text."},
+        {"ignore-guids", {}, {}, "Comparison", "Normalize GUIDs before comparing text."},
+        {"ignore-addresses", {}, {}, "Comparison", "Normalize hexadecimal addresses with a 0x prefix."},
         {"ignore-eol", {}, {}, "Comparison", "Ignore CR/LF differences (the default)."},
         {"exact-eol", {}, {}, "Comparison", "Include CR/LF differences."},
         {"ignore-final-newline", {}, {}, "Comparison", "Ignore the presence of the final newline."},
@@ -110,7 +119,14 @@ const QVector<Option> &options()
         {"no-similar-lines", {}, {}, "Comparison", "Show similar lines as separate deletions and insertions."},
         {"similarity-threshold", {}, "percent", "Comparison", "Similarity threshold 0-100 for aligning similar lines; default 50."},
         {"encoding", {}, "codec", "Comparison", "Decode BOM-less text with this Qt codec; default UTF-8."},
+        {"left-encoding", {}, "codec", "Comparison", "Override --encoding on the left."},
+        {"right-encoding", {}, "codec", "Comparison", "Override --encoding on the right."},
         {"no-recursive", {}, {}, "Comparison", "Compare immediate folder children only."},
+        {"mask", {}, "pattern", "Comparison", "Folder scan mask, for example *.cpp or -generated. Repeat for more patterns.", true},
+        {"ignore-name-case", {}, {}, "Comparison", "Pair folder entries and match masks without case distinctions."},
+        {"time-tolerance", {}, "ms", "Comparison", "Folder time tolerance in milliseconds. Does not affect byte equality."},
+        {"differences-only", {}, {}, "Output", "Omit unchanged folder entries from headless reports."},
+        {"details", {}, {}, "Output", "Include comparison details in JSON and HTML. Runs without a window."},
         {"json", {}, {}, "Output", "Emit a UTF-8 JSON comparison summary."},
         {"log", {}, "file", "Output", "Write an invocation log atomically to an explicit file."},
         {"log-level", {}, "level", "Output", "Log level: error, warning, info, debug, trace."},
@@ -192,6 +208,19 @@ ParseResult parse(const QStringList &arguments, Platform platform)
         else if (key == "wait") r.wait = true;
         else if (key == "ignore-case") r.textOptions.ignoreCase = true;
         else if (key == "ignore-whitespace") r.textOptions.whitespace = Text::Whitespace::IgnoreAll;
+        else if (key == "ignore-space-change") r.textOptions.whitespace = Text::Whitespace::IgnoreChanges;
+        else if (key == "alignment") {
+            if (value == "patience") r.textOptions.alignment = Text::Alignment::Patience;
+            else if (value != "myers") return fail(QStringLiteral("Alignment must be myers or patience."));
+        }
+        else if (key == "bom") {
+            if (!Text::bomPolicyFromIdentifier(value, &r.textOptions.bomPolicy))
+                return fail(QStringLiteral("BOM policy must be automatic, ignore or difference."));
+        }
+        else if (key == "ignore-leading-numbers") r.textOptions.replacements.setEnabled(Text::ReplacementRule::LeadingNumber, true);
+        else if (key == "ignore-dates") r.textOptions.replacements.setEnabled(Text::ReplacementRule::DateTime, true);
+        else if (key == "ignore-guids") r.textOptions.replacements.setEnabled(Text::ReplacementRule::Guid, true);
+        else if (key == "ignore-addresses") r.textOptions.replacements.setEnabled(Text::ReplacementRule::HexAddress, true);
         else if (key == "ignore-eol") r.textOptions.ignoreEol = true;
         else if (key == "exact-eol") r.textOptions.ignoreEol = false;
         else if (key == "ignore-final-newline") r.textOptions.ignoreFinalNewline = true;
@@ -207,11 +236,27 @@ ParseResult parse(const QStringList &arguments, Platform platform)
                 return fail(QStringLiteral("Similarity threshold must be 0-100, received '%1'.").arg(value));
             r.textOptions.similarityThreshold = percent;
         }
-        else if (key == "encoding") {
-            r.encoding = value.toUtf8();
-            if (!QTextCodec::codecForName(r.encoding)) return fail(QStringLiteral("Unknown encoding '%1'.").arg(value));
+        else if (key == "encoding" || key == "left-encoding" || key == "right-encoding") {
+            const QByteArray codec = value.toUtf8();
+            if (!QTextCodec::codecForName(codec)) return fail(QStringLiteral("Unknown encoding '%1'.").arg(value));
+            if (key == "left-encoding") r.leftEncoding = codec;
+            else if (key == "right-encoding") r.rightEncoding = codec;
+            else r.encoding = codec;
         }
         else if (key == "no-recursive") r.recursive = false;
+        else if (key == "mask") {
+            if (!r.scanMask.isEmpty()) r.scanMask += '\n';
+            r.scanMask += value;
+        }
+        else if (key == "ignore-name-case") r.ignoreNameCase = true;
+        else if (key == "time-tolerance") {
+            bool valid = false;
+            r.timeToleranceMs = value.toInt(&valid);
+            if (!valid || r.timeToleranceMs < 0)
+                return fail(QStringLiteral("Time tolerance must be a nonnegative integer in milliseconds."));
+        }
+        else if (key == "differences-only") r.differencesOnly = true;
+        else if (key == "details") r.details = true;
         else if (key == "json") r.json = true;
         else if (key == "log") r.logFile = value;
         else if (key == "no-log-file") r.noLogFile = true;
@@ -241,6 +286,13 @@ ParseResult parse(const QStringList &arguments, Platform platform)
             r.scriptArguments.insert(variable, value.mid(separator + 1));
         }
     }
+    if ((r.details || r.differencesOnly) && r.reportFile.isEmpty()) r.json = true;
+    if ((r.details || r.differencesOnly) && !r.json && r.reportFormat != "json" && r.reportFormat != "html")
+        return fail(QStringLiteral("Detailed reports and filtered entries require JSON or HTML output."));
+    if (seen.contains("ignore-whitespace") && seen.contains("ignore-space-change"))
+        return fail(QStringLiteral("--ignore-whitespace and --ignore-space-change conflict."));
+    if (!r.scanMask.isEmpty() && !Filter::MaskFilter::parse(r.scanMask).ok())
+        return fail(QStringLiteral("Invalid folder scan mask."));
     if (seen.contains("ignore-eol") && seen.contains("exact-eol"))
         return fail(QStringLiteral("--ignore-eol and --exact-eol conflict."));
     if (seen.contains("similar-lines") && seen.contains("no-similar-lines"))
@@ -321,7 +373,7 @@ QString sessionTypesText()
 }
 bool requiresHeadless(const Request &r)
 {
-    return r.help || r.version || r.listSessionTypes || r.printExitCodes || r.silent
+    return r.help || r.version || r.listSessionTypes || r.printExitCodes || r.silent || r.details || r.differencesOnly
             || r.quickCompare || r.json || !r.reportFile.isEmpty() || !r.scriptFile.isEmpty();
 }
 QStringList inputPaths(const Request &r)
