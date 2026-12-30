@@ -1,5 +1,8 @@
 #include <QtTest>
 #include <QAbstractScrollArea>
+#include <QApplication>
+#include <QClipboard>
+#include <QMimeData>
 #include <QComboBox>
 #include <QDir>
 #include <QElapsedTimer>
@@ -13,6 +16,7 @@
 #include <QTemporaryDir>
 #include <algorithm>
 #include <limits>
+#include <memory>
 
 #include "hexdiff.h"
 #include "hexcomparesession.h"
@@ -41,6 +45,48 @@ void patchByte(const QString &path, qint64 offset, char byte)
     QFile file(path);
     if (!file.open(QIODevice::ReadWrite) || !file.seek(offset) || file.write(&byte, 1) != 1)
         qFatal("Cannot patch binary test fixture: %s", qPrintable(file.errorString()));
+}
+
+
+QByteArray readBinaryFixture(const QString &path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        qFatal("Cannot read binary test fixture: %s", qPrintable(file.errorString()));
+    return file.readAll();
+}
+
+// The tests own only the local clipboard while exercising a deliberate
+// native copy action. Restore all previous formats even on assertion exit.
+class ScopedHexClipboard {
+public:
+    ScopedHexClipboard() : clipboard(QApplication::clipboard())
+    {
+        if (const auto *current = clipboard->mimeData(QClipboard::Clipboard)) {
+            saved = std::make_unique<QMimeData>();
+            for (const QString &format : current->formats())
+                saved->setData(format, current->data(format));
+        }
+    }
+    ~ScopedHexClipboard()
+    {
+        if (saved) clipboard->setMimeData(saved.release(), QClipboard::Clipboard);
+        else clipboard->clear(QClipboard::Clipboard);
+    }
+    QClipboard *const clipboard;
+private:
+    std::unique_ptr<QMimeData> saved;
+};
+
+bool showNativeHexFixture(QWidget &container, QWidget *view)
+{
+    if (!view) return false;
+    view->resize(1460, 790);
+    container.resize(view->size());
+    container.show();
+    view->show();
+    container.activateWindow();
+    return QTest::qWaitForWindowActive(&container);
 }
 
 QVector<Difference> expectedRegions(const QByteArray &mask)
@@ -676,7 +722,7 @@ private slots:
         QWidget container;
         QWidget *view = session.createWidget(&container);
         QVERIFY(view);
-        QCOMPARE(session.createWidget(&container), view);
+        QVERIFY(session.createWidget(&container) == view);
         auto *paneLeft = view->findChild<QAbstractScrollArea *>(QStringLiteral("hexLeftPane"));
         auto *paneRight = view->findChild<QAbstractScrollArea *>(QStringLiteral("hexRightPane"));
         auto *rowWidth = view->findChild<QComboBox *>(QStringLiteral("hexBytesPerRow"));
@@ -749,6 +795,282 @@ private slots:
         qInfo("HEX screenshot: %s", qPrintable(screenshot));
         QVERIFY(!session.isDirty());
         QVERIFY(!session.canSave());
+    }
+
+
+    void copyCurrentDifferenceHex_data()
+    {
+        QTest::addColumn<bool>("copyLeft");
+        QTest::newRow("explicit-left-from-right-pane") << true;
+        QTest::newRow("explicit-right-from-left-pane") << false;
+    }
+
+    void copyCurrentDifferenceHex()
+    {
+        QFETCH(bool, copyLeft);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString leftPath = directory.filePath("left.bin"), rightPath = directory.filePath("right.bin");
+        const QByteArray left = QByteArray::fromHex("1100ff8077223344");
+        const QByteArray right = QByteArray::fromHex("11aa7f017722ee44");
+        writeFile(leftPath, left);
+        writeFile(rightPath, right);
+        const QDateTime leftMtime = QFileInfo(leftPath).lastModified();
+        const QDateTime rightMtime = QFileInfo(rightPath).lastModified();
+        LqCompare::HexCompareSession session(leftPath, rightPath);
+        QVERIFY(session.open());
+        QCOMPARE(session.comparison().differenceRegions(), qint64(2));
+        QCOMPARE(session.comparison().differentBytes(), qint64(4));
+        QWidget container;
+        QWidget *view = session.createWidget(&container);
+        QVERIFY(showNativeHexFixture(container, view));
+        auto *copy = view->findChild<QPushButton *>(copyLeft ? "hexCopyLeftDifference" : "hexCopyRightDifference");
+        auto *other = view->findChild<QPushButton *>(copyLeft ? "hexCopyRightDifference" : "hexCopyLeftDifference");
+        auto *feedback = view->findChild<QLabel *>("hexCopyDifferenceStatus");
+        auto *pane = view->findChild<QAbstractScrollArea *>(copyLeft ? "hexRightPane" : "hexLeftPane");
+        QVERIFY2(copy && other && feedback && pane, "The actual side-specific hex difference copy controls are missing");
+        QVERIFY(copy->isVisible() && other->isVisible());
+        QVERIFY(copy->focusPolicy() & Qt::TabFocus);
+        QVERIFY(!(copy->focusPolicy() & Qt::ClickFocus));
+
+        // Click the middle byte in the opposite actual hex pane. The
+        // explicit copy side must not silently follow search/pane side.
+        const int cw = qMax(1, pane->fontMetrics().horizontalAdvance(QLatin1Char('0')));
+        const int rh = pane->fontMetrics().height() + 6;
+        const QPoint middle((11 + 2 * 3) * cw + cw - pane->horizontalScrollBar()->value(), rh / 2);
+        QVERIFY(pane->viewport()->rect().contains(middle));
+        QTest::mouseClick(pane->viewport(), Qt::LeftButton, Qt::NoModifier, middle);
+        QCOMPARE(session.currentOffset(), qint64(2));
+        QCOMPARE(session.searchLeftSide(), !copyLeft);
+        QWidget *const paneFocus = QApplication::focusWidget();
+        QVERIFY(paneFocus && (paneFocus == pane || pane->isAncestorOf(paneFocus)));
+        QVERIFY(copy->isEnabled() && other->isEnabled());
+        const QString summary = session.statusText();
+        QSignalSpy comparisonChanges(&session, &LqCompare::HexCompareSession::comparisonChanged);
+        QSignalSpy offsetChanges(&session, &LqCompare::HexCompareSession::currentOffsetChanged);
+        QSignalSpy searchChanges(&session, &LqCompare::HexCompareSession::searchChanged);
+        ScopedHexClipboard clipboard;
+        clipboard.clipboard->setText(QStringLiteral("unchanged until explicit copy"));
+        QTest::mouseClick(copy, Qt::LeftButton);
+        QCOMPARE(clipboard.clipboard->text(), copyLeft ? QStringLiteral("00 FF 80") : QStringLiteral("AA 7F 01"));
+        QCOMPARE(session.currentOffset(), qint64(2)); // whole run, not remainder or single byte
+        QVERIFY(QApplication::focusWidget() == paneFocus);
+        QCOMPARE(session.searchLeftSide(), !copyLeft);
+        QCOMPARE(session.statusText(), summary);
+        QCOMPARE(comparisonChanges.count(), 0);
+        QCOMPARE(offsetChanges.count(), 0);
+        QCOMPARE(searchChanges.count(), 0);
+        QVERIFY2(feedback->text().contains(copyLeft ? QStringLiteral("left") : QStringLiteral("right"), Qt::CaseInsensitive)
+            && feedback->text().contains(QStringLiteral("0x1"), Qt::CaseInsensitive)
+            && feedback->text().contains(QStringLiteral("3 bytes"), Qt::CaseInsensitive), qPrintable(feedback->text()));
+
+        // The normal pane difference keyboard navigation remains live, and
+        // a keyboard-focused native copy control is still operable.
+        QTest::keyClick(paneFocus, Qt::Key_F7);
+        QTRY_COMPARE(session.currentOffset(), qint64(6));
+        copy->setFocus(Qt::TabFocusReason);
+        QVERIFY(copy->hasFocus());
+        clipboard.clipboard->setText(QStringLiteral("before keyboard copy"));
+        QTest::keyClick(copy, Qt::Key_Space);
+        QCOMPARE(clipboard.clipboard->text(), copyLeft ? QStringLiteral("33") : QStringLiteral("EE"));
+        QVERIFY(copy->hasFocus());
+        QCOMPARE(session.currentOffset(), qint64(6));
+        QCOMPARE(session.comparison().differenceRegions(), qint64(2));
+        QCOMPARE(session.comparison().differentBytes(), qint64(4));
+        QVERIFY(!session.isDirty() && !session.canSave());
+        QCOMPARE(readBinaryFixture(leftPath), left);
+        QCOMPARE(readBinaryFixture(rightPath), right);
+        QCOMPARE(QFileInfo(leftPath).lastModified(), leftMtime);
+        QCOMPARE(QFileInfo(rightPath).lastModified(), rightMtime);
+    }
+
+    void copyCurrentDifferenceHexBoundaries_data()
+    {
+        QTest::addColumn<int>("scenario");
+        QTest::newRow("unloaded") << 0;
+        QTest::newRow("both-empty") << 1;
+        QTest::newRow("equal-current-byte") << 2;
+        QTest::newRow("partial-left-at-eof") << 3;
+        QTest::newRow("partial-right-at-eof") << 4;
+        QTest::newRow("fully-missing-left") << 5;
+        QTest::newRow("exact-one-MiB") << 6;
+        QTest::newRow("one-MiB-plus-one") << 7;
+    }
+
+    void copyCurrentDifferenceHexBoundaries()
+    {
+        QFETCH(int, scenario);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString leftPath = directory.filePath("left.bin"), rightPath = directory.filePath("right.bin");
+        QByteArray left, right;
+        if (scenario == 2) left = right = QByteArray("same");
+        if (scenario == 3 || scenario == 4) {
+            left = QByteArray::fromHex("1100ff");
+            right = QByteArray::fromHex("11aa7f1234");
+            if (scenario == 4) std::swap(left, right);
+        }
+        if (scenario == 5) right = QByteArray::fromHex("00ff");
+        if (scenario == 6 || scenario == 7) {
+            const int length = Comparison::MaximumReadBytes + (scenario == 7 ? 1 : 0);
+            left = QByteArray(length, '\0');
+            right = QByteArray(length, char(0xff));
+        }
+        writeFile(leftPath, left);
+        writeFile(rightPath, right);
+        const QDateTime leftMtime = QFileInfo(leftPath).lastModified(), rightMtime = QFileInfo(rightPath).lastModified();
+        LqCompare::HexCompareSession session(scenario == 0 ? QString() : leftPath,
+                                             scenario == 0 ? QString() : rightPath);
+        QVERIFY(session.open());
+        QWidget container;
+        QWidget *view = session.createWidget(&container);
+        QVERIFY(showNativeHexFixture(container, view));
+        auto *copyLeft = view->findChild<QPushButton *>("hexCopyLeftDifference");
+        auto *copyRight = view->findChild<QPushButton *>("hexCopyRightDifference");
+        auto *feedback = view->findChild<QLabel *>("hexCopyDifferenceStatus");
+        auto *offset = view->findChild<QLineEdit *>("hexOffsetInput");
+        QVERIFY2(copyLeft && copyRight && feedback && offset, "The actual side-specific hex difference copy controls are missing");
+        auto *selected = scenario == 4 ? copyRight : copyLeft;
+        if (scenario == 3 || scenario == 4) {
+            offset->setText(QStringLiteral("2"));
+            QTest::keyClick(offset, Qt::Key_Return);
+            QCOMPARE(session.currentOffset(), qint64(2));
+            const auto region = session.comparison().differenceAt(session.currentOffset());
+            QCOMPARE(region.offset, qint64(1));
+            QCOMPARE(region.length, qint64(4));
+        }
+        const auto beforeOffset = session.currentOffset();
+        const auto beforeRegions = session.comparison().differenceRegions();
+        const auto beforeBytes = session.comparison().differentBytes();
+        const auto beforeSummary = session.statusText();
+        ScopedHexClipboard clipboard;
+        const QString sentinel = QStringLiteral("original clipboard must remain for rejected copy");
+        clipboard.clipboard->setText(sentinel);
+        if (scenario == 6) {
+            QVERIFY(selected->isEnabled());
+            QTest::mouseClick(selected, Qt::LeftButton);
+            const QString expected = QString::fromLatin1(left.toHex(' ').toUpper());
+            const QString actual = clipboard.clipboard->text();
+            QCOMPARE(actual.size(), 3 * Comparison::MaximumReadBytes - 1);
+            QVERIFY2(actual == expected, "The full allowed difference region must copy exact hex bytes");
+        } else {
+            QTest::mouseClick(selected, Qt::LeftButton);
+            QCOMPARE(clipboard.clipboard->text(), sentinel);
+            const QString explanation = feedback->text() + QLatin1Char(' ') + selected->toolTip();
+            if (scenario <= 2) {
+                QVERIFY2(!selected->isEnabled() || !feedback->text().isEmpty(), qPrintable(explanation));
+                QVERIFY2(explanation.contains(QStringLiteral("difference"), Qt::CaseInsensitive)
+                    || explanation.contains(QStringLiteral("empty"), Qt::CaseInsensitive)
+                    || explanation.contains(QStringLiteral("open"), Qt::CaseInsensitive)
+                    || explanation.contains(QStringLiteral("compare"), Qt::CaseInsensitive), qPrintable(explanation));
+            } else if (scenario <= 5) {
+                QVERIFY2(explanation.contains(QStringLiteral("EOF"), Qt::CaseInsensitive)
+                    || explanation.contains(QStringLiteral("missing"), Qt::CaseInsensitive)
+                    || explanation.contains(QStringLiteral("outside"), Qt::CaseInsensitive)
+                    || explanation.contains(QStringLiteral("absent"), Qt::CaseInsensitive), qPrintable(explanation));
+                // Only the long side contains the whole actual range. No
+                // truncated prefix or synthetic padding is copied for the short side.
+                auto *longer = scenario == 4 ? copyLeft : copyRight;
+                QVERIFY(longer->isEnabled());
+                QTest::mouseClick(longer, Qt::LeftButton);
+                QCOMPARE(clipboard.clipboard->text(), scenario == 5 ? QStringLiteral("00 FF") : QStringLiteral("AA 7F 12 34"));
+            } else {
+                QVERIFY2(explanation.contains(QStringLiteral("1 MiB"), Qt::CaseInsensitive)
+                    || explanation.contains(QStringLiteral("limit"), Qt::CaseInsensitive)
+                    || explanation.contains(QStringLiteral("too large"), Qt::CaseInsensitive), qPrintable(explanation));
+            }
+        }
+        QCOMPARE(session.currentOffset(), beforeOffset);
+        QCOMPARE(session.comparison().differenceRegions(), beforeRegions);
+        QCOMPARE(session.comparison().differentBytes(), beforeBytes);
+        QCOMPARE(session.statusText(), beforeSummary);
+        QVERIFY(!session.isDirty() && !session.canSave());
+        QCOMPARE(readBinaryFixture(leftPath), left);
+        QCOMPARE(readBinaryFixture(rightPath), right);
+        QCOMPARE(QFileInfo(leftPath).lastModified(), leftMtime);
+        QCOMPARE(QFileInfo(rightPath).lastModified(), rightMtime);
+    }
+
+    void copyCurrentDifferenceHexUsesLoadedSnapshot()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString leftPath = directory.filePath("left.bin"), rightPath = directory.filePath("right.bin");
+        const QString missing = directory.filePath("missing.bin");
+        const QByteArray oldLeft = QByteArray::fromHex("1100ff8077");
+        const QByteArray changedLeft = QByteArray::fromHex("11abcd8077");
+        const QByteArray right = QByteArray::fromHex("11aa7f0177");
+        writeFile(leftPath, oldLeft);
+        writeFile(rightPath, right);
+        LqCompare::HexCompareSession session(leftPath, rightPath);
+        QVERIFY(session.open());
+        QWidget container;
+        QWidget *view = session.createWidget(&container);
+        QVERIFY(showNativeHexFixture(container, view));
+        auto *copy = view->findChild<QPushButton *>("hexCopyLeftDifference");
+        auto *feedback = view->findChild<QLabel *>("hexCopyDifferenceStatus");
+        auto *offset = view->findChild<QLineEdit *>("hexOffsetInput");
+        auto *leftField = view->findChild<QLineEdit *>("hexLeftPath");
+        auto *compare = view->findChild<QPushButton *>("hexCompareButton");
+        auto *error = view->findChild<QLabel *>("hexError");
+        QVERIFY2(copy && feedback && offset && leftField && compare && error, "The actual side-specific hex difference copy controls are missing");
+        offset->setText(QStringLiteral("2"));
+        QTest::keyClick(offset, Qt::Key_Return);
+        QCOMPARE(session.currentOffset(), qint64(2));
+        ScopedHexClipboard clipboard;
+        const QString sentinel = QStringLiteral("no automatic copy on file change");
+        const auto copyAndCheck = [&](const QString &expected) {
+            QVERIFY(copy->isEnabled());
+            clipboard.clipboard->setText(sentinel);
+            QTest::mouseClick(copy, Qt::LeftButton);
+            QCOMPARE(clipboard.clipboard->text(), expected);
+            QCOMPARE(session.currentOffset(), qint64(2));
+            QVERIFY(!session.isDirty() && !session.canSave());
+        };
+        copyAndCheck(QStringLiteral("00 FF 80"));
+        if (QTest::currentTestFailed()) return;
+
+        // A deliberate fixture writer changes the live source; the existing
+        // review remains the loaded immutable snapshot until explicit reload.
+        clipboard.clipboard->setText(sentinel);
+        writeFile(leftPath, changedLeft);
+        const QDateTime changedMtime = QFileInfo(leftPath).lastModified();
+        QCOMPARE(clipboard.clipboard->text(), sentinel);
+        copyAndCheck(QStringLiteral("00 FF 80"));
+        if (QTest::currentTestFailed()) return;
+        leftField->setText(missing);
+        clipboard.clipboard->setText(sentinel);
+        QTest::mouseClick(compare, Qt::LeftButton);
+        QVERIFY(!error->text().isEmpty());
+        QCOMPARE(session.leftPath(), leftPath);
+        QCOMPARE(clipboard.clipboard->text(), sentinel);
+        copyAndCheck(QStringLiteral("00 FF 80"));
+        if (QTest::currentTestFailed()) return;
+
+        leftField->setText(leftPath);
+        clipboard.clipboard->setText(sentinel);
+        QString reloadError;
+        QVERIFY2(session.reload(&reloadError), qPrintable(reloadError));
+        QCOMPARE(clipboard.clipboard->text(), sentinel);
+        QCOMPARE(session.currentOffset(), qint64(2));
+        copyAndCheck(QStringLiteral("AB CD 80"));
+        if (QTest::currentTestFailed()) return;
+        QCOMPARE(readBinaryFixture(leftPath), changedLeft);
+        QCOMPARE(readBinaryFixture(rightPath), right);
+        QCOMPARE(QFileInfo(leftPath).lastModified(), changedMtime);
+
+        // A retained independent view of a closed session must not use
+        // stale snapshot data, even after the actual copy button is clicked.
+        clipboard.clipboard->setText(sentinel);
+        session.close();
+        QVERIFY(session.state() == LqCompare::CompareSession::State::Closed);
+        QVERIFY(!session.comparison().isLoaded());
+        QTest::mouseClick(copy, Qt::LeftButton);
+        QCOMPARE(clipboard.clipboard->text(), sentinel);
+        QVERIFY(!copy->isEnabled() || !feedback->text().isEmpty());
+        QVERIFY(!session.canSave());
+        QCOMPARE(readBinaryFixture(leftPath), changedLeft);
+        QCOMPARE(readBinaryFixture(rightPath), right);
     }
 
     void viewSurvivesSessionDestruction()

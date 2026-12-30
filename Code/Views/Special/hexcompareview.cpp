@@ -1,6 +1,8 @@
 #include "hexcompareview.h"
 #include "hexcomparesession.h"
 #include <QAbstractScrollArea>
+#include <QApplication>
+#include <QClipboard>
 #include <QComboBox>
 #include <QCheckBox>
 #include <QSpinBox>
@@ -230,6 +232,96 @@ HexCompareView::HexCompareView(HexCompareSession *session, QWidget *parent) : QW
     auto *go = new QPushButton(tr("Go"), this); navigation->addWidget(go);
     auto *address = new QLabel(this); address->setObjectName(QStringLiteral("hexAddress"));
     navigation->addWidget(address); navigation->addStretch(); layout->addLayout(navigation);
+
+    auto *copyRow = new QHBoxLayout;
+    auto *copyLeft = new QPushButton(tr("Copy left difference (hex)"), this);
+    auto *copyRight = new QPushButton(tr("Copy right difference (hex)"), this);
+    copyLeft->setObjectName(QStringLiteral("hexCopyLeftDifference"));
+    copyRight->setObjectName(QStringLiteral("hexCopyRightDifference"));
+    // Mouse copying must not steal the current byte/search focus. Tab and
+    // keyboard activation remain available.
+    copyLeft->setFocusPolicy(Qt::TabFocus);
+    copyRight->setFocusPolicy(Qt::TabFocus);
+    copyRow->addWidget(copyLeft);
+    copyRow->addWidget(copyRight);
+    auto *copyFeedback = new QLabel(this);
+    copyFeedback->setObjectName(QStringLiteral("hexCopyDifferenceStatus"));
+    // Keep the same one-line space for help, failure and success. A copy
+    // must not resize the panes or change the current scroll location.
+    copyFeedback->setWordWrap(false);
+    copyFeedback->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    copyFeedback->setMinimumWidth(0);
+    copyFeedback->setMinimumHeight(copyFeedback->fontMetrics().height() + 2);
+    copyRow->addWidget(copyFeedback, 1);
+    layout->addLayout(copyRow);
+    const auto setCopyFeedback = [copyFeedback](const QString &message) {
+        copyFeedback->setText(message);
+        copyFeedback->setToolTip(message);
+    };
+    const auto updateCopyActions = [this, copyLeft, copyRight, setCopyFeedback] {
+        const bool loaded = m_session && m_session->state() == CompareSession::State::Open
+            && m_session->comparison().isLoaded();
+        const qint64 offset = loaded ? m_session->currentOffset() : -1;
+        const bool differing = loaded && m_session->comparison().differs(offset);
+        QString help;
+        if (!loaded) help = tr("Open two binary files before copying a difference.");
+        else if (m_session->comparison().extent() == 0) help = tr("Empty files: no difference to copy.");
+        else if (!differing) help = tr("Select a byte in a difference region to copy its complete region.");
+        else help = tr("Copy the complete current difference from an available side (up to 1 MiB).");
+        for (auto *button : {copyLeft, copyRight}) {
+            const bool left = button == copyLeft;
+            // A cheap current-byte check is enough here. Do not scan the
+            // full contiguous region on every caret or navigation update.
+            const bool present = differing && offset < m_session->comparison().size(left);
+            button->setEnabled(present);
+            button->setToolTip(!differing ? help : !present
+                ? tr("The current byte is missing on this side (EOF).")
+                : tr("Copy the full current difference from this loaded snapshot as spaced hexadecimal bytes."));
+        }
+        setCopyFeedback(help);
+    };
+    const auto copyDifference = [this, setCopyFeedback](bool left) {
+        if (!m_session || m_session->state() != CompareSession::State::Open || !m_session->comparison().isLoaded()) {
+            setCopyFeedback(tr("Open two binary files before copying a difference."));
+            return;
+        }
+        const auto &snapshot = m_session->comparison();
+        const auto region = snapshot.differenceAt(m_session->currentOffset());
+        if (!region.isValid()) {
+            setCopyFeedback(tr("Select a byte in a difference region to copy its complete region."));
+            return;
+        }
+        if (region.length > Hex::Comparison::MaximumReadBytes) {
+            setCopyFeedback(tr("Difference exceeds the 1 MiB copy limit; nothing copied."));
+            return;
+        }
+        const qint64 size = snapshot.size(left);
+        if (region.offset >= size || region.length > size - region.offset) {
+            setCopyFeedback(tr("The complete difference is not present on this side (EOF); nothing copied."));
+            return;
+        }
+        QString error;
+        const QByteArray bytes = snapshot.read(left, region.offset, int(region.length), &error);
+        if (!error.isEmpty() || bytes.size() != region.length) {
+            setCopyFeedback(tr("Cannot read the complete difference snapshot; nothing copied."));
+            return;
+        }
+        const QString text = QString::fromLatin1(bytes.toHex(' ').toUpper());
+        // Update only our dedicated feedback, never the shared session
+        // status or search state. Set it before the clipboard signal, which
+        // could synchronously close the session or view.
+        setCopyFeedback(tr("Copied %1 difference at 0x%2 (%3 bytes).")
+            .arg(left ? tr("left") : tr("right"))
+            .arg(QString::number(region.offset, 16).toUpper()).arg(region.length));
+        QApplication::clipboard()->setText(text, QClipboard::Clipboard);
+    };
+    connect(copyLeft, &QPushButton::clicked, this, [copyDifference] { copyDifference(true); });
+    connect(copyRight, &QPushButton::clicked, this, [copyDifference] { copyDifference(false); });
+    connect(session, &HexCompareSession::comparisonChanged, this, updateCopyActions);
+    connect(session, &HexCompareSession::currentOffsetChanged, this, updateCopyActions);
+    connect(session, &CompareSession::stateChanged, this, updateCopyActions);
+    updateCopyActions();
+
     m_error = new QLabel(this); m_error->setObjectName(QStringLiteral("hexError")); m_error->setWordWrap(true);
     m_error->setStyleSheet(QStringLiteral("color: #b42318")); m_error->hide(); layout->addWidget(m_error);
     const auto jump = [this] {
