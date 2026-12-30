@@ -25,6 +25,7 @@
 #include <QTableView>
 #include <QTemporaryDir>
 #include <QThread>
+#include <QWindow>
 #include <atomic>
 #include <cmath>
 #include "blameview.h"
@@ -272,36 +273,113 @@ int selectedBlameSpanStart(BlameView &view)
 
 bool chooseBlameCombo(BlameView &view, QComboBox *combo, int row)
 {
-    if (!combo || row < 0 || row >= combo->count() || !combo->isVisible() || !combo->isEnabled()) return false;
-    if (combo->currentIndex() == row) return true;
+    // Diagnostic only: capture native states in memory at the same event
+    // boundaries and print after the original outcome is known. Do not
+    // insert settling, activation, focus changes or a second gesture.
+    struct Trace {
+        QStringList lines;
+        bool ok = false;
+        ~Trace() {
+            qInfo() << "BLAME-COMBO outcome" << ok;
+            for (const auto &line : lines) qInfo().noquote() << "BLAME-COMBO" << line;
+        }
+    } trace;
+    const auto capture = [&](const QString &stage, QAbstractItemView *popup = nullptr,
+                             QSignalSpy *activated = nullptr, QSignalSpy *changed = nullptr) {
+        QString data;
+        {
+            QDebug log(&data);
+            log.noquote() << stage << "requested row=" << row << "owner rect=" << view.rect()
+                << "owner active=" << view.isActiveWindow()
+                << "app active/focus/popup=" << QApplication::activeWindow() << QApplication::focusWidget()
+                << QApplication::activePopupWidget() << "native focus window=" << QGuiApplication::focusWindow()
+                << "owner native active=" << (view.windowHandle() && view.windowHandle()->isActive());
+            if (combo) {
+                const QPoint center = combo->mapTo(&view, combo->rect().center());
+                log << "combo=" << combo->objectName() << "index/count/data=" << combo->currentIndex()
+                    << combo->count() << combo->itemData(row) << "visible/enabled/focus=" << combo->isVisible()
+                    << combo->isEnabled() << combo->hasFocus() << "owner hit=" << view.childAt(center)
+                    << "combo rect/visible=" << combo->rect() << combo->visibleRegion().boundingRect();
+            }
+            if (popup) {
+                log << "popup visible/focus=" << popup->isVisible() << popup->hasFocus()
+                    << "popup index=" << popup->currentIndex()
+                    << "popup window/active=" << popup->window()
+                    << (popup->window()->windowHandle() && popup->window()->windowHandle()->isActive())
+                    << "popup viewport=" << popup->viewport()->rect();
+            }
+            if (activated && changed)
+                log << "activated/changed=" << activated->size() << changed->size()
+                    << (activated->isEmpty() ? QVariantList() : activated->first())
+                    << (changed->isEmpty() ? QVariantList() : changed->first());
+        }
+        trace.lines.append(data);
+    };
+    const bool validCombo = combo && row >= 0 && row < combo->count() && combo->isVisible() && combo->isEnabled();
+    const bool alreadySelected = validCombo && combo->currentIndex() == row;
+    capture(validCombo ? QStringLiteral("preconditions satisfied") : QStringLiteral("preconditions failed"));
+    if (!validCombo) return false;
+    if (alreadySelected) { trace.ok = true; return true; }
     view.activateWindow();
-    if (!QTest::qWaitForWindowActive(&view)) return false;
-    const int original = combo->currentIndex();
+    const bool ownerActive = QTest::qWaitForWindowActive(&view);
+    const int original = ownerActive ? combo->currentIndex() : -1;
+    capture(ownerActive ? QStringLiteral("owner activation accepted") : QStringLiteral("owner activation failed"));
+    if (!ownerActive) return false;
     QSignalSpy activated(combo, QOverload<int>::of(&QComboBox::activated));
     QSignalSpy changed(combo, QOverload<int>::of(&QComboBox::currentIndexChanged));
     QTest::mouseClick(combo, Qt::LeftButton);
     auto *popup = combo->view();
     QApplication::processEvents();
-    if (!popup || !popup->isVisible() || !popup->hasFocus()) return false;
+    const bool popupReady = popup && popup->isVisible() && popup->hasFocus();
+    capture(popupReady ? QStringLiteral("popup ready after original event processing")
+                       : QStringLiteral("popup not ready after original event processing"), popup, &activated, &changed);
+    if (!popupReady) return false;
     const auto pending = [&] {
         return popup->isVisible() && popup->hasFocus() && combo->currentIndex() == original
             && activated.isEmpty() && changed.isEmpty();
     };
     QTest::keyClick(popup, Qt::Key_Home);
-    if (!pending() || popup->currentIndex().row() != 0) return false;
+    const bool homeAccepted = pending() && popup->currentIndex().row() == 0;
+    capture(homeAccepted ? QStringLiteral("Home accepted") : QStringLiteral("Home failed"),
+            popup, &activated, &changed);
+    if (!homeAccepted) return false;
     for (int step = 1; step <= row; ++step) {
         QTest::keyClick(popup, Qt::Key_Down);
-        if (!pending() || popup->currentIndex().row() != step) return false;
+        const bool downAccepted = pending() && popup->currentIndex().row() == step;
+        capture(QStringLiteral("Down %1 %2").arg(step).arg(downAccepted ? QStringLiteral("accepted")
+                                                                      : QStringLiteral("failed")),
+                popup, &activated, &changed);
+        if (!downAccepted) return false;
     }
     QApplication::processEvents();
     const QModelIndex index = combo->model()->index(row, combo->modelColumn(), combo->rootModelIndex());
     const QRect hit = popup->visualRect(index).intersected(popup->viewport()->rect());
-    if (!pending() || popup->currentIndex() != index || hit.isEmpty()
-        || popup->indexAt(hit.center()) != index) return false;
+    // Preserve the original short-circuit and evaluate the actual hit
+    // exactly once, only if the old preceding conditions permit it.
+    const bool indexAtEvaluated = pending() && popup->currentIndex() == index && !hit.isEmpty();
+    QModelIndex actualIndex;
+    if (indexAtEvaluated) actualIndex = popup->indexAt(hit.center());
+    const bool targetAccepted = indexAtEvaluated && actualIndex == index;
+    capture(targetAccepted ? QStringLiteral("target accepted") : QStringLiteral("target failed"),
+            popup, &activated, &changed);
+    {
+        QString data;
+        {
+            QDebug log(&data);
+            log << "target index" << index << "hit rect" << hit << "indexAt evaluated" << indexAtEvaluated;
+            if (indexAtEvaluated) log << "actual indexAt" << actualIndex;
+            else log << "indexAt not evaluated";
+        }
+        trace.lines.append(data);
+    }
+    if (!targetAccepted) return false;
     QTest::keyClick(popup, Qt::Key_Return);
-    return combo->currentIndex() == row && !popup->isVisible()
+    trace.ok = combo->currentIndex() == row && !popup->isVisible()
         && activated.size() == 1 && activated.first().first().toInt() == row
         && changed.size() == 1 && changed.first().first().toInt() == row;
+    capture(trace.ok ? QStringLiteral("Return accepted") : QStringLiteral("Return failed"),
+            popup, &activated, &changed);
+    return trace.ok;
 }
 
 bool typeBlamePrefix(BlameView &view, QLineEdit *edit, const QString &value)
