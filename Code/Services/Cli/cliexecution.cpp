@@ -18,22 +18,41 @@ namespace LqCompare { namespace Cli {
 namespace {
 constexpr int MaximumDetailRows = 4096;
 
+QJsonObject changeRange(const Text::Block &first, const Text::Block &last)
+{
+    const int left = last.leftStart + last.leftCount - first.leftStart;
+    const int right = last.rightStart + last.rightCount - first.rightStart;
+    return {{"change", !left ? "insert" : !right ? "delete" : "replace"},
+            {"leftStart", first.leftStart + 1}, {"leftCount", left},
+            {"rightStart", first.rightStart + 1}, {"rightCount", right}};
+}
+
 void addTextDetails(QJsonObject &summary, const Text::Result &compared,
                     const QVector<Text::DifferenceRun> &runs)
 {
     QJsonArray rows;
     for (const auto &run : runs) {
         if (rows.size() == MaximumDetailRows) break;
-        const auto &first = compared.blocks.at(run.firstBlock);
-        const auto &last = compared.blocks.at(run.lastBlock);
-        const int left = last.leftStart + last.leftCount - first.leftStart;
-        const int right = last.rightStart + last.rightCount - first.rightStart;
-        rows.append(QJsonObject{{"change", !left ? "insert" : !right ? "delete" : "replace"},
-                                {"leftStart", first.leftStart + 1}, {"leftCount", left},
-                                {"rightStart", first.rightStart + 1}, {"rightCount", right}});
+        rows.append(changeRange(compared.blocks.at(run.firstBlock), compared.blocks.at(run.lastBlock)));
     }
     summary.insert("changes", rows);
     summary.insert("truncated", rows.size() != runs.size());
+
+    // 保留整处改动的口径，另列连续同类行的范围，明细截断后仍累计全部行数。
+    QJsonArray lineChanges;
+    int inserted = 0, deleted = 0, modified = 0;
+    for (int index : compared.differences) {
+        const auto &block = compared.blocks.at(index);
+        if (block.change == Text::Change::Insert) inserted += block.rightCount;
+        else if (block.change == Text::Change::Delete) deleted += block.leftCount;
+        else modified += block.leftCount;
+        if (lineChanges.size() < MaximumDetailRows) lineChanges.append(changeRange(block, block));
+    }
+    summary.insert("lineChanges", lineChanges);
+    summary.insert("lineChangesTruncated", lineChanges.size() != compared.differences.size());
+    summary.insert("insertedLines", inserted);
+    summary.insert("deletedLines", deleted);
+    summary.insert("modifiedLines", modified);
 }
 
 QString detailTable(const QJsonArray &entries)
