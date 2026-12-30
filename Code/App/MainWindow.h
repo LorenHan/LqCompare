@@ -10,6 +10,7 @@
 
 class QDockWidget;
 class QLabel;
+class QMenu;
 class QPlainTextEdit;
 
 namespace LqCompare {
@@ -63,6 +64,8 @@ private:
     void registerCommands();
     void setupDocks();
     void setupStatusBar();
+    void populateTabTools(QMenu *menu);
+    void reopenComparison();
     void refreshTitle();
     void chooseFiles();
     void registerSessionTypes();
@@ -106,6 +109,7 @@ private:
     int m_untitledCounter = 0;
     int m_logSink = 0;
     QHash<CompareSession *, SessionDocument> m_documents;
+    QList<SessionDocument> m_closedSessions;
     QJsonArray m_recent;
     SessionTypeRegistry m_sessionTypes;
     Settings::OptionsRepository *m_options = nullptr;

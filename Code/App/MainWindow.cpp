@@ -65,6 +65,8 @@
 #include <QFileInfo>
 #include <QLabel>
 #include <QMessageBox>
+#include <QMenu>
+#include <QShortcut>
 #include <QPlainTextEdit>
 #include <QStandardPaths>
 #include <QStatusBar>
@@ -85,6 +87,13 @@ QString icon(const char *name)
     return QStringLiteral(":/Pictures/") + QLatin1String(name);
 }
 
+bool canReuseInputs(CompareSession *session)
+{
+    return session && !session->isDirty() && session->property("openedSuccessfully").toBool()
+        && !session->property("transientSource").toBool() && session->typeId() != "registry"
+        && !session->typeId().endsWith("-merge");
+}
+
 } // namespace
 
 MainWindow::MainWindow(QWidget *parent) : RibbonWindow(parent)
@@ -96,6 +105,16 @@ MainWindow::MainWindow(QWidget *parent) : RibbonWindow(parent)
     setupQuickAccessBar();
     setupDocks();
     setupStatusBar();
+    m_sessions->installTabTools();
+    connect(m_sessions, &SessionArea::populateTabTools, this, &MainWindow::populateTabTools);
+    connect(m_sessions, &SessionArea::sessionClosing, this, [this](CompareSession *session) {
+        if (!canReuseInputs(session) || m_waitMode) return;
+        const auto document = documentFor(session);
+        if (document.leftPath.isEmpty() || document.rightPath.isEmpty()) return;
+        m_closedSessions.prepend(document);
+        if (m_closedSessions.size() > 20) m_closedSessions.removeLast();
+    });
+    new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_T), this, [this] { reopenComparison(); });
     for (const auto *entry : m_sessionTypes.entries())
         m_sessions->homePage()->setTypeAvailable(entry->type.id, entry->hasFactory() && entry->isAvailableHere(),
                                                entry->isAvailableHere() ? tr("This comparison type is not yet available.") : tr("Windows only"));
@@ -801,6 +820,71 @@ CompareSession *MainWindow::openDocument(const SessionDocument &document, const 
     applyContentFont();
     refreshTitle();
     return session;
+}
+
+void MainWindow::reopenComparison()
+{
+    if (m_closedSessions.isEmpty()) return;
+    const auto document = m_closedSessions.takeFirst();
+    openDocument(document);
+}
+
+void MainWindow::populateTabTools(QMenu *menu)
+{
+    menu->addAction(tr("Reopen closed comparison\tCtrl+Shift+T"), this,
+                    &MainWindow::reopenComparison)->setEnabled(!m_closedSessions.isEmpty());
+    const QPointer<CompareSession> session(m_sessions->currentSession());
+    if (!canReuseInputs(session) || m_waitMode) return;
+    const auto source = documentFor(session);
+    if (source.leftPath.isEmpty() || source.rightPath.isEmpty()) return;
+    const auto available = [this, session] {
+        return session && m_sessions->currentSession() == session && canReuseInputs(session);
+    };
+    menu->addSeparator();
+    menu->addAction(tr("Duplicate comparison"), this, [this, available, source] {
+        if (available()) openDocument(source);
+    });
+    menu->addAction(tr("Swap sides in new tab"), this, [this, available, source] {
+        if (!available()) return;
+        auto reversed = source;
+        reversed.title.clear();
+        reversed.leftPath.swap(reversed.rightPath);
+        const auto swapSetting = [&reversed](const QString &a, const QString &b) {
+            const auto left = reversed.settings.take(a);
+            const auto right = reversed.settings.take(b);
+            if (left.isValid()) reversed.settings.insert(b, left);
+            if (right.isValid()) reversed.settings.insert(a, right);
+        };
+        swapSetting("text.leftEncoding", "text.rightEncoding");
+        swapSetting("session.leftReadOnly", "session.rightReadOnly");
+        openDocument(reversed);
+    });
+    menu->addAction(tr("Copy input paths"), this, [available, source] {
+        if (available()) QApplication::clipboard()->setText(QDir::toNativeSeparators(source.leftPath)
+            + QLatin1Char('\n') + QDir::toNativeSeparators(source.rightPath));
+    });
+    if (source.typeId == "folder") return;
+    const bool readOnly = source.settings.value("session.leftReadOnly").toBool()
+        || source.settings.value("session.rightReadOnly").toBool();
+    auto *views = menu->addMenu(tr("Compare using"));
+    const QStringList types{"text", "hex", "picture", "table", "archive", "media", "version"};
+    for (const auto &id : types) {
+        const auto *entry = m_sessionTypes.find(id);
+        if (id == source.typeId || !entry || !entry->hasFactory() || !entry->isAvailableHere()) continue;
+        if (readOnly && id != "text") continue;
+        views->addAction(entry->type.englishName, this, [this, available, source, id] {
+            if (!available()) return;
+            auto document = source;
+            document.typeId = id;
+            document.title.clear();
+            openDocument(document);
+        });
+    }
+    views->menuAction()->setVisible(!views->actions().isEmpty());
+    menu->addAction(tr("Compare parent folders"), this, [this, available, source] {
+        if (available()) openComparison("folder", QFileInfo(source.leftPath).absolutePath(),
+                                       QFileInfo(source.rightPath).absolutePath());
+    })->setEnabled(!readOnly);
 }
 
 void MainWindow::chooseFiles()

@@ -3,7 +3,16 @@
 #include "homepage.h"
 
 #include <QApplication>
+#include <QDialog>
+#include <QInputDialog>
+#include <QLineEdit>
+#include <QListWidget>
 #include <QMenu>
+#include <QMouseEvent>
+#include <QShortcut>
+#include <QToolButton>
+#include <QVBoxLayout>
+#include <algorithm>
 #include <QMessageBox>
 #include <QPainter>
 #include <QPointer>
@@ -134,10 +143,184 @@ SessionArea::SessionArea(QWidget *parent) : QTabWidget(parent)
             if (!m_sessions.contains(page)) continue;
             if (choice == all || (choice == close && page == selected.data())
                 || (choice == others && page != selected.data())
-                || (choice == right && i > selectedIndex)) pages.append(page);
+                || (choice == right && i > selectedIndex)) {
+                if (choice == close || !page->property("tabPinned").toBool()) pages.append(page);
+            }
         }
         closePages(pages);
     });
+}
+
+void SessionArea::installTabTools()
+{
+    auto *button = new QToolButton(this);
+    button->setObjectName("sessionTools");
+    button->setText(tr("Tabs"));
+    button->setPopupMode(QToolButton::InstantPopup);
+    auto *menu = new QMenu(button);
+    button->setMenu(menu);
+    setCornerWidget(button);
+    connect(menu, &QMenu::aboutToShow, this, [this, menu] { buildTabTools(menu); });
+    tabBar()->installEventFilter(this);
+    m_activePage = currentWidget();
+    connect(this, &QTabWidget::currentChanged, this, [this] {
+        if (m_activePage == currentWidget()) return;
+        if (m_sessions.contains(m_activePage)) m_previousPage = m_activePage;
+        m_activePage = currentWidget();
+    });
+    new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_L), this, [this] { switchSession(); });
+    new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_QuoteLeft), this, [this] {
+        if (m_sessions.contains(m_previousPage)) setCurrentWidget(m_previousPage);
+    });
+    for (int i = 1; i <= 9; ++i) {
+        new QShortcut(QKeySequence(Qt::CTRL | (Qt::Key_0 + i)), this, [this, i] {
+            if (sessionAt(i)) setCurrentIndex(i);
+        });
+    }
+}
+
+bool SessionArea::eventFilter(QObject *object, QEvent *event)
+{
+    if (object == tabBar() && (event->type() == QEvent::MouseButtonPress
+                               || event->type() == QEvent::MouseButtonRelease)) {
+        auto *mouse = static_cast<QMouseEvent *>(event);
+        if (mouse->button() == Qt::MiddleButton) {
+            const int index = tabBar()->tabAt(mouse->pos());
+            if (event->type() == QEvent::MouseButtonPress) {
+                m_middlePress = widget(index);
+            } else {
+                const auto pressed = m_middlePress;
+                m_middlePress.clear();
+                if (pressed && pressed == widget(index) && sessionAt(index)
+                    && !pressed->property("tabPinned").toBool()) closeSession(index);
+            }
+            return true;
+        }
+    }
+    return QTabWidget::eventFilter(object, event);
+}
+
+void SessionArea::switchSession()
+{
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Switch comparison"));
+    dialog.resize(480, 360);
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *search = new QLineEdit(&dialog);
+    search->setPlaceholderText(tr("Filter by tab title or comparison type"));
+    auto *list = new QListWidget(&dialog);
+    layout->addWidget(search);
+    layout->addWidget(list);
+    QVector<QPointer<QWidget>> pages;
+    for (int i = 1; i < count(); ++i) {
+        auto *session = sessionAt(i);
+        if (!session) continue;
+        pages.append(widget(i));
+        list->addItem(QStringLiteral("%1   [%2]").arg(tabText(i), session->typeId()));
+    }
+    list->setCurrentRow(0);
+    connect(search, &QLineEdit::textChanged, list, [list](const QString &query) {
+        int first = -1;
+        for (int row = 0; row < list->count(); ++row) {
+            auto *item = list->item(row);
+            item->setHidden(!item->text().contains(query, Qt::CaseInsensitive));
+            if (!item->isHidden() && first == -1) first = row;
+        }
+        list->setCurrentRow(first);
+    });
+    connect(search, &QLineEdit::returnPressed, &dialog, [&dialog, list] {
+        if (list->currentItem()) dialog.accept();
+    });
+    connect(list, &QListWidget::itemActivated, &dialog, &QDialog::accept);
+    if (dialog.exec() != QDialog::Accepted) return;
+    const auto page = pages.value(list->currentRow());
+    if (page && m_sessions.contains(page)) setCurrentWidget(page);
+}
+
+void SessionArea::sortSessions(bool byType)
+{
+    QVector<QPointer<QWidget>> pages;
+    for (int i = 1; i < count(); ++i)
+        if (sessionAt(i)) pages.append(widget(i));
+    std::stable_sort(pages.begin(), pages.end(), [this, byType](QWidget *a, QWidget *b) {
+        if (byType) return m_sessions.value(a)->typeId() < m_sessions.value(b)->typeId();
+        const auto title = [this](QWidget *page) {
+            const auto alias = page->property("tabAlias").toString();
+            return alias.isEmpty() ? m_sessions.value(page)->title() : alias;
+        };
+        return QString::localeAwareCompare(title(a), title(b)) < 0;
+    });
+    int position = 1;
+    for (const auto &page : pages)
+        if (page && m_sessions.contains(page)) tabBar()->moveTab(indexOf(page), position++);
+}
+
+void SessionArea::buildTabTools(QMenu *menu)
+{
+    // clear 仅清除动作，子菜单及其捕获的会话快照也要一起释放。
+    qDeleteAll(menu->findChildren<QMenu *>(QString(), Qt::FindDirectChildrenOnly));
+    menu->clear();
+    auto *find = menu->addAction(tr("Switch comparison…\tCtrl+Shift+L"), this, &SessionArea::switchSession);
+    find->setEnabled(!m_sessions.isEmpty());
+    const auto previous = m_previousPage;
+    menu->addAction(tr("Last active comparison\tCtrl+`"), this, [this, previous] {
+        if (previous && m_sessions.contains(previous)) setCurrentWidget(previous);
+    })->setEnabled(m_sessions.contains(previous) && previous != currentWidget());
+    menu->addAction(tr("Home"), this, [this] { setCurrentWidget(m_home); });
+    emit populateTabTools(menu);
+    const QPointer<QWidget> page(currentWidget());
+    const QPointer<CompareSession> session(currentSession());
+    if (!session) return;
+    const auto attached = [this, page, session] {
+        return page && session && m_sessions.value(page) == session.data();
+    };
+    menu->addSeparator();
+    menu->addAction(tr("Rename tab…"), this, [this, page, session, attached] {
+        if (!attached()) return;
+        bool ok = false;
+        const auto label = QInputDialog::getText(this, tr("Rename tab"), tr("Label (clear to restore the title)"),
+            QLineEdit::Normal, page->property("tabAlias").toString(), &ok);
+        if (!ok || !attached()) return;
+        page->setProperty("tabAlias", label.trimmed());
+        updateLabel(session);
+    });
+    const bool pinned = page->property("tabPinned").toBool();
+    auto *pin = menu->addAction(pinned ? tr("Unpin tab") : tr("Pin against bulk close"), this,
+        [this, page, session, attached, pinned] {
+            if (!attached()) return;
+            page->setProperty("tabPinned", !pinned);
+            updateLabel(session);
+        });
+    pin->setObjectName("pinSession");
+    auto *arrange = menu->addMenu(tr("Arrange tabs"));
+    arrange->addAction(tr("Move to front"), this, [this, page, attached] {
+        if (attached()) tabBar()->moveTab(indexOf(page), 1);
+    });
+    arrange->addAction(tr("Move to end"), this, [this, page, attached] {
+        if (attached()) tabBar()->moveTab(indexOf(page), count() - 1);
+    });
+    arrange->addAction(tr("Sort by title"), this, [this] { sortSessions(false); });
+    arrange->addAction(tr("Group by comparison type"), this, [this] { sortSessions(true); });
+    enum class Scope { Left, Clean, SameType, OtherTypes };
+    const auto closeGroup = [this, menu, page, session, attached](const QString &title, Scope scope) {
+        menu->addAction(title, this, [this, page, session, attached, scope] {
+            if (!attached()) return;
+            QList<QWidget *> pages;
+            for (int i = 1; i < count(); ++i) {
+                auto *other = sessionAt(i);
+                if (!other || other == session || widget(i)->property("tabPinned").toBool()) continue;
+                const bool sameType = other->typeId() == session->typeId();
+                if ((scope == Scope::Left && i < indexOf(page)) || (scope == Scope::Clean && !other->isDirty())
+                    || (scope == Scope::SameType && sameType) || (scope == Scope::OtherTypes && !sameType))
+                    pages.append(widget(i));
+            }
+            closePages(pages);
+        });
+    };
+    closeGroup(tr("Close to the left"), Scope::Left);
+    closeGroup(tr("Close other unmodified tabs"), Scope::Clean);
+    closeGroup(tr("Close others of this type"), Scope::SameType);
+    closeGroup(tr("Close other comparison types"), Scope::OtherTypes);
 }
 
 int SessionArea::addSession(CompareSession *session)
@@ -185,7 +368,10 @@ void SessionArea::updateLabel(CompareSession *session)
 {
     const int index = indexOf(session->widget());
     if (index < 0) return;
-    setTabText(index, session->title() + (session->isDirty() ? QStringLiteral(" *") : QString()));
+    QString label = widget(index)->property("tabAlias").toString();
+    if (label.isEmpty()) label = session->title();
+    if (widget(index)->property("tabPinned").toBool()) label.prepend(QStringLiteral("[P] "));
+    setTabText(index, label + (session->isDirty() ? QStringLiteral(" *") : QString()));
     setTabToolTip(index, session->title());
     if (session == currentSession()) emit activeSessionStateChanged();
 }

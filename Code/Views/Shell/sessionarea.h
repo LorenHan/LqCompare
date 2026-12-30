@@ -10,6 +10,7 @@
 // ——moc 需要看到完整定义才能把参数类型写进元对象。（同层 Views -> Views，合规。）
 #include "comparesession.h"
 
+class QMenu;
 namespace LqCompare {
 class HomePage;
 class CompareSession;
@@ -32,11 +33,13 @@ public:
     bool closeSession(int index);
     bool closeAllSessions();
     void setClosePrompt(ClosePrompt prompt);
+    void installTabTools();
 
 public slots:
     void closeCurrentSession();
 
 signals:
+    void populateTabTools(QMenu *menu);
     void sessionCountChanged(int count);
     void sessionClosing(LqCompare::CompareSession *session);
     void activeSessionChanged(LqCompare::CompareSession *session);
@@ -46,6 +49,13 @@ signals:
     void errorReported(const QString &message, const QString &detail);
 
 private:
+    bool eventFilter(QObject *object, QEvent *event) override;
+    void buildTabTools(QMenu *menu);
+    void switchSession();
+    void sortSessions(bool byType);
+    QPointer<QWidget> m_previousPage;
+    QPointer<QWidget> m_activePage;
+    QPointer<QWidget> m_middlePress;
     struct CloseTarget {
         QPointer<QWidget> page;
         QPointer<CompareSession> session;
