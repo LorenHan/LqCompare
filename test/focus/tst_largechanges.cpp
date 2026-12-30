@@ -92,6 +92,29 @@ private slots:
         QCOMPARE(inserted, 30);
     }
 
+    void repeatedKeysAndInterleavedInsertions()
+    {
+        QVector<Line> a, b;
+        for (int i = 0; i < 600; ++i) {
+            const QString key = i % 2 ? "x" : "field + field";
+            a.append({key + " = 1", Eol::LF});
+            b.append({"extra", Eol::LF});
+            b.append({key + " = 2", Eol::LF});
+        }
+        const auto result = compare(a, b);
+        QVERIFY(result.similarityPairingLimited);
+        checkCoverage(result, 600, 1200);
+        QCOMPARE(result.rows.size(), 1200);
+        for (int i = 0; i < 600; ++i) {
+            QCOMPARE(result.rows.at(2 * i).change, Change::Insert);
+            QCOMPARE(result.rows.at(2 * i + 1).change, Change::Replace);
+            QCOMPARE(result.rows.at(2 * i + 1).leftLine, i);
+        }
+        CompareOptions strict;
+        strict.similarityThreshold = 100;
+        QCOMPARE(compare(a, b, strict).rows.size(), 1800);
+    }
+
     void budgetStillFindsCommonIslands()
     {
         QVector<Line> a, b;
@@ -119,6 +142,31 @@ private slots:
             }
         QCOMPARE(same, 2);
         QCOMPARE(result.ignoredBlocks, 1);
+    }
+
+    void similarityMatchesFullMatrix()
+    {
+        QRandomGenerator random(829);
+        const auto line = [&random](int length) {
+            QString text;
+            for (int i = 0; i < length; ++i) text.append(QChar('a' + random.bounded(5)));
+            return text;
+        };
+        for (int sample = 0; sample < 400; ++sample) {
+            const auto a = line(random.bounded(1, 55));
+            const auto b = line(random.bounded(1, 180));
+            QVector<QVector<int>> matrix(a.size() + 1, QVector<int>(b.size() + 1, 0));
+            for (int i = 0; i < a.size(); ++i) {
+                for (int j = 0; j < b.size(); ++j) {
+                    matrix[i + 1][j + 1] = a[i] == b[j] ? matrix[i][j] + 1
+                        : qMax(matrix[i][j + 1], matrix[i + 1][j]);
+                }
+            }
+            const auto score = qRound(200.0 * matrix.last().last() / (a.size() + b.size()));
+            const int expected = a == b ? 100 : qMin(99, score);
+            QCOMPARE(lineSimilarityPercent(a, b), expected);
+            QCOMPARE(lineSimilarityPercent(b, a), expected);
+        }
     }
 
     void overflowAndStrictThreshold()

@@ -239,8 +239,8 @@ void recoverEqualLines(const QVector<QString> &a, const QVector<QString> &b, Ali
     }
 }
 
-// 大量增删夹着少量改写时，完整相似度矩阵会超出预算。先找两侧各出现
-// 一次的标识符和行首尾片段，再核对实际相似度，不能把邻接位置当成证据。
+// 大量增删夹着少量改写时，先按两侧出现次数相同的标识符和行首尾片段
+// 建立候选，再核对实际相似度。每个特征在同一行只计一次。
 QStringList lineFeatures(const QString &text)
 {
     QStringList features;
@@ -251,7 +251,10 @@ QStringList lineFeatures(const QString &text)
         if (!text[i].isLetterOrNumber() && text[i] != '_') { ++i; continue; }
         const int start = i++;
         while (i < text.size() && (text[i].isLetterOrNumber() || text[i] == '_')) ++i;
-        if (i - start >= 2 && i - start <= 64) features.append(text.mid(start, i - start));
+        const int length = i - start;
+        if (length > 64 || (length == 1 && !text[start].isLetter())) continue;
+        const auto token = text.mid(start, length);
+        if (!features.contains(token)) features.append(token);
     }
     return features;
 }
@@ -265,22 +268,28 @@ QVector<SimilarityPair> sparsePairs(const QVector<QString> &a, const QVector<QSt
         const QString &key = small != flip ? a[range.a + row] : b[range.b + row];
         return key.left(key.size() - 2); // 去掉对齐键末尾的分隔符与行尾标记。
     };
-    struct Occurrence { int small = -1; int large = -1; };
+    struct Occurrence {
+        int smallCount = 0;
+        int largeCount = 0;
+        int last = -1;
+        QVector<int> earlier;
+    };
     QHash<QString, Occurrence> index;
     for (int i = 0; i < n; ++i) {
         for (const auto &feature : lineFeatures(text(true, i))) {
             if (index.size() >= 200000 && !index.contains(feature)) continue;
-            auto &row = index[feature].small;
-            if (row == -1) row = i;
-            else if (row != i) row = -2;
+            ++index[feature].smallCount;
         }
     }
-    for (int j = 0; j < m && !index.isEmpty(); ++j) {
+    // 逆序记录位置，取出时按原始行序一一对应。唯一特征无需单独分配数组。
+    for (int j = m - 1; j >= 0 && !index.isEmpty(); --j) {
         for (const auto &feature : lineFeatures(text(false, j))) {
             auto it = index.find(feature);
-            if (it == index.end() || it->small < 0) continue;
-            if (it->large == -1) it->large = j;
-            else if (it->large != j) it->large = -2;
+            if (it == index.end()) continue;
+            ++it->largeCount;
+            if (it->largeCount > it->smallCount) continue;
+            if (it->last < 0) it->last = j;
+            else it->earlier.append(j);
         }
     }
 
@@ -289,9 +298,10 @@ QVector<SimilarityPair> sparsePairs(const QVector<QString> &a, const QVector<QSt
         const auto source = text(true, i);
         QVector<int> candidates;
         for (const auto &feature : lineFeatures(source)) {
-            const auto hit = index.value(feature);
-            if (hit.small == i && hit.large >= 0 && !candidates.contains(hit.large))
-                candidates.append(hit.large);
+            auto hit = index.find(feature);
+            if (hit == index.end() || hit->smallCount != hit->largeCount) continue;
+            const int j = hit->earlier.isEmpty() ? hit->last : hit->earlier.takeLast();
+            if (!candidates.contains(j)) candidates.append(j);
         }
         // 补上从首尾两端对齐的候选，重复行没有唯一标识符时仍能保留连续的改写。
         if (!candidates.contains(i)) candidates.append(i);

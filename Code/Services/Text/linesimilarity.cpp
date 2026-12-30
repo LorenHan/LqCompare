@@ -1,20 +1,19 @@
 #include "linesimilarity.h"
 
+#include <QVarLengthArray>
 #include <algorithm>
 
 namespace LqCompare { namespace Text {
 namespace {
 
-// 最长公共子序列的**长度**。不需要子序列本身，因此只需要两行滚动数组。
+// 最长公共子序列的长度。只保留上一行，按列原地更新。
 //
 // 公共前后缀先剥掉再算：`LCS(a, b) = 公共前缀 + LCS(中段) + 公共后缀`。
 // 这不是锦上添花的优化，而是这个分值能不能用的前提——本仓比的是源码行，
 // 两行的公共前后缀通常占绝大部分（只差一两个标识符），剥完之后中段常常只剩几个字符。
 // 剥了之后中段的**首尾字符必然与另一侧不同**，所以 DP 不会做无用功。
 //
-// 滚动数组的写法上有一处容易写错：交换之后 `current` 里是上一行的值，
-// 而下一轮会把下标 1..m **全部**重写，因此不需要 `fill(0)`；
-// 下标 0 永远不被写、初值就是 0，这正是一行长度为零时的边界。
+// 短行的工作区放在栈上，避免大段对齐时每一对候选都分配堆内存。
 int longestCommonSubsequenceLength(const QString &left, const QString &right)
 {
     const int shorter = qMin(left.size(), right.size());
@@ -28,16 +27,18 @@ int longestCommonSubsequenceLength(const QString &left, const QString &right)
     const int m = right.size() - prefix - suffix;
     if (n <= 0 || m <= 0) return prefix + suffix;
 
-    QVector<int> previous(m + 1, 0), current(m + 1, 0);
+    QVarLengthArray<int, 128> row(m + 1);
+    std::fill(row.begin(), row.end(), 0);
     for (int i = 0; i < n; ++i) {
         const QChar a = left.at(prefix + i);
+        int diagonal = 0;
         for (int j = 0; j < m; ++j) {
-            current[j + 1] = a == right.at(prefix + j) ? previous[j] + 1
-                                                       : qMax(previous[j + 1], current[j]);
+            const int above = row[j + 1];
+            row[j + 1] = a == right.at(prefix + j) ? diagonal + 1 : qMax(above, row[j]);
+            diagonal = above;
         }
-        previous.swap(current);
     }
-    return prefix + suffix + previous[m];
+    return prefix + suffix + row[m];
 }
 
 // 分值之间的「更好」判定，与配对 DP 的目标函数**共用一处定义**：
@@ -75,7 +76,9 @@ int lineSimilarityPercent(const QString &left, const QString &right, const Compa
     // 浮点舍入在不同平台上分毫不同——分值是**判定**的输入，两边差 0.5 就会
     // 让同一对文件在两台机器上一对是修改、一对是增删。
     if (lcs == a.size() && lcs == b.size()) return MaximumSimilarity;
-    return qMin(MaximumSimilarity - 1, qRound(200.0 * lcs / (a.size() + b.size())));
+    const qint64 length = qint64(a.size()) + b.size();
+    const int percent = int((200LL * lcs + length / 2) / length);
+    return qMin(MaximumSimilarity - 1, percent);
 }
 
 bool isSimilarEnough(int similarityPercent, int threshold)

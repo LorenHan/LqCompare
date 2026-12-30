@@ -69,6 +69,21 @@ class BulkComparisonTests(unittest.TestCase):
             self.assertEqual(result["deletedLines"], removed)
             self.assertEqual(result["modifiedLines"], 4)
 
+    def test_repeated_edits_between_equal_sized_insertions(self):
+        (self.root / "left").write_bytes(b"value = 1\n" * 600)
+        padding = b"extra\n" * 350
+        (self.root / "right").write_bytes(padding + b"value = 2\n" * 600 + padding)
+        forward = self.invoke("--details", "left", "right", code=1)
+        reverse = self.invoke("--details", "right", "left", code=1)
+        for summary, inserted, deleted in [(forward, 700, 0), (reverse, 0, 700)]:
+            self.assertEqual(summary["modifiedLines"], 600)
+            self.assertEqual(summary["insertedLines"], inserted)
+            self.assertEqual(summary["deletedLines"], deleted)
+            self.assertEqual(len(summary["lineChanges"]), 3)
+            self.assertEqual(summary["lineChanges"][1], dict(
+                change="replace", leftStart=1 + deleted // 2, leftCount=600,
+                rightStart=1 + inserted // 2, rightCount=600))
+
     def test_truncated_ranges_keep_full_counts(self):
         # 每行修改前各新增一行，整处改动只有一处，行范围却有 4098 段。
         (self.root / "left").write_bytes("".join(f"item_{i} = 1\n" for i in range(2049)).encode())
