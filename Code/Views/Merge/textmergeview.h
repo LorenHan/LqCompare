@@ -3,6 +3,7 @@
 #include <QPointer>
 #include <QWidget>
 class QAction;
+class QToolBar;
 class QLabel;
 class QListWidget;
 class QPlainTextEdit;
@@ -21,6 +22,9 @@ protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
 private:
     void updateFindActions();
+    void addTools(QToolBar *bar);
+    void goToLine();
+    void goToConflict();
     QPlainTextEdit *activeFindPane() const;
     QString findPaneName(QPlainTextEdit *pane) const;
     bool findInPane(QPlainTextEdit *pane, const QString &text, bool backward, bool caseSensitive);
@@ -42,6 +46,8 @@ private:
     QPlainTextEdit *m_findPane = nullptr;
     QString m_searchText;
     bool m_searchCaseSensitive = false;
+    bool m_searchWholeWords = false;
+    bool m_unresolvedOnly = false;
     int m_outputRevision = -1;
     bool m_refreshing = false;
 };

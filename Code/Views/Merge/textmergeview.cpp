@@ -2,6 +2,13 @@
 #include "textmergesession.h"
 #include "confirmedsavepath.h"
 #include "mergesaveapproval.h"
+#include "../Text/edittools.h"
+
+#include <QApplication>
+#include <QClipboard>
+#include <QInputDialog>
+#include <QMenu>
+#include <QToolButton>
 
 #include <QAction>
 #include <QCheckBox>
@@ -208,6 +215,7 @@ TextMergeView::TextMergeView(TextMergeSession *session, QWidget *parent)
         editor->viewport()->installEventFilter(this);
     }
     m_output->setUndoRedoEnabled(false);
+    addTools(editBar);
     main->setStretchFactor(0, 0); main->setStretchFactor(1, 1);
     main->setSizes({190, 1000});
     connect(showBase, &QAction::toggled, this, [this](bool show) {
@@ -233,6 +241,10 @@ TextMergeView::TextMergeView(TextMergeSession *session, QWidget *parent)
     connect(m_conflicts, &QListWidget::currentRowChanged, this, [this](int row) {
         if (m_refreshing || !m_session || row < 0) return;
         m_session->selectBlock(m_conflicts->item(row)->data(Qt::UserRole).toInt());
+    });
+    connect(m_conflicts, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *item) {
+        // 当前条目被再次双击时，行号没有变化，但各窗格可能已经滚离冲突。
+        if (m_session && !m_refreshing) m_session->selectBlock(item->data(Qt::UserRole).toInt());
     });
     connect(m_output, &QPlainTextEdit::textChanged, this, [this] {
         if (m_refreshing || !m_session) return;
@@ -267,6 +279,114 @@ TextMergeView::TextMergeView(TextMergeSession *session, QWidget *parent)
     refresh();
     highlight(true);
 }
+void TextMergeView::addTools(QToolBar *bar)
+{
+    auto *menu = new QMenu(tr("Merge tools"), bar);
+    menu->setObjectName(QStringLiteral("mergeTools"));
+    bar->addAction(menu->menuAction());
+    if (auto *button = qobject_cast<QToolButton *>(bar->widgetForAction(menu->menuAction())))
+        button->setPopupMode(QToolButton::InstantPopup);
+    addEditorTools(menu->addMenu(tr("Edit output")), m_output);
+    const auto command = [menu](const QString &label, const QString &name) {
+        auto *action = menu->addAction(label);
+        action->setObjectName(name);
+        return action;
+    };
+    auto *first = command(tr("First conflict"), QStringLiteral("mergeFirstConflict"));
+    auto *last = command(tr("Last conflict"), QStringLiteral("mergeLastConflict"));
+    connect(first, &QAction::triggered, m_session.data(), &TextMergeSession::firstConflict);
+    connect(last, &QAction::triggered, m_session.data(), &TextMergeSession::lastConflict);
+    connect(command(tr("Go to conflict…"), QStringLiteral("mergeGoToConflict")), &QAction::triggered,
+            this, &TextMergeView::goToConflict);
+    connect(command(tr("Go to line in active pane…"), QStringLiteral("mergeGoToLine")), &QAction::triggered,
+            this, &TextMergeView::goToLine);
+    auto *include = command(tr("Navigate resolved conflicts too"), QStringLiteral("mergeIncludeResolved"));
+    include->setCheckable(true);
+    connect(include, &QAction::toggled, m_session.data(), &TextMergeSession::setIncludeResolved);
+    auto *advance = command(tr("Advance after resolving"), QStringLiteral("mergeAutoAdvance"));
+    advance->setCheckable(true);
+    connect(advance, &QAction::toggled, m_session.data(), &TextMergeSession::setAutoAdvance);
+    auto *filter = command(tr("List unresolved conflicts only"), QStringLiteral("mergeUnresolvedOnly"));
+    filter->setCheckable(true);
+    connect(filter, &QAction::toggled, this, [this](bool enabled) {
+        m_unresolvedOnly = enabled;
+        refresh();
+    });
+    auto *report = command(tr("Copy conflict summary"), QStringLiteral("mergeCopySummary"));
+    connect(report, &QAction::triggered, this, [this] {
+        if (!m_session || m_session->state() != CompareSession::State::Open) return;
+        const auto &blocks = m_session->mergeResult().blocks;
+        const auto &ranges = m_session->outputRanges();
+        QString summary = QStringLiteral("Conflict\tLeft line\tRight line\tStatus\tEdited\n");
+        int ordinal = 0;
+        for (int i = 0; i < blocks.size(); ++i) {
+            if (blocks[i].kind != Merge::Kind::Conflict) continue;
+            summary += QStringLiteral("%1\t%2\t%3\t%4\t%5\n")
+                .arg(++ordinal).arg(blocks[i].leftStart + 1).arg(blocks[i].rightStart + 1)
+                .arg(ranges[i].resolution == Merge::Resolution::Unresolved ? QStringLiteral("Unresolved") : QStringLiteral("Resolved"))
+                .arg(ranges[i].manuallyEdited ? QStringLiteral("Yes") : QStringLiteral("No"));
+        }
+        QApplication::clipboard()->setText(summary);
+        m_session->setStatusText(tr("Copied %1 conflicts as tab-separated text.").arg(ordinal));
+    });
+    menu->addSeparator();
+    auto *whitespace = command(tr("Show spaces and tabs"), QStringLiteral("mergeShowWhitespace"));
+    whitespace->setCheckable(true);
+    connect(whitespace, &QAction::toggled, this, [this](bool show) {
+        for (auto *pane : {m_left, m_base, m_right, m_output}) {
+            auto option = pane->document()->defaultTextOption();
+            auto flags = option.flags();
+            flags.setFlag(QTextOption::ShowTabsAndSpaces, show);
+            option.setFlags(flags);
+            pane->document()->setDefaultTextOption(option);
+        }
+    });
+    auto *wrap = command(tr("Wrap long lines"), QStringLiteral("mergeWrap"));
+    wrap->setCheckable(true);
+    connect(wrap, &QAction::toggled, this, [this](bool enabled) {
+        for (auto *pane : {m_left, m_base, m_right, m_output})
+            pane->setLineWrapMode(enabled ? QPlainTextEdit::WidgetWidth : QPlainTextEdit::NoWrap);
+    });
+    connect(command(tr("Tab width…"), QStringLiteral("mergeTabWidth")), &QAction::triggered, this, [this] {
+        const QPointer<TextMergeView> owner(this);
+        const int space = qMax(1, m_output->fontMetrics().horizontalAdvance(QLatin1Char(' ')));
+        bool accepted = false;
+        const int width = QInputDialog::getInt(this, tr("Tab width"), tr("Columns per tab stop"),
+            qBound(1, qRound(m_output->tabStopDistance() / space), 16), 1, 16, 1, &accepted);
+        if (!owner || !accepted) return;
+        for (auto *pane : {m_left, m_base, m_right, m_output})
+            pane->setTabStopDistance(width * pane->fontMetrics().horizontalAdvance(QLatin1Char(' ')));
+    });
+}
+
+void TextMergeView::goToConflict()
+{
+    if (!m_session || m_session->state() != CompareSession::State::Open) return;
+    const int total = m_session->mergeResult().conflictCount();
+    if (!total) { m_session->setStatusText(tr("No conflicts.")); return; }
+    QPointer<TextMergeSession> session(m_session);
+    bool accepted = false;
+    const int number = QInputDialog::getInt(this, tr("Go to conflict"), tr("Conflict number"), 1, 1, total, 1, &accepted);
+    if (accepted && session) session->goToConflict(number);
+}
+
+void TextMergeView::goToLine()
+{
+    QPointer<QPlainTextEdit> pane(activeFindPane());
+    if (!pane) return;
+    const QPointer<TextMergeView> owner(this);
+    bool accepted = false;
+    const int line = QInputDialog::getInt(this, tr("Go to line"), tr("Line number in %1 pane").arg(findPaneName(pane)),
+        pane->textCursor().blockNumber() + 1, 1, pane->blockCount(), 1, &accepted);
+    if (!owner || !pane || !accepted || activeFindPane() != pane || line > pane->blockCount()) return;
+    const QTextCursor cursor(pane->document()->findBlockByNumber(line - 1));
+    pane->setTextCursor(cursor);
+    if (pane == m_output) m_session->selectOutputPosition(cursor.position());
+    else selectSourcePosition(pane);
+    pane->centerCursor();
+    pane->setFocus();
+}
+
 void TextMergeView::setUseLocalShortcuts(bool enabled)
 {
     m_save->setShortcut(enabled ? QKeySequence(QKeySequence::Save) : QKeySequence());
@@ -331,7 +451,11 @@ void TextMergeView::promptFind()
     auto *label = new QLabel(tr("Find in %1 merge pane:").arg(findPaneName(pane.data())), dialog.data());
     auto *input = new QLineEdit(dialog.data());
     input->setObjectName(QStringLiteral("findTextInput"));
-    input->setText(m_searchText);
+    const auto cursor = pane->textCursor();
+    QString initial = m_searchText;
+    if (cursor.hasSelection() && !cursor.selectedText().contains(QChar::ParagraphSeparator))
+        initial = cursor.selectedText();
+    input->setText(initial);
     label->setBuddy(input);
     layout->addWidget(label);
     layout->addWidget(input);
@@ -339,6 +463,10 @@ void TextMergeView::promptFind()
     matchCase->setObjectName(QStringLiteral("findMatchCase"));
     matchCase->setChecked(m_searchCaseSensitive);
     layout->addWidget(matchCase);
+    auto *whole = new QCheckBox(tr("Whole words"), dialog.data());
+    whole->setObjectName(QStringLiteral("findWholeWords"));
+    whole->setChecked(m_searchWholeWords);
+    layout->addWidget(whole);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dialog.data());
     buttons->button(QDialogButtonBox::Ok)->setDefault(true);
     layout->addWidget(buttons);
@@ -350,6 +478,7 @@ void TextMergeView::promptFind()
     if (!dialog) return;
     const QString text = input->text();
     const bool caseSensitive = matchCase->isChecked();
+    const bool wholeWords = whole->isChecked();
     delete dialog.data();
     if (!owner || result != QDialog::Accepted || text.isEmpty() || !pane
         || owner->activeFindPane() != pane.data()) return;
@@ -358,6 +487,7 @@ void TextMergeView::promptFind()
     // an accepted empty input leave both the previous query and mode alone.
     owner->m_searchText = text;
     owner->m_searchCaseSensitive = caseSensitive;
+    owner->m_searchWholeWords = wholeWords;
     owner->updateFindActions();
     if (first) emit owner->searchAvailabilityChanged();
     if (owner && pane && owner->activeFindPane() == pane.data())
@@ -399,12 +529,18 @@ bool TextMergeView::findInPane(QPlainTextEdit *pane, const QString &text, bool b
     const auto sensitivity = caseSensitive ? Qt::CaseSensitive : Qt::CaseInsensitive;
     const int length = text.size();
     const int origin = backward ? cursor.selectionStart() : cursor.selectionEnd();
-    const auto before = [&](int end) {
-        return end < length ? -1 : raw.lastIndexOf(text, end - length, sensitivity);
+    const auto search = [&](int from) {
+        int found = backward ? (from < length ? -1 : raw.lastIndexOf(text, from - length, sensitivity))
+                             : raw.indexOf(text, from, sensitivity);
+        while (m_searchWholeWords && found >= 0 && !wholeWordAt(raw, found, length)) {
+            found = backward ? (found == 0 ? -1 : raw.lastIndexOf(text, found - 1, sensitivity))
+                             : raw.indexOf(text, found + 1, sensitivity);
+        }
+        return found;
     };
-    int found = backward ? before(origin) : raw.indexOf(text, origin, sensitivity);
+    int found = search(origin);
     const bool wrapped = found < 0;
-    if (wrapped) found = backward ? before(raw.size()) : raw.indexOf(text, 0, sensitivity);
+    if (wrapped) found = search(backward ? raw.size() : 0);
     if (found < 0) {
         m_session->setStatusText(tr("Text not found in the %1 merge pane: %2").arg(findPaneName(pane), text));
         return false;
@@ -479,22 +615,30 @@ void TextMergeView::refresh()
     m_outputRevision = m_output->document()->revision();
     m_outputLabel->setText(tr("MERGED OUTPUT · editable\n%1").arg(m_session->outputPath().isEmpty() ? tr("Choose a path when saving") : m_session->outputPath()));
     m_status->setText(m_session->statusText());
-    m_conflicts->clear();
+    const QSignalBlocker listSignals(m_conflicts);
+    m_conflicts->setCurrentRow(-1);
     const auto &blocks = m_session->mergeResult().blocks;
     const auto &ranges = m_session->outputRanges();
     const int current = m_session->currentBlock();
     int number = 0;
+    int row = 0;
     for (int i = 0; i < blocks.size(); ++i) {
         if (blocks[i].kind != Merge::Kind::Conflict) continue;
         const bool unresolved = ranges[i].resolution == Merge::Resolution::Unresolved;
-        auto *item = new QListWidgetItem(tr("%1. %2\nLeft %3 · Right %4%5")
-            .arg(++number).arg(unresolved ? tr("Unresolved") : tr("Resolved"))
+        ++number;
+        if (m_unresolvedOnly && !unresolved) continue;
+        // 保留条目对象，使第一击触发的刷新不会丢掉后续双击事件。
+        auto *item = m_conflicts->item(row++);
+        if (!item) item = new QListWidgetItem(m_conflicts);
+        item->setText(tr("%1. %2\nLeft %3 · Right %4%5")
+            .arg(number).arg(unresolved ? tr("Unresolved") : tr("Resolved"))
             .arg(blocks[i].leftStart + 1).arg(blocks[i].rightStart + 1)
-            .arg(ranges[i].manuallyEdited ? tr(" · edited") : QString()), m_conflicts);
+            .arg(ranges[i].manuallyEdited ? tr(" · edited") : QString()));
         item->setData(Qt::UserRole, i);
         item->setForeground(unresolved ? QColor(160, 50, 20) : QColor(25, 120, 65));
         if (current == i) m_conflicts->setCurrentItem(item);
     }
+    while (m_conflicts->count() > row) delete m_conflicts->takeItem(m_conflicts->count() - 1);
     const bool open = m_session->state() == CompareSession::State::Open;
     const bool selected = open && current >= 0 && current < blocks.size();
     const bool conflict = selected && blocks[current].kind == Merge::Kind::Conflict;

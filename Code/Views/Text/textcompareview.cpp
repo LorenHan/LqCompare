@@ -3,6 +3,7 @@
 #include "textcomparesession.h"
 #include "confirmedsavepath.h"
 #include "saveapproval.h"
+#include "edittools.h"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -15,6 +16,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
+#include <QMenuBar>
 #include <QMessageBox>
 #include <QMimeData>
 #include <QPainter>
@@ -57,38 +59,6 @@ QString displayLine(QString text)
     text.replace(QChar(0x2029), QChar(0x00b6));
     return text;
 }
-// Whole-word search is deliberately literal, not a regular expression. The
-// adjacent Unicode scalar must not be an identifier constituent: a letter,
-// number, combining mark, or connector punctuation (including underscore).
-bool isWordAt(const QString &line, int position)
-{
-    if (position < 0 || position >= line.size()) return false;
-    const QChar c = line.at(position);
-    uint scalar = c.unicode();
-    if (c.isHighSurrogate() && position + 1 < line.size()
-        && line.at(position + 1).isLowSurrogate()) {
-        scalar = QChar::surrogateToUcs4(c, line.at(position + 1));
-    } else if (c.isLowSurrogate() && position > 0
-               && line.at(position - 1).isHighSurrogate()) {
-        scalar = QChar::surrogateToUcs4(line.at(position - 1), c);
-    }
-    return QChar::isLetterOrNumber(scalar) || QChar::isMark(scalar)
-        || QChar::category(scalar) == QChar::Punctuation_Connector;
-}
-
-bool scalarBoundary(const QString &line, int position)
-{
-    return position <= 0 || position >= line.size()
-        || !(line.at(position - 1).isHighSurrogate() && line.at(position).isLowSurrogate());
-}
-
-bool wholeWordAt(const QString &line, int start, int length)
-{
-    const int end = start + length;
-    return scalarBoundary(line, start) && scalarBoundary(line, end)
-        && !isWordAt(line, start - 1) && !isWordAt(line, end);
-}
-
 // 下拉里第 index 行对应哪一个模式。查到表外（下拉与表脱节）时退到默认模式，
 // 并让调用方拿到它——界面不允许产生一个引擎不认识的空白模式。
 Text::Whitespace whitespaceAt(int index)
@@ -846,6 +816,8 @@ void TextCompareView::edit(bool left)
     }
     const auto &document = left ? m_session->leftDocument() : m_session->rightDocument();
     if (!document.canEdit()) { showError(document.warning()); return; }
+    const SaveDocumentApproval original(document);
+    const QPointer<TextCompareSession> session(m_session);
     QDialog dialog(this);
     dialog.setWindowTitle(left ? tr("Edit left file") : tr("Edit right file"));
     dialog.resize(900, 640);
@@ -856,12 +828,22 @@ void TextCompareView::edit(bool left)
     editor->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     editor->setLineWrapMode(QPlainTextEdit::NoWrap);
     editor->setPlainText(document.normalizedText());
+    auto *bar = new QMenuBar(&dialog);
+    bar->setNativeMenuBar(false);
+    addEditorTools(bar->addMenu(tr("Edit tools")), editor);
+    layout->addWidget(bar);
     layout->addWidget(editor, 1);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Apply | QDialogButtonBox::Cancel, &dialog);
     layout->addWidget(buttons);
     connect(buttons->button(QDialogButtonBox::Apply), &QPushButton::clicked, &dialog, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     if (dialog.exec() != QDialog::Accepted || !editor->document()->isModified()) return;
+    if (!session || session->state() != CompareSession::State::Open) return;
+    // 模态编辑期间可能重新加载或修改了原缓冲区，不允许直接覆盖新内容。
+    if (!original.matches(left ? session->leftDocument() : session->rightDocument())) {
+        showError(tr("This file changed while the editor was open. Reopen it before applying changes."));
+        return;
+    }
     QString text = editor->document()->toRawText();
     text.replace(QChar::ParagraphSeparator, QLatin1Char('\n'));
     QString error;

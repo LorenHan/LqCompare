@@ -455,7 +455,14 @@ bool TextMergeSession::canChooseCurrentSource(Merge::Resolution choice) const
 
 bool TextMergeSession::resolveCurrent(Merge::Resolution choice, QString *error)
 {
-    return resolveBlock(m_currentBlock, choice, error);
+    const int block = m_currentBlock;
+    const bool advance = m_autoAdvance && block >= 0
+        && m_snapshot.ranges[block].resolution == Merge::Resolution::Unresolved
+        && choice != Merge::Resolution::Unresolved;
+    if (!resolveBlock(block, choice, error)) return false;
+    // 自动前进只处理未解决的冲突，与浏览已解决冲突的选项无关。
+    if (advance && block == m_currentBlock) navigateConflict(block + 1, 1, false);
+    return true;
 }
 bool TextMergeSession::markCurrentResolved(bool resolved, QString *error)
 {
@@ -479,19 +486,50 @@ void TextMergeSession::selectOutputPosition(int position)
     const int block = blockAt(position);
     if (block != m_currentBlock) selectBlock(block);
 }
+bool TextMergeSession::goToConflict(int oneBased)
+{
+    if (state() != State::Open || oneBased < 1) return false;
+    for (int i = 0; i < m_result.blocks.size(); ++i) {
+        if (m_result.blocks[i].kind == Merge::Kind::Conflict && --oneBased == 0) {
+            selectBlock(i);
+            updateStatus();
+            return true;
+        }
+    }
+    return false;
+}
+bool TextMergeSession::navigateConflict(int start, int direction, bool includeResolved)
+{
+    if (state() != State::Open) return false;
+    for (int i = start; i >= 0 && i < m_result.blocks.size(); i += direction) {
+        if (m_result.blocks[i].kind != Merge::Kind::Conflict) continue;
+        if (!includeResolved && m_snapshot.ranges[i].resolution != Merge::Resolution::Unresolved) continue;
+        selectBlock(i);
+        updateStatus();
+        return true;
+    }
+    return false;
+}
+void TextMergeSession::firstConflict()
+{
+    if (!navigateConflict(0, 1, m_includeResolved))
+        setStatusText(m_includeResolved ? tr("No conflicts.") : tr("No unresolved conflicts."));
+}
+void TextMergeSession::lastConflict()
+{
+    if (!navigateConflict(m_result.blocks.size() - 1, -1, m_includeResolved))
+        setStatusText(m_includeResolved ? tr("No conflicts.") : tr("No unresolved conflicts."));
+}
 void TextMergeSession::previousConflict()
 {
-    for (int i = (m_currentBlock < 0 ? m_result.blocks.size() : m_currentBlock) - 1; i >= 0; --i)
-        if (m_result.blocks[i].kind == Merge::Kind::Conflict
-            && m_snapshot.ranges[i].resolution == Merge::Resolution::Unresolved) { selectBlock(i); updateStatus(); return; }
-    setStatusText(tr("No earlier unresolved conflict."));
+    const int from = m_currentBlock < 0 ? m_result.blocks.size() : m_currentBlock;
+    if (!navigateConflict(from - 1, -1, m_includeResolved))
+        setStatusText(m_includeResolved ? tr("No earlier conflict.") : tr("No earlier unresolved conflict."));
 }
 void TextMergeSession::nextConflict()
 {
-    for (int i = m_currentBlock + 1; i < m_result.blocks.size(); ++i)
-        if (m_result.blocks[i].kind == Merge::Kind::Conflict
-            && m_snapshot.ranges[i].resolution == Merge::Resolution::Unresolved) { selectBlock(i); updateStatus(); return; }
-    setStatusText(tr("No later unresolved conflict."));
+    if (!navigateConflict(m_currentBlock + 1, 1, m_includeResolved))
+        setStatusText(m_includeResolved ? tr("No later conflict.") : tr("No later unresolved conflict."));
 }
 void TextMergeSession::undo()
 {

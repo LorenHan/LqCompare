@@ -47,6 +47,9 @@ public:
     void setUseLocalShortcuts(bool enabled);
     bool usesLocalShortcuts() const { return m_useLocalShortcuts; }
     bool hasSearchText() const;
+    void setAutoAdvance(bool enabled) { m_autoAdvance = enabled; }
+    void setIncludeResolved(bool enabled) { m_includeResolved = enabled; }
+    bool goToConflict(int oneBased);
 
     bool setOutputPath(const QString &path, bool overwrite = false, QString *error = nullptr,
                        const Merge::OutputFile *approval = nullptr);
@@ -63,6 +66,8 @@ public slots:
     void findText();
     void findNext();
     void findPrevious();
+    void firstConflict();
+    void lastConflict();
     void previousConflict();
     void nextConflict();
     void undo();
@@ -88,6 +93,7 @@ private:
         QVector<MergeOutputRange> ranges;
     };
     void pushUndo();
+    bool navigateConflict(int start, int direction, bool includeResolved);
     void changed();
     void updateStatus();
     void adjustRanges(int position, int removed, int added, int owner, bool manual);
@@ -100,6 +106,8 @@ private:
     QVector<Snapshot> m_undo, m_redo;
     int m_currentBlock = -1;
     bool m_useLocalShortcuts = true;
+    bool m_autoAdvance = false;
+    bool m_includeResolved = false;
 };
 
 }

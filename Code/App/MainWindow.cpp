@@ -367,11 +367,11 @@ void MainWindow::registerCommands()
          }});
 
     add({"nav.prevconflict", "MRG-010", "三方合并", tr("Previous Conflict"),
-         tr("Jump to the previous unresolved conflict."), icon("ribbon_prev_conflict.svg"),
+         tr("Jump to the previous conflict in the selected navigation mode."), icon("ribbon_prev_conflict.svg"),
          QKeySequence(), [this]() { if (auto *merge = qobject_cast<TextMergeSession *>(m_sessions->currentSession())) merge->previousConflict(); }});
 
     add({"nav.nextconflict", "MRG-010", "三方合并", tr("Next Conflict"),
-         tr("Jump to the next unresolved conflict."), icon("ribbon_next_conflict.svg"),
+         tr("Jump to the next conflict in the selected navigation mode."), icon("ribbon_next_conflict.svg"),
          QKeySequence(), [this]() { if (auto *merge = qobject_cast<TextMergeSession *>(m_sessions->currentSession())) merge->nextConflict(); }});
 
     add({"nav.gotoline", "TXT-036", "文本比对", tr("Go To Line"),
