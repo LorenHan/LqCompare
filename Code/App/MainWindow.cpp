@@ -1317,10 +1317,29 @@ bool MainWindow::openRequest(const Cli::Request &request, const QString &working
     }
     const auto leftCodec = request.leftEncoding.isEmpty() ? request.encoding : request.leftEncoding;
     const auto rightCodec = request.rightEncoding.isEmpty() ? request.encoding : request.rightEncoding;
-    if (!leftCodec.isEmpty()) document.settings.insert("text.leftEncoding", QString::fromLatin1(leftCodec));
-    if (!rightCodec.isEmpty()) document.settings.insert("text.rightEncoding", QString::fromLatin1(rightCodec));
+    if (document.typeId == "text-merge") {
+        if (!request.encoding.isEmpty()) document.settings.insert("merge.baseEncoding", request.encoding);
+        if (!leftCodec.isEmpty()) document.settings.insert("merge.leftEncoding", leftCodec);
+        if (!rightCodec.isEmpty()) document.settings.insert("merge.rightEncoding", rightCodec);
+    } else {
+        if (!leftCodec.isEmpty()) document.settings.insert("text.leftEncoding", QString::fromLatin1(leftCodec));
+        if (!rightCodec.isEmpty()) document.settings.insert("text.rightEncoding", QString::fromLatin1(rightCodec));
+    }
+    if (!request.leftLabel.isEmpty() || !request.rightLabel.isEmpty()
+        || !request.baseLabel.isEmpty() || !request.outputLabel.isEmpty()) {
+        const auto label = [](const QString &name, const QString &path) {
+            return name.isEmpty() ? QFileInfo(path).fileName() : name;
+        };
+        document.title = label(request.leftLabel, document.leftPath) + " ↔ " + label(request.rightLabel, document.rightPath);
+        if (!request.baseLabel.isEmpty()) document.title += tr(" [base %1]").arg(request.baseLabel);
+        if (!request.outputLabel.isEmpty()) document.title += " → " + request.outputLabel;
+    }
     auto *session=openDocument(document);
-    if (auto *text=qobject_cast<TextCompareSession *>(session)) text->setReadOnly(request.leftReadOnly,request.rightReadOnly);
+    if (auto *text=qobject_cast<TextCompareSession *>(session)) {
+        text->setReadOnly(request.leftReadOnly,request.rightReadOnly);
+        if (request.initialLine && session->property("openedSuccessfully").toBool())
+            text->goToLine(request.initialLine, request.lineOnLeft);
+    }
     return session && session->property("openedSuccessfully").toBool();
 }
 

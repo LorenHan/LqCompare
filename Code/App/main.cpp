@@ -56,7 +56,7 @@ int main(int argc, char *argv[])
         return printResult(Cli::errorResult(Cli::UsageError, nativeArguments.error));
     const QStringList arguments = nativeArguments.values.mid(1);
     const auto parsed = Cli::parse(arguments);
-    if (!parsed.ok()) return printResult(Cli::errorResult(Cli::UsageError, parsed.error));
+    if (!parsed.ok()) return printResult(Cli::errorResult(Cli::UsageError, parsed.error, parsed.request.json));
     const auto &request = parsed.request;
     if (Cli::requiresHeadless(request)) {
         const auto result = request.scriptFile.isEmpty()
@@ -77,7 +77,9 @@ int main(int argc, char *argv[])
     if (request.noLogFile) Log::setLogFile({});
     else if (!request.logFile.isEmpty()) {
         QString error;
-        if (!Cli::isSafeOutputPath(request.logFile, Cli::inputPaths(request), &error))
+        QStringList protectedPaths = Cli::inputPaths(request);
+        if (!request.output.isEmpty()) protectedPaths.append(request.output);
+        if (!Cli::isSafeOutputPath(request.logFile, protectedPaths, &error))
             return printResult(Cli::errorResult(Cli::UsageError, error));
         if (!Log::setLogFile(request.logFile))
             return printResult(Cli::errorResult(Cli::DataError, QStringLiteral("Cannot open log file.")));

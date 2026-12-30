@@ -20,6 +20,7 @@ struct ExecutionResult {
 ExecutionResult execute(const Request &request, const QString &version = QStringLiteral("dev"),
                         const QStringList &protectedPaths = {});
 ExecutionResult errorResult(int exitCode, const QString &message, bool json = false);
+ExecutionResult executePatch(const Request &request, const QStringList &protectedPaths);
 // Writes a summary (txt/csv/json/html), atomically. Rejects replacing an input or
 // writing inside an input directory, including through symbolic-link aliases.
 bool writeReport(const QString &path, const QString &format, const ExecutionResult &result,

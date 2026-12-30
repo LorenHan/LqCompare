@@ -330,6 +330,7 @@ ExecutionResult execute(const Request &r, const QString &version, const QStringL
         if (r.version) { ExecutionResult result; result.standardOutput = QStringLiteral("LqCompare %1\n").arg(version); return result; }
         if (r.listSessionTypes) { ExecutionResult result; result.standardOutput = sessionTypesText(); return result; }
         if (r.printExitCodes) { ExecutionResult result; result.standardOutput = exitCodesText(); return result; }
+        if (!r.createPatch.isEmpty() || !r.checkPatch.isEmpty()) return executePatch(r, protectedPaths);
         QStringList protectedInputs = protectedPaths + inputPaths(r);
         if (!r.output.isEmpty()) protectedInputs.append(r.output);
         QString error;

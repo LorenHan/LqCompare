@@ -207,6 +207,11 @@ bool prepareComparison(const QStringList &args, const Cli::Request &current,
         *error = QStringLiteral("Nested script execution is not supported in load/compare.");
         return false;
     }
+    if (!parsed.request.createPatch.isEmpty() || !parsed.request.checkPatch.isEmpty()
+        || parsed.request.initialLine || !parsed.request.leftLabel.isEmpty() || !parsed.request.rightLabel.isEmpty()) {
+        *error = QStringLiteral("Patch commands, labels and line navigation are unavailable in load/compare.");
+        return false;
+    }
     static const QSet<QString> allowed {
         QStringLiteral("left"), QStringLiteral("right"), QStringLiteral("base"), QStringLiteral("output"),
         QStringLiteral("type"), QStringLiteral("session-type"), QStringLiteral("fv"),

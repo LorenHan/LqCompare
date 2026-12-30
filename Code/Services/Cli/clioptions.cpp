@@ -87,7 +87,7 @@ QString normalizeType(QString value, Platform platform, QString *error)
 const QVector<Option> &options()
 {
     static const QVector<Option> table = {
-        {"help", {"-h", "/?"}, "[option]", "Discovery", "Show this help; --help=option shows one option."},
+        {"help", {"-h", "/?", "/help"}, "[option]", "Discovery", "Show this help; --help=option shows one option."},
         {"version", {"-v"}, {}, "Discovery", "Print the application version."},
         {"list-session-types", {"--help-session-types"}, {}, "Discovery", "List registry types and headless availability."},
         {"print-exit-codes", {}, {}, "Discovery", "Print the stable comparison and mergetool exit-code contract."},
@@ -96,6 +96,20 @@ const QVector<Option> &options()
         {"base", {}, "path", "Inputs", "Bind the common ancestor explicitly."},
         {"output", {}, "path", "Inputs", "Bind the merge destination; headless comparison never writes it."},
         {"type", {"/fv"}, "type", "Inputs", "Select a registry ID or name, for example 'Text Compare'."},
+        {"left-label", {}, "name", "Inputs", "Show an alternate name for the left file in the comparison title."},
+        {"right-label", {}, "name", "Inputs", "Show an alternate name for the right file in the comparison title."},
+        {"line", {"/line"}, "N", "Inputs", "Jump to a one-based source line in the right text pane."},
+        {"left-line", {}, "N", "Inputs", "Jump to a one-based source line in the left text pane."},
+        {"swap", {"/reversedpatch"}, {}, "Inputs", "Reverse a pair of inputs with their labels, codecs and read-only flags."},
+        {"create-patch", {}, "file", "Patch", "Export a unified diff of two files to a new file."},
+        {"patch-path", {}, "path", "Patch", "Use this repository-relative name for both patch headers."},
+        {"context", {}, "N", "Patch", "Context lines for unified diff export (default 3)."},
+        {"check-patch", {}, "file", "Patch", "Check every hunk without writing files. Requires --root."},
+        {"root", {}, "directory", "Patch", "Target directory for a read-only patch check."},
+        {"strip", {}, "N", "Patch", "Remove N leading path components when checking (default 1)."},
+        {"max-offset", {}, "N", "Patch", "Maximum exact hunk relocation in lines (default 1000)."},
+        {"reverse-patch", {}, {}, "Patch", "Check whether a patch could be reversed."},
+        {"strip-transport-cr", {}, {}, "Patch", "Remove CR added by a transport that converted the patch to CRLF."},
         {"silent", {"/silent"}, {}, "Execution", "Compare without opening a window."},
         {"quick-compare", {"--qc", "/qc"}, {}, "Execution", "Run a headless content comparison and return its result."},
         {"read-only", {"--readonly", "/readonly"}, {}, "Execution", "Mark both inputs read-only for interactive opening."},
@@ -147,13 +161,36 @@ ParseResult parse(const QStringList &arguments, Platform platform)
     ParseResult result;
     Request &r = result.request;
     QSet<QString> seen;
+    QMap<QString, QString> external;
     QStringList paths;
     bool positional = false;
-    auto fail = [&](const QString &error) { result.error = error; return result; };
+    auto fail = [&](const QString &error) {
+        // 即使错误位于 --json 之前，调用方仍要收到结构化错误。
+        const int json = arguments.indexOf("--json");
+        const int end = arguments.indexOf("--");
+        if (json >= 0 && (end < 0 || json < end)) r.json = true;
+        result.error = error;
+        return result;
+    };
     for (int i = 0; i < arguments.size(); ++i) {
-        const QString argument = arguments[i];
+        QString argument = arguments[i];
         if (argument.isEmpty()) return fail(QStringLiteral("An empty path or argument is not allowed."));
         if (!positional && argument == QStringLiteral("--")) { positional = true; continue; }
+        if (!positional && platform == Platform::Windows && argument.startsWith('/')) {
+            // 只分割第一个冒号，保留盘符和文件名里的等号。
+            const int colon = argument.indexOf(':');
+            const auto flag = argument.left(colon).mid(1).toLower();
+            static const QSet<QString> names{"base", "mine", "theirs", "merged", "basename",
+                "minename", "theirsname", "mergedname", "origfile", "modifiedfile", "outfile"};
+            if (flag == "line" && colon > 0) argument = "--line=" + argument.mid(colon + 1);
+            else if (flag == "createunifieddiff" || names.contains(flag)) {
+                if (external.contains(flag)) return fail(QStringLiteral("Duplicate switch /%1.").arg(flag));
+                if (flag == "createunifieddiff" ? colon >= 0 : colon < 0 || colon + 1 == argument.size())
+                    return fail(QStringLiteral("Invalid switch /%1.").arg(flag));
+                external.insert(flag, argument.mid(colon + 1));
+                continue;
+            }
+        }
         if (!positional && argument.startsWith('@')) {
             if (seen.contains(QStringLiteral("script"))) return fail(QStringLiteral("Duplicate option --script."));
             if (argument.size() == 1) return fail(QStringLiteral("Missing script path after '@'."));
@@ -195,9 +232,31 @@ ParseResult parse(const QStringList &arguments, Platform platform)
         else if (key == "right") r.right = value;
         else if (key == "base") r.base = value;
         else if (key == "output") r.output = value;
+        else if (key == "left-label") r.leftLabel = value;
+        else if (key == "right-label") r.rightLabel = value;
+        else if (key == "create-patch") r.createPatch = value;
+        else if (key == "check-patch") r.checkPatch = value;
+        else if (key == "patch-path") r.patchPath = value;
+        else if (key == "root") r.patchRoot = value;
+        else if (key == "reverse-patch") r.reversePatch = true;
+        else if (key == "strip-transport-cr") r.transportCr = true;
+        else if (key == "line" || key == "left-line" || key == "context" || key == "strip" || key == "max-offset") {
+            bool ok = false;
+            const int n = value.toInt(&ok);
+            const bool jump = key == "line" || key == "left-line";
+            if (!ok || (jump ? n < 1 : n < 0 || n > 1000000))
+                return fail(QStringLiteral("Invalid integer for --%1.").arg(key));
+            if (jump) {
+                if (r.initialLine) return fail(QStringLiteral("Choose only one starting line."));
+                r.initialLine = n;
+                r.lineOnLeft = key == "left-line";
+            } else if (key == "context") r.contextLines = n;
+            else if (key == "strip") r.strip = n;
+            else r.maximumOffset = n;
+        }
         else if (key == "type") {
             r.sessionType = normalizeType(value, platform, &result.error);
-            if (!result.ok()) return result;
+            if (!result.ok()) return fail(result.error);
         }
         else if (key == "silent") r.silent = true;
         else if (key == "quick-compare") r.quickCompare = true;
@@ -306,6 +365,73 @@ ParseResult parse(const QStringList &arguments, Platform platform)
     if (paths.size() > 1) r.right = paths[1];
     if (paths.size() > 2) r.base = paths[2];
     if (paths.size() > 3) r.output = paths[3];
+    if (!external.isEmpty()) {
+        if (!paths.isEmpty() || !inputPaths(r).isEmpty() || !r.output.isEmpty() || !r.sessionType.isEmpty()
+            || !r.leftLabel.isEmpty() || !r.rightLabel.isEmpty() || !r.createPatch.isEmpty() || !r.checkPatch.isEmpty())
+            return fail(QStringLiteral("Do not mix TortoiseGit paths with native inputs or output options."));
+        if (external.contains("createunifieddiff")) {
+            r.left = external.value("origfile");
+            r.right = external.value("modifiedfile");
+            r.createPatch = external.value("outfile");
+            if (external.size() != 4 || r.left.isEmpty() || r.right.isEmpty() || r.createPatch.isEmpty())
+                return fail(QStringLiteral("/createunifieddiff requires /origfile:, /modifiedfile: and /outfile:."));
+        } else {
+            for (const auto &key : {"basename", "minename", "theirsname", "mergedname"})
+                if (external.contains(key) && !external.contains(QString(key).chopped(4)))
+                    return fail(QStringLiteral("A display name requires a matching input or output."));
+            if (!external.contains("base") || !external.contains("mine")
+                || (external.contains("merged") && !external.contains("theirs"))
+                || external.contains("origfile") || external.contains("modifiedfile") || external.contains("outfile"))
+                return fail(QStringLiteral("Expected /base: and /mine:, with optional /theirs: and /merged:."));
+            const bool merge = external.contains("theirs");
+            r.sessionType = merge ? "text-merge" : "text";
+            r.left = external.value(merge ? "theirs" : "base");
+            r.leftLabel = external.value(merge ? "theirsname" : "basename");
+            r.right = external.value("mine");
+            r.rightLabel = external.value("minename");
+            if (merge) {
+                r.base = external.value("base");
+                r.baseLabel = external.value("basename");
+                r.output = external.value("merged");
+                r.outputLabel = external.value("mergedname");
+            }
+        }
+    }
+    if (seen.contains("swap")) {
+        if (r.right.isEmpty() || !r.base.isEmpty() || !r.output.isEmpty())
+            return fail(QStringLiteral("--swap requires exactly two inputs."));
+        r.left.swap(r.right);
+        r.leftEncoding.swap(r.rightEncoding);
+        r.leftLabel.swap(r.rightLabel);
+        std::swap(r.leftReadOnly, r.rightReadOnly);
+    }
+    if (r.initialLine || !r.leftLabel.isEmpty() || !r.rightLabel.isEmpty()
+        || !r.baseLabel.isEmpty() || !r.outputLabel.isEmpty()) {
+        if (requiresHeadless(r) || r.left.isEmpty() || r.right.isEmpty())
+            return fail(QStringLiteral("Labels and line navigation require an interactive comparison."));
+        if (r.initialLine) {
+            if ((!r.sessionType.isEmpty() && r.sessionType != "text") || !r.base.isEmpty())
+                return fail(QStringLiteral("Line navigation requires a two-way text comparison."));
+            r.sessionType = "text";
+        }
+    }
+    if (r.createPatch.isEmpty() && (seen.contains("context") || seen.contains("patch-path")))
+        return fail(QStringLiteral("--context and --patch-path require --create-patch."));
+    if (r.checkPatch.isEmpty() && (seen.contains("strip") || seen.contains("max-offset")
+        || !r.patchRoot.isEmpty() || r.reversePatch || r.transportCr))
+        return fail(QStringLiteral("Patch check options require --check-patch."));
+    if (!r.createPatch.isEmpty() || !r.checkPatch.isEmpty()) {
+        static const QSet<QString> allowed{"create-patch", "check-patch", "context", "patch-path",
+            "root", "strip", "max-offset", "reverse-patch", "strip-transport-cr", "left", "right",
+            "json", "silent", "no-log-file", "swap"};
+        for (const auto &key : seen)
+            if (!allowed.contains(key)) return fail(QStringLiteral("Unsupported patch option --%1.").arg(key));
+        if (!r.createPatch.isEmpty() && (!r.checkPatch.isEmpty() || r.left.isEmpty() || r.right.isEmpty()
+            || !r.base.isEmpty() || !r.output.isEmpty()))
+            return fail(QStringLiteral("Patch export requires two input files and one destination."));
+        if (!r.checkPatch.isEmpty() && (r.patchRoot.isEmpty() || !inputPaths(r).isEmpty()))
+            return fail(QStringLiteral("Patch checking requires --root and no comparison inputs."));
+    }
     if ((!r.right.isEmpty() && r.left.isEmpty()) || (!r.base.isEmpty() && r.right.isEmpty())
         || (!r.output.isEmpty() && r.base.isEmpty()))
         return fail(QStringLiteral("Named paths require --left, then --right, then --base before --output."));
@@ -335,6 +461,8 @@ QString helpText(const QString &topic)
     if (topic.isEmpty()) {
         text = QStringLiteral("LqCompare — file and folder comparison\nUsage: LqCompare [options] [left [right [base [output]]]]\n"
                               "Native order: left, right, ancestor, output. Use named paths for Git tools.\n"
+                              "Windows: /base:path /mine:path [/theirs:path [/merged:path]] and /line:N.\n"
+                              "Windows: /createunifieddiff /origfile:path /modifiedfile:path /outfile:path.\n"
                               "Use -- to stop option parsing. Shell quoting is handled by your shell.\n"
                               "Headless comparison supports two text files or two folders.\n"
                               "Add --details to JSON or HTML for text ranges or folder evidence. Input paths are protected from writes.\n"
@@ -373,7 +501,8 @@ QString sessionTypesText()
 }
 bool requiresHeadless(const Request &r)
 {
-    return r.help || r.version || r.listSessionTypes || r.printExitCodes || r.silent || r.details || r.differencesOnly
+    return !r.createPatch.isEmpty() || !r.checkPatch.isEmpty()
+            || r.help || r.version || r.listSessionTypes || r.printExitCodes || r.silent || r.details || r.differencesOnly
             || r.quickCompare || r.json || !r.reportFile.isEmpty() || !r.scriptFile.isEmpty();
 }
 QStringList inputPaths(const Request &r)

@@ -22,6 +22,15 @@ struct Option {
 
 struct Request {
     QString left, right, base, output;
+    QString leftLabel, rightLabel, baseLabel, outputLabel;
+    int initialLine = 0;
+    bool lineOnLeft = false;
+    QString createPatch, checkPatch, patchRoot, patchPath;
+    int contextLines = 3;
+    int strip = 1;
+    int maximumOffset = 1000;
+    bool reversePatch = false;
+    bool transportCr = false;
     QString sessionType; // Empty means automatic; otherwise the stable registry ID.
     bool silent = false;
     bool quickCompare = false;
