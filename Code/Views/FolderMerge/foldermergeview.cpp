@@ -23,6 +23,9 @@
 
 namespace LqCompare {
 namespace {
+enum class Review { All, Manual, Ignored, Blocked, DeleteModify, TextMerge };
+enum ItemRole { Path = Qt::UserRole, EntryIndex, DirectMatch, Conflict };
+
 QString sideText(const Folder::Side &side)
 {
     QString text = FolderMerge::kindLabel(side.kind);
@@ -69,13 +72,16 @@ FolderMergeView::FolderMergeView(FolderMergeSession *session, QWidget *parent)
     m_scan->setObjectName(QStringLiteral("folderMergeScan"));
     m_cancel = new QPushButton(tr("取消扫描"), this);
     m_cancel->setObjectName(QStringLiteral("folderMergeCancel"));
-    auto *preview = new QPushButton(tr("查看 / 复制预演清单"), this);
+    m_preview = new QPushButton(tr("View / copy plan"), this);
+    m_revertPaths = new QPushButton(tr("Revert path edits"), this);
+    m_revertPaths->setObjectName("folderMergeRevertPaths");
     auto *execute = new QPushButton(tr("应用合并结果（不可用）"), this);
     execute->setObjectName(QStringLiteral("folderMergeExecute"));
     execute->setEnabled(false);
     scanBar->addWidget(m_scan);
     scanBar->addWidget(m_cancel);
-    scanBar->addWidget(preview);
+    scanBar->addWidget(m_preview);
+    scanBar->addWidget(m_revertPaths);
     scanBar->addWidget(execute);
     scanBar->addStretch();
     layout->addLayout(scanBar);
@@ -125,6 +131,32 @@ FolderMergeView::FolderMergeView(FolderMergeSession *session, QWidget *parent)
     policyBar->addWidget(m_conflictsOnly);
     layout->addLayout(policyBar);
 
+    auto *review = new QHBoxLayout;
+    m_findPath = new QLineEdit(this);
+    m_findPath->setObjectName("folderMergeFind");
+    m_findPath->setClearButtonEnabled(true);
+    m_findPath->setPlaceholderText(tr("Filter by relative path"));
+    m_decisions = new QComboBox(this);
+    m_decisions->setObjectName("folderMergeReview");
+    m_decisions->addItem(tr("All decisions"), int(Review::All));
+    m_decisions->addItem(tr("Manual decisions"), int(Review::Manual));
+    m_decisions->addItem(tr("Ignored items"), int(Review::Ignored));
+    m_decisions->addItem(tr("Blocked by parent"), int(Review::Blocked));
+    m_decisions->addItem(tr("Delete / modify"), int(Review::DeleteModify));
+    m_decisions->addItem(tr("Text merge candidates"), int(Review::TextMerge));
+    m_count = new QLabel(this);
+    m_count->setObjectName("folderMergeCount");
+    m_previous = new QPushButton(tr("Previous conflict"), this);
+    m_next = new QPushButton(tr("Next conflict"), this);
+    m_previous->setObjectName("folderMergePreviousConflict");
+    m_next->setObjectName("folderMergeNextConflict");
+    review->addWidget(m_findPath, 1);
+    review->addWidget(m_decisions);
+    review->addWidget(m_count);
+    review->addWidget(m_previous);
+    review->addWidget(m_next);
+    layout->addLayout(review);
+
     m_tree = new QTreeWidget(this);
     m_tree->setObjectName(QStringLiteral("folderMergeTree"));
     m_tree->setColumnCount(5);
@@ -140,12 +172,21 @@ FolderMergeView::FolderMergeView(FolderMergeSession *session, QWidget *parent)
     m_details = new QLabel(tr("选择条目查看判定原因。目录决策会处理整个子树。"), this);
     m_details->setObjectName(QStringLiteral("folderMergeDetails"));
     m_details->setWordWrap(true);
+    m_details->setTextFormat(Qt::PlainText);
+    m_summary->setTextFormat(Qt::PlainText);
     m_details->setTextInteractionFlags(Qt::TextSelectableByMouse);
     layout->addWidget(m_details);
 
     connect(m_scan, &QPushButton::clicked, this, &FolderMergeView::scan);
     connect(m_cancel, &QPushButton::clicked, session, &FolderMergeSession::cancelScan);
-    connect(preview, &QPushButton::clicked, this, &FolderMergeView::showPreview);
+    connect(m_preview, &QPushButton::clicked, this, &FolderMergeView::showPreview);
+    connect(m_revertPaths, &QPushButton::clicked, this, &FolderMergeView::refreshPaths);
+    for (auto *edit : {m_base, m_left, m_right, m_output})
+        connect(edit, &QLineEdit::textChanged, this, &FolderMergeView::refreshActions);
+    connect(m_findPath, &QLineEdit::textChanged, this, &FolderMergeView::applyFilter);
+    connect(m_decisions, qOverload<int>(&QComboBox::currentIndexChanged), this, &FolderMergeView::applyFilter);
+    connect(m_previous, &QPushButton::clicked, this, [this] { navigateConflict(false); });
+    connect(m_next, &QPushButton::clicked, this, [this] { navigateConflict(true); });
     connect(m_reset, &QPushButton::clicked, this, &FolderMergeView::resetChoice);
     connect(m_textMerge, &QPushButton::clicked, this, [this] {
         if (!m_session) return;
@@ -153,6 +194,7 @@ FolderMergeView::FolderMergeView(FolderMergeSession *session, QWidget *parent)
         if (!m_session->requestTextMerge(selectedPath(), &error)) showFailure(error);
     });
     connect(m_tree, &QTreeWidget::itemSelectionChanged, this, &FolderMergeView::refreshActions);
+    connect(m_tree, &QTreeWidget::currentItemChanged, this, &FolderMergeView::refreshActions);
     connect(m_tree, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem *, int) {
         if (m_textMerge->isEnabled()) m_textMerge->click();
     });
@@ -170,7 +212,8 @@ FolderMergeView::FolderMergeView(FolderMergeSession *session, QWidget *parent)
 QString FolderMergeView::selectedPath() const
 {
     const auto *item = m_tree->currentItem();
-    return item ? item->data(0, Qt::UserRole).toString() : QString();
+    return item && item->isSelected() && item->data(0, DirectMatch).toBool()
+        ? item->data(0, Path).toString() : QString();
 }
 
 void FolderMergeView::refreshPaths()
@@ -192,7 +235,8 @@ void FolderMergeView::refreshPlan()
     m_tree->clear();
     const auto &plan = m_session->plan();
     QMap<QString, QTreeWidgetItem *> nodes;
-    for (const auto &entry : plan.entries) {
+    for (int index = 0; index < plan.entries.size(); ++index) {
+        const auto &entry = plan.entries.at(index);
         const int slash = entry.relativePath.lastIndexOf(QLatin1Char('/'));
         const QString parentPath = slash < 0 ? QString() : entry.relativePath.left(slash);
         auto *item = nodes.contains(parentPath) ? new QTreeWidgetItem(nodes.value(parentPath)) : new QTreeWidgetItem(m_tree);
@@ -213,7 +257,8 @@ void FolderMergeView::refreshPlan()
         if (entry.descendantConflicts) output += tr(" · 子项冲突 %1").arg(entry.descendantConflicts);
         if (entry.blockedByAncestor) output += tr(" · 受父级条目阻挡");
         item->setText(4, output);
-        item->setData(0, Qt::UserRole + 1, entry.unresolved() || entry.descendantConflicts > 0);
+        item->setData(0, EntryIndex, index);
+        item->setData(0, Conflict, entry.unresolved());
         for (int column = 0; column < 5; ++column) {
             item->setToolTip(column, entry.relativePath + QLatin1Char('\n') + entry.explanation);
             if (entry.unresolved() || entry.descendantConflicts) item->setForeground(column, QColor(QStringLiteral("#a33a24")));
@@ -235,11 +280,15 @@ void FolderMergeView::refreshActions()
     const bool scanning = m_session->isScanning();
     const bool open = m_session->state() == CompareSession::State::Open;
     const bool closed = m_session->state() == CompareSession::State::Closed;
+    const bool edited = m_base->text() != m_session->basePath() || m_left->text() != m_session->leftPath()
+        || m_right->text() != m_session->rightPath() || m_output->text() != m_session->outputPath();
+    m_revertPaths->setEnabled(edited && !scanning && !closed);
+    m_preview->setEnabled(!edited && !scanning && open);
     m_scan->setEnabled(!scanning && !closed);
     m_cancel->setEnabled(scanning);
     for (auto *edit : {m_base, m_left, m_right, m_output}) edit->setEnabled(!scanning && !closed);
     const auto *entry = m_session->plan().find(selectedPath());
-    const bool available = entry && open && !scanning && !closed;
+    const bool available = entry && open && !scanning && !closed && !edited;
     m_takeLeft->setEnabled(available);
     m_takeRight->setEnabled(available);
     m_takeBase->setEnabled(available && m_session->plan().hasBase);
@@ -247,6 +296,10 @@ void FolderMergeView::refreshActions()
     m_reset->setEnabled(available);
     m_directoryPolicy->setEnabled(available && entry->isDirectory());
     m_textMerge->setEnabled(available && entry->canRequestTextMerge() && m_session->plan().error.isEmpty());
+    if (edited) {
+        m_details->setText(tr("The paths have changed. Rescan or revert the edits before making decisions."));
+        return;
+    }
     m_details->setText(entry ? tr("%1\n%2\n判定类型：%3 · 当前来源：%4")
         .arg(entry->relativePath, entry->explanation, FolderMerge::conflictLabel(entry->conflict),
              FolderMerge::decisionLabel(entry->decision)) : tr("选择条目查看判定原因。目录决策会处理整个子树。"));
@@ -255,13 +308,63 @@ void FolderMergeView::refreshActions()
 void FolderMergeView::applyFilter()
 {
     if (!m_session) return;
+    const auto &entries = m_session->plan().entries;
+    const auto review = Review(m_decisions->currentData().toInt());
+    const auto text = m_findPath->text();
+    QSet<QTreeWidgetItem *> visible;
+    int matches = 0;
+    int conflicts = 0;
     for (QTreeWidgetItemIterator it(m_tree); *it; ++it) {
-        (*it)->setHidden(m_conflictsOnly->isChecked() && !(*it)->data(0, Qt::UserRole + 1).toBool());
+        auto *item = *it;
+        const auto &entry = entries.at(item->data(0, EntryIndex).toInt());
+        bool accepted = false;
+        switch (review) {
+        case Review::All: accepted = true; break;
+        case Review::Manual: accepted = entry.manual; break;
+        case Review::Ignored: accepted = entry.decision == FolderMerge::Decision::Ignore; break;
+        case Review::Blocked: accepted = entry.blockedByAncestor; break;
+        case Review::DeleteModify: accepted = entry.conflict == FolderMerge::Conflict::DeleteModify; break;
+        case Review::TextMerge: accepted = entry.canRequestTextMerge(); break;
+        }
+        accepted = accepted && (!m_conflictsOnly->isChecked() || entry.unresolved())
+            && entry.relativePath.contains(text, Qt::CaseInsensitive);
+        item->setData(0, DirectMatch, accepted);
+        if (!accepted) continue;
+        ++matches;
+        if (entry.unresolved()) ++conflicts;
+        for (auto *parent = item; parent && !visible.contains(parent); parent = parent->parent())
+            visible.insert(parent);
     }
-    // A resolved item disappears under the conflict filter. Do not leave an
-    // invisible current row as the target of the next choice.
-    if (m_tree->currentItem() && m_tree->currentItem()->isHidden()) m_tree->setCurrentItem(nullptr);
+    for (QTreeWidgetItemIterator it(m_tree); *it; ++it) (*it)->setHidden(!visible.contains(*it));
+    // 仅保留作上下文的目录也不能成为整棵子树决策的操作目标。
+    if (m_tree->currentItem() && !m_tree->currentItem()->data(0, DirectMatch).toBool())
+        m_tree->setCurrentItem(nullptr);
+    m_count->setText(tr("%1 matches, %2 conflicts").arg(matches).arg(conflicts));
+    m_previous->setEnabled(conflicts > 0);
+    m_next->setEnabled(conflicts > 0);
     refreshActions();
+}
+
+void FolderMergeView::navigateConflict(bool forward)
+{
+    QTreeWidgetItem *first = nullptr, *last = nullptr, *target = nullptr;
+    bool passed = false;
+    for (QTreeWidgetItemIterator it(m_tree); *it; ++it) {
+        auto *item = *it;
+        const bool current = item == m_tree->currentItem();
+        if (item->data(0, DirectMatch).toBool() && item->data(0, Conflict).toBool()) {
+            if (!first) first = item;
+            last = item;
+            if (forward && passed) { target = item; break; }
+            if (!forward && !passed && !current) target = item;
+        }
+        if (current) passed = true;
+    }
+    if (!target) target = forward ? first : last;
+    if (!target) return;
+    for (auto *parent = target->parent(); parent; parent = parent->parent()) parent->setExpanded(true);
+    m_tree->setCurrentItem(target, 0, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    m_tree->scrollToItem(target, QAbstractItemView::PositionAtCenter);
 }
 
 void FolderMergeView::scan()
@@ -279,6 +382,8 @@ void FolderMergeView::scan()
     if (!m_session->setPaths(m_base->text(), m_left->text(), m_right->text(), m_output->text(), &error, discard)) {
         showFailure(error); return;
     }
+    // 等价的路径写法不会触发 pathsChanged，仍需回填本次扫描的规范路径。
+    refreshPaths();
     const bool ok = m_session->state() == CompareSession::State::Open
         ? m_session->rescan(discard, &error) : m_session->open(&error);
     if (!ok) showFailure(error);
@@ -305,6 +410,7 @@ void FolderMergeView::choose(FolderMerge::Decision decision)
                 .arg(path).arg(count).arg(FolderMerge::decisionLabel(decision), m_directoryPolicy->currentText()).arg(manual.size()),
             QMessageBox::Ok | QMessageBox::Cancel, this);
         confirm.setDefaultButton(QMessageBox::Cancel);
+        confirm.setTextFormat(Qt::PlainText);
         if (!manual.isEmpty()) confirm.setDetailedText(manual.join(QLatin1Char('\n')));
         if (confirm.exec() != QMessageBox::Ok) return;
     }

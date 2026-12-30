@@ -125,6 +125,8 @@ private:
     void updateCompareSelectedAvailability();
     void compareSelectedFiles();
     void applyPathFilter(const QString &text);
+    void selectFileRows(bool invert);
+    void copyComparisonJson() const;
     void updateCount();
     // 把档位写进两个控件，并决定深度控件是否可改。
     // `fromUser` 为真时（用户真的选了档位）才把档位确定的深度写回控件；
@@ -164,6 +166,10 @@ private:
     QLabel *m_maskError;
     QComboBox *m_filter;
     QLineEdit *m_pathFilter = nullptr;
+    QComboBox *m_matchMode;
+    QComboBox *m_reviewFilter;
+    QCheckBox *m_matchCase;
+    QCheckBox *m_invertMatch;
     QPushButton *m_cancel;
     QPushButton *m_compareSelected = nullptr;
     QLabel *m_status;

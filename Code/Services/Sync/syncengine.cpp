@@ -35,12 +35,12 @@ bool validRelative(const QString &path) {
 }
 bool excluded(const QString &path, const Options &options) {
     for (const auto &prefix : options.excludedPaths)
-        if (beneath(path, prefix)) return true;
+        if (beneath(path.normalized(QString::NormalizationForm_C), prefix.normalized(QString::NormalizationForm_C))) return true;
     return false;
 }
 bool containsExcluded(const QString &path, const Options &options) {
     for (const auto &prefix : options.excludedPaths)
-        if (beneath(prefix, path)) return true;
+        if (beneath(prefix.normalized(QString::NormalizationForm_C), path.normalized(QString::NormalizationForm_C))) return true;
     return false;
 }
 QString pathFor(const Plan &plan, const Item &item, bool left) {
@@ -527,7 +527,8 @@ Report Executor::execute(const Plan &plan, const Confirmation &confirmation,
                     Files::ErrorCode timeError;
                     if (!fs->setTimes(target, Files::FileTime::fromNanosecondsSinceEpoch(expectedSource.modifiedNs), {}, &timeError))
                         error = QStringLiteral("文件已复制，但修改时间未保留：%1").arg(Files::errorReport(timeError));
-                    result.resultingTarget = fingerprint(target, *fs, cancelled);
+                    // 写入已经提交，取消只能阻止后续操作，不能跳过已提交文件的校验和恢复记录。
+                    result.resultingTarget = fingerprint(target, *fs, nullptr);
                     if (error.isEmpty() && !sameContent(expectedSource, result.resultingTarget)) error = QStringLiteral("复制后 SHA-256 校验失败；原目标备份已保留");
                 }
             } else if (error.isEmpty() && makingDirectory(item.action)) {
@@ -592,9 +593,16 @@ Report Executor::execute(const Plan &plan, const Confirmation &confirmation,
     return report;
 }
 
+bool ItemResult::hasVerifiedBackup() const {
+    // 复制提交后到读取目标指纹之间，其他进程可能已写入新内容。
+    const auto &source = writesLeft(item.action) ? item.right : item.left;
+    return copying(item.action) && !backupPath.isEmpty() && source.kind == Folder::Kind::File
+        && sameContent(source, resultingTarget);
+}
+
 bool Executor::restoreBackup(const ItemResult &result, QString *errorOut) {
     QString error;
-    if (result.backupPath.isEmpty() || !copying(result.item.action)) error = QStringLiteral("此条目没有覆盖前备份");
+    if (!result.hasVerifiedBackup()) error = QStringLiteral("This overwrite has no verified result. Inspect the backup manually.");
     std::unique_ptr<Files::FileSystem> fs(Files::createNativeFileSystem());
     if (error.isEmpty() && (result.targetRoot.isEmpty() || result.targetPath != QDir(result.targetRoot).filePath(result.item.relativePath)
         || !sameFingerprint(result.targetRootIdentity, fingerprint(result.targetRoot, *fs, nullptr), true)))

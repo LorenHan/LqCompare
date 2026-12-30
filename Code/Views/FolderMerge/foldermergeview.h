@@ -32,6 +32,7 @@ private:
     void resetChoice();
     void showPreview();
     void applyFilter();
+    void navigateConflict(bool forward);
     void showFailure(const QString &message);
     QPointer<FolderMergeSession> m_session;
     QLineEdit *m_base, *m_left, *m_right, *m_output;
@@ -40,6 +41,10 @@ private:
     QPushButton *m_scan, *m_cancel, *m_takeLeft, *m_takeRight, *m_takeBase, *m_ignore, *m_reset, *m_textMerge;
     QComboBox *m_directoryPolicy;
     QCheckBox *m_conflictsOnly;
+    QLineEdit *m_findPath;
+    QComboBox *m_decisions;
+    QLabel *m_count;
+    QPushButton *m_previous, *m_next, *m_revertPaths, *m_preview;
 };
 }
 #endif

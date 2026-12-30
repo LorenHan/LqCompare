@@ -97,6 +97,7 @@ struct ItemResult {
     QString targetRoot;
     Fingerprint targetRootIdentity;
     Fingerprint resultingTarget;
+    bool hasVerifiedBackup() const;
 };
 
 struct Report {

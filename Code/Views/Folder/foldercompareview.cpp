@@ -7,6 +7,7 @@
 #include <QApplication>
 #include <QBrush>
 #include <QCheckBox>
+#include <QClipboard>
 #include <QColor>
 #include <QComboBox>
 #include <QDateTime>
@@ -18,6 +19,9 @@
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QItemSelectionModel>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
 #include <QLocale>
@@ -28,6 +32,7 @@
 #include <QPixmap>
 #include <QPushButton>
 #include <QPlainTextEdit>
+#include <QRegularExpression>
 #include <QScrollBar>
 #include <QScopedValueRollback>
 #include <QSet>
@@ -358,6 +363,35 @@ private:
     Folder::Result m_result;
 };
 
+namespace {
+enum class MatchMode { Path, Name, Wildcard, Suffix };
+enum class Review { All, Files, Directories, Links, CaseMismatch, Partial, EqualSizeChanged, SizeMismatch,
+                    LeftNewer, RightNewer, Empty };
+
+bool matchesReview(const Folder::Entry &entry, Review review)
+{
+    const auto &left = entry.left;
+    const auto &right = entry.right;
+    const bool pair = left.kind == Folder::Kind::File && right.kind == Folder::Kind::File;
+    switch (review) {
+    case Review::All: return true;
+    case Review::Files: return left.kind == Folder::Kind::File || right.kind == Folder::Kind::File;
+    case Review::Directories: return entry.isDirectory();
+    case Review::Links: return left.kind == Folder::Kind::SymbolicLink || right.kind == Folder::Kind::SymbolicLink;
+    case Review::CaseMismatch: return entry.nameCaseDifference;
+    case Review::Partial: return entry.partialComparison();
+    case Review::EqualSizeChanged:
+        return pair && left.info.size == right.info.size && entry.contentEvidence == Folder::ContentEvidence::ByteDifferent;
+    case Review::SizeMismatch: return pair && left.info.size != right.info.size;
+    case Review::LeftNewer: return entry.timeRelation == Folder::TimeRelation::LeftNewer;
+    case Review::RightNewer: return entry.timeRelation == Folder::TimeRelation::RightNewer;
+    case Review::Empty: return (left.kind == Folder::Kind::File && left.info.size == 0)
+                           || (right.kind == Folder::Kind::File && right.info.size == 0);
+    }
+    return false;
+}
+}
+
 class FolderFilterModel : public QSortFilterProxyModel
 {
 public:
@@ -369,10 +403,17 @@ public:
     void setStatusFilter(int filter) { m_filter = filter; invalidateFilter(); }
     void setHideExcluded(bool hide) { m_hideExcluded = hide; invalidateFilter(); }
     void setHideEmpty(bool hide) { m_hideEmpty = hide; invalidateFilter(); }
-    void setPathFilter(const QString &text)
+    void setPathFilter(const QString &text, MatchMode mode, Review review, bool matchCase, bool invert)
     {
-        if (m_pathFilter == text) return;
+        m_mode = mode;
+        m_review = review;
+        m_sensitivity = matchCase ? Qt::CaseSensitive : Qt::CaseInsensitive;
+        m_invert = invert;
         m_pathFilter = text;
+        if (mode == MatchMode::Wildcard) {
+            m_pattern = QRegularExpression(QRegularExpression::wildcardToRegularExpression(text),
+                matchCase ? QRegularExpression::NoPatternOption : QRegularExpression::CaseInsensitiveOption);
+        }
         invalidateFilter();
     }
     bool matchesOwnFilters(const QModelIndex &proxyIndex) const
@@ -405,10 +446,10 @@ protected:
     {
         const QModelIndex index = sourceModel()->index(row, 0, parent);
         const int status = index.data(FolderTreeModel::StatusRole).toInt();
-        // This is a literal filter of the already scanned relative
-        // identity, not a wildcard, display spelling or scan mask.
-        if (!m_pathFilter.isEmpty()
-            && !index.data(FolderTreeModel::PathRole).toString().contains(m_pathFilter, Qt::CaseInsensitive))
+        const auto *entry = static_cast<const FolderTreeModel *>(sourceModel())->entry(index);
+        if (!entry || !matchesReview(*entry, m_review)) return false;
+        // 条件只作用于扫描结果。空查询不反选，不覆盖排除规则。
+        if (!m_pathFilter.isEmpty() && matchesPath(entry->relativePath) == m_invert)
             return false;
         if (m_hideExcluded && !index.data(FolderTreeModel::InComparisonRole).toBool())
             return false;
@@ -422,6 +463,21 @@ protected:
     }
 
 private:
+    bool matchesPath(const QString &path) const
+    {
+        if (m_mode == MatchMode::Path) return path.contains(m_pathFilter, m_sensitivity);
+        const auto name = path.mid(path.lastIndexOf('/') + 1);
+        if (m_mode == MatchMode::Name) return name.compare(m_pathFilter, m_sensitivity) == 0;
+        if (m_mode == MatchMode::Wildcard) return m_pattern.isValid() && m_pattern.match(name).hasMatch();
+        const auto suffix = m_pathFilter.startsWith('.') ? m_pathFilter : '.' + m_pathFilter;
+        return name.size() > suffix.size() && name.endsWith(suffix, m_sensitivity);
+    }
+
+    MatchMode m_mode = MatchMode::Path;
+    Review m_review = Review::All;
+    Qt::CaseSensitivity m_sensitivity = Qt::CaseInsensitive;
+    QRegularExpression m_pattern;
+    bool m_invert = false;
     int m_filter = -1;
     QString m_pathFilter;
     bool m_hideExcluded = true;
@@ -655,12 +711,54 @@ FolderCompareView::FolderCompareView(QWidget *parent) : QWidget(parent)
     m_pathFilter = new QLineEdit(this);
     m_pathFilter->setObjectName(QStringLiteral("folderPathFilter"));
     m_pathFilter->setClearButtonEnabled(true);
-    m_pathFilter->setPlaceholderText(tr("按相对路径筛选当前结果…"));
-    m_pathFilter->setToolTip(tr("仅筛选已扫描条目的原始相对路径，不区分大小写；空格和特殊字符按字面匹配。"
-                               "不会重新扫描。显示数含上下文目录，仅直接匹配项参与差异定位和批量差异选择。"));
+    m_pathFilter->setPlaceholderText(tr("Filter scan results"));
+    m_pathFilter->setToolTip(tr("Search relative paths, exact names, name patterns (*.txt) or extensions (tar.gz). "
+                               "Parent folders provide context. Display filters never change the scan scope."));
     pathLabel->setBuddy(m_pathFilter);
     pathToolbar->addWidget(pathLabel);
+    m_matchMode = new QComboBox(this);
+    m_matchMode->setObjectName("folderMatchMode");
+    m_matchMode->addItem(tr("Path contains"), int(MatchMode::Path));
+    m_matchMode->addItem(tr("Exact name"), int(MatchMode::Name));
+    m_matchMode->addItem(tr("Name wildcard"), int(MatchMode::Wildcard));
+    m_matchMode->addItem(tr("Extension"), int(MatchMode::Suffix));
+    pathToolbar->addWidget(m_matchMode);
     pathToolbar->addWidget(m_pathFilter, 1);
+    m_matchCase = new QCheckBox(tr("Match case"), this);
+    m_matchCase->setObjectName("folderMatchCase");
+    m_invertMatch = new QCheckBox(tr("Exclude matches"), this);
+    m_invertMatch->setObjectName("folderInvertMatch");
+    pathToolbar->addWidget(m_matchCase);
+    pathToolbar->addWidget(m_invertMatch);
+    m_reviewFilter = new QComboBox(this);
+    m_reviewFilter->setObjectName("folderReviewFilter");
+    m_reviewFilter->addItem(tr("All results"), int(Review::All));
+    m_reviewFilter->addItem(tr("Files"), int(Review::Files));
+    m_reviewFilter->addItem(tr("Folders"), int(Review::Directories));
+    m_reviewFilter->addItem(tr("Symbolic links"), int(Review::Links));
+    m_reviewFilter->addItem(tr("Name case differs"), int(Review::CaseMismatch));
+    m_reviewFilter->addItem(tr("Partially compared"), int(Review::Partial));
+    m_reviewFilter->addItem(tr("Equal size, bytes differ"), int(Review::EqualSizeChanged));
+    m_reviewFilter->addItem(tr("Different sizes"), int(Review::SizeMismatch));
+    m_reviewFilter->addItem(tr("Newer on left"), int(Review::LeftNewer));
+    m_reviewFilter->addItem(tr("Newer on right"), int(Review::RightNewer));
+    m_reviewFilter->addItem(tr("Empty files"), int(Review::Empty));
+    pathToolbar->addWidget(m_reviewFilter);
+    auto *tools = new QToolButton(this);
+    tools->setText(tr("Results"));
+    tools->setPopupMode(QToolButton::InstantPopup);
+    auto *results = new QMenu(tools);
+    tools->setMenu(results);
+    auto *select = results->addAction(tr("Select matching files on active side"));
+    select->setObjectName("folderSelectFiles");
+    connect(select, &QAction::triggered, this, [this] { selectFileRows(false); });
+    auto *invert = results->addAction(tr("Invert matching file selection on active side"));
+    invert->setObjectName("folderInvertFiles");
+    connect(invert, &QAction::triggered, this, [this] { selectFileRows(true); });
+    auto *copy = results->addAction(tr("Copy matching results as JSON"));
+    copy->setObjectName("folderCopyResultsJson");
+    connect(copy, &QAction::triggered, this, &FolderCompareView::copyComparisonJson);
+    pathToolbar->addWidget(tools);
     layout->addLayout(pathToolbar);
 
     m_model = new FolderTreeModel(this);
@@ -754,6 +852,11 @@ FolderCompareView::FolderCompareView(QWidget *parent) : QWidget(parent)
     connect(m_compareSelected, &QPushButton::clicked, this, &FolderCompareView::compareSelectedFiles);
     connect(resetDisplay, &QPushButton::clicked, this, &FolderCompareView::resetDisplayFilters);
     connect(m_pathFilter, &QLineEdit::textChanged, this, &FolderCompareView::applyPathFilter);
+    const auto refilter = [this] { applyPathFilter(m_pathFilter->text()); };
+    connect(m_matchMode, qOverload<int>(&QComboBox::currentIndexChanged), this, refilter);
+    connect(m_reviewFilter, qOverload<int>(&QComboBox::currentIndexChanged), this, refilter);
+    connect(m_matchCase, &QCheckBox::toggled, this, refilter);
+    connect(m_invertMatch, &QCheckBox::toggled, this, refilter);
     connect(m_filter, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
         setStatusFilter(m_filter->currentData().toInt());
     });
@@ -1137,10 +1240,18 @@ void FolderCompareView::setOptions(const Folder::Options &options)
 
 void FolderCompareView::activate(const QModelIndex &index)
 {
-    if (!m_pathFilter->text().isEmpty() && !m_filterModel->matchesOwnFilters(index)) return;
+    if (m_cancel->isEnabled() || !m_filterModel->matchesOwnFilters(index)) return;
     const auto *entry = m_model->entry(m_filterModel->mapToSource(index));
-    if (entry && entry->canCompareAsText())
-        emit compareFilesRequested(entry->left.info.path, entry->right.info.path);
+    if (!entry || !entry->canCompareAsText()) return;
+    for (const auto *side : {&entry->left, &entry->right}) {
+        if (side->kind == Folder::Kind::Missing) continue;
+        const QFileInfo current(side->info.path);
+        if (!current.isFile() || current.isSymLink()) {
+            emit navigationStatus(tr("The file has disappeared or changed type. Refresh the comparison."));
+            return;
+        }
+    }
+    emit compareFilesRequested(entry->left.info.path, entry->right.info.path);
 }
 
 QString FolderCompareView::selectedFilePath(const QTreeView *tree, bool left) const
@@ -1223,7 +1334,8 @@ void FolderCompareView::applyPathFilter(const QString &text)
     }
     {
         const QScopedValueRollback<bool> filtering(m_applyingPathFilter, true);
-        m_filterModel->setPathFilter(text);
+        m_filterModel->setPathFilter(text, MatchMode(m_matchMode->currentData().toInt()),
+            Review(m_reviewFilter->currentData().toInt()), m_matchCase->isChecked(), m_invertMatch->isChecked());
         for (const auto &side : previous) {
             auto *selectionModel = side.tree->selectionModel();
             QItemSelection selection;
@@ -1252,6 +1364,37 @@ void FolderCompareView::applyPathFilter(const QString &text)
         }
     }
     updateCount();
+}
+
+void FolderCompareView::selectFileRows(bool invert)
+{
+    auto *selection = activeTree()->selectionModel();
+    QItemSelection files;
+    visitIndexes(m_filterModel, {}, [this, selection, invert, &files](const QModelIndex &index) {
+        if (!m_filterModel->matchesOwnFilters(index)) return;
+        const auto &entry = *entryForIndex(index);
+        const auto &side = m_rightActive ? entry.right : entry.left;
+        if (!entry.inComparison() || side.kind != Folder::Kind::File || !side.error.isEmpty()) return;
+        if (!invert || !selection->isRowSelected(index.row(), index.parent())) files.select(index, index);
+    });
+    selection->select(files, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+}
+
+void FolderCompareView::copyComparisonJson() const
+{
+    QJsonArray rows;
+    visitIndexes(m_filterModel, {}, [this, &rows](const QModelIndex &index) {
+        if (!m_filterModel->matchesOwnFilters(index)) return;
+        const auto &entry = *entryForIndex(index);
+        QJsonObject row{{"path", entry.relativePath}, {"status", Folder::statusIdentifier(entry.status)},
+            {"evidence", Folder::contentEvidenceIdentifier(entry.contentEvidence)},
+            {"time", Folder::timeRelationIdentifier(entry.timeRelation)}, {"inScope", entry.inComparison()}};
+        if (entry.left.kind == Folder::Kind::File) row.insert("leftBytes", QString::number(entry.left.info.size));
+        if (entry.right.kind == Folder::Kind::File) row.insert("rightBytes", QString::number(entry.right.info.size));
+        if (entry.firstDifference >= 0) row.insert("firstDifference", QString::number(entry.firstDifference));
+        rows.append(row);
+    });
+    QApplication::clipboard()->setText(QString::fromUtf8(QJsonDocument(rows).toJson()));
 }
 
 void FolderCompareView::updateCount()
@@ -1469,7 +1612,14 @@ void FolderCompareView::selectAllDifferences()
 
 void FolderCompareView::resetDisplayFilters()
 {
-    m_pathFilter->clear();
+    // 同时解除反选和匹配条件，避免中间状态把原本仍可见的选区清掉。
+    const QSignalBlocker mode(m_matchMode), matchCase(m_matchCase), invert(m_invertMatch), review(m_reviewFilter);
+    m_matchMode->setCurrentIndex(0);
+    m_matchCase->setChecked(false);
+    m_invertMatch->setChecked(false);
+    m_reviewFilter->setCurrentIndex(0);
+    if (m_pathFilter->text().isEmpty()) applyPathFilter({});
+    else m_pathFilter->clear();
     m_filter->setCurrentIndex(0);
     m_hideExcluded->setChecked(false);
     m_hideEmpty->setChecked(false);
