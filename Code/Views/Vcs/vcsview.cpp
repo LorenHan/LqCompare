@@ -3,6 +3,8 @@
 
 #include <QComboBox>
 #include <QColor>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -12,6 +14,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QScrollBar>
@@ -90,6 +93,7 @@ struct WorkResult {
     Scope scope;
     QVector<Change> changes;
     QVector<Commit> commits;
+    QVector<Reference> references;
     LogQuery historyQuery;
     Source left, right;
     QString leftLabel, rightLabel;
@@ -140,6 +144,9 @@ public:
     QPushButton *applyHistoryFiltersButton = nullptr;
     QLabel *historyFilterStatus = nullptr;
     QLineEdit *path = nullptr, *leftRevision = nullptr, *rightRevision = nullptr;
+    QPushButton *browseLeftReference = nullptr, *browseRightReference = nullptr;
+    QPointer<QLineEdit> referenceTarget;
+    QPointer<QDialog> referencePicker;
     QComboBox *mode = nullptr;
     QLineEdit *changePathFilter = nullptr;
     QComboBox *changeTypeFilter = nullptr;
@@ -194,8 +201,16 @@ public:
             .arg(fullText.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br/>"))));
     }
 
+    void updateReferenceControls()
+    {
+        const bool enabled = available && currentMode == Revisions && !busy && !path->text().isEmpty();
+        browseLeftReference->setEnabled(enabled);
+        browseRightReference->setEnabled(enabled);
+    }
+
     void updateControls()
     {
+        updateReferenceControls();
         const QString unavailable = QStringLiteral("未检测到 git 可执行文件");
         mode->setEnabled(available);
         revisions->setEnabled(available);
@@ -234,6 +249,12 @@ public:
         ++generation;
         const bool wasBusy = busy;
         busy = false;
+        // Also invalidate a chooser that has already finished its worker.
+        // Clear the identity before rejecting it, since finished is synchronous.
+        QPointer<QDialog> picker = referencePicker;
+        referencePicker.clear();
+        referenceTarget.clear();
+        if (picker) picker->reject();
         updateControls();
         if (wasBusy && report) setStatus(QStringLiteral("已取消 Git 查询。"));
     }
@@ -244,9 +265,11 @@ public:
     // 因为本仓按 `-Wextra` 编译，命名了却不用的形参会直接报 `-Wunused-parameter`。
     void run(const QString &message,
              std::function<WorkResult(const Backend &, RepositoryCache &, const std::atomic_bool *)> work,
-             std::function<void(const WorkResult &)> complete)
+             std::function<void(const WorkResult &)> complete,
+             QLineEdit *requestedReferenceTarget = nullptr)
     {
         stop(false);
+        referenceTarget = requestedReferenceTarget;
         token = CancelToken::create(false);
         const auto thisToken = token;
         const auto thisGeneration = generation;
@@ -266,7 +289,11 @@ public:
             if (thisGeneration != generation || thisToken->load()) return;
             busy = false;
             updateControls();
-            if (result.error.isError()) { showError(result.error); return; }
+            if (result.error.isError()) {
+                referenceTarget.clear();
+                showError(result.error);
+                return;
+            }
             complete(result);
         });
         watcher->setFuture(QtConcurrent::run([backendCopy, cacheCopy, thisToken, work] {
@@ -277,6 +304,159 @@ public:
             }
             return work(*backendCopy, *cacheCopy, thisToken.data());
         }));
+    }
+
+    bool isCurrentReferenceRequest(QLineEdit *target, quint64 requestGeneration,
+                                   const QString &requestedPath, const QString &requestedDraft) const
+    {
+        return target && referenceTarget.data() == target && generation == requestGeneration
+            && currentMode == Revisions && path->text() == requestedPath
+            && target->text() == requestedDraft;
+    }
+
+    void invalidateReferenceDraft(QLineEdit *edited)
+    {
+        // An edit to the other revision is independent of this chooser.
+        if (referenceTarget && (edited == path || edited == referenceTarget.data()))
+            stop(true);
+        updateReferenceControls();
+    }
+
+    void showReferencePicker(QLineEdit *target, quint64 requestGeneration,
+                             const QString &requestedPath, const QString &requestedDraft,
+                             const QVector<Reference> &references)
+    {
+        if (!isCurrentReferenceRequest(target, requestGeneration, requestedPath, requestedDraft))
+            return;
+        auto *dialog = new QDialog(q);
+        referencePicker = dialog;
+        dialog->setObjectName(QStringLiteral("vcsReferencePicker"));
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setWindowTitle(target == leftRevision ? QStringLiteral("选择左侧修订引用")
+                                                       : QStringLiteral("选择右侧修订引用"));
+        auto *layout = new QVBoxLayout(dialog);
+        auto *hint = new QLabel(QStringLiteral("仅列出本地保存的分支、标签和远程跟踪引用，不联网。选择后只填入修订，刷新才应用。"), dialog);
+        hint->setTextFormat(Qt::PlainText);
+        hint->setWordWrap(true);
+        layout->addWidget(hint);
+        auto *filter = new QLineEdit(dialog);
+        filter->setObjectName(QStringLiteral("vcsReferenceFilter"));
+        filter->setAccessibleName(QStringLiteral("引用名称筛选"));
+        filter->setPlaceholderText(QStringLiteral("筛选完整引用名称（不区分大小写）"));
+        filter->setClearButtonEnabled(true);
+        layout->addWidget(filter);
+        auto *tree = new QTreeWidget(dialog);
+        tree->setObjectName(QStringLiteral("vcsReferenceList"));
+        tree->setAccessibleName(QStringLiteral("本地 Git 引用"));
+        tree->setHeaderLabels({QStringLiteral("类型"), QStringLiteral("完整引用名称"), QStringLiteral("引用对象 ID")});
+        tree->setRootIsDecorated(false);
+        tree->setUniformRowHeights(true);
+        tree->setSelectionMode(QAbstractItemView::SingleSelection);
+        tree->setAllColumnsShowFocus(true);
+        tree->header()->setStretchLastSection(false);
+        tree->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+        tree->header()->setSectionResizeMode(1, QHeaderView::Stretch);
+        tree->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+        for (const auto &reference : references) {
+            const QString kind = reference.kind == QStringLiteral("branch") ? QStringLiteral("本地分支")
+                : reference.kind == QStringLiteral("remote") ? QStringLiteral("远程跟踪")
+                : reference.kind == QStringLiteral("tag") ? QStringLiteral("标签") : QStringLiteral("其他");
+            auto *item = new QTreeWidgetItem(tree, {kind, reference.name, reference.objectId});
+            item->setData(1, Qt::UserRole, reference.name);
+            item->setToolTip(1, QStringLiteral("<qt>%1</qt>").arg(reference.name.toHtmlEscaped()));
+            item->setToolTip(2, reference.objectId);
+        }
+        layout->addWidget(tree, 1);
+        auto *count = new QLabel(dialog);
+        count->setTextFormat(Qt::PlainText);
+        layout->addWidget(count);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dialog);
+        layout->addWidget(buttons);
+        const auto selectedReference = [tree] {
+            const auto selected = tree->selectedItems();
+            if (selected.size() != 1 || selected.first()->isHidden()
+                || tree->currentItem() != selected.first()) return QString();
+            return selected.first()->data(1, Qt::UserRole).toString();
+        };
+        const auto updateAccept = [buttons, selectedReference] {
+            buttons->button(QDialogButtonBox::Ok)->setEnabled(!selectedReference().isEmpty());
+        };
+        const auto applyFilter = [tree, filter, count, updateAccept] {
+            int visible = 0;
+            {
+                const QSignalBlocker blocker(tree);
+                auto *previous = tree->currentItem();
+                if (previous && (!previous->isSelected() || previous->isHidden())) previous = nullptr;
+                for (int i = 0; i < tree->topLevelItemCount(); ++i) {
+                    auto *item = tree->topLevelItem(i);
+                    const bool matches = item->data(1, Qt::UserRole).toString().contains(filter->text(), Qt::CaseInsensitive);
+                    item->setHidden(!matches);
+                    if (matches) ++visible;
+                }
+                if (!previous || previous->isHidden()) {
+                    tree->clearSelection();
+                    tree->setCurrentItem(nullptr);
+                } else if (tree->currentItem() != previous || !previous->isSelected()) {
+                    tree->clearSelection();
+                    tree->setCurrentItem(previous);
+                }
+            }
+            count->setText(QStringLiteral("可见 %1 / 共 %2 个引用").arg(visible).arg(tree->topLevelItemCount()));
+            updateAccept();
+        };
+        QObject::connect(filter, &QLineEdit::textChanged, dialog, applyFilter);
+        QObject::connect(tree, &QTreeWidget::itemSelectionChanged, dialog, updateAccept);
+        QObject::connect(tree, &QTreeWidget::currentItemChanged, dialog, updateAccept);
+        const auto acceptSelection = [dialog, selectedReference] {
+            if (!selectedReference().isEmpty()) dialog->accept();
+        };
+        QObject::connect(buttons, &QDialogButtonBox::accepted, dialog, acceptSelection);
+        QObject::connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+        QObject::connect(tree, &QTreeWidget::itemDoubleClicked, dialog, acceptSelection);
+        const QPointer<QLineEdit> targetGuard(target);
+        QObject::connect(dialog, &QDialog::finished, q,
+                         [this, dialog, targetGuard, requestGeneration, requestedPath, requestedDraft, selectedReference](int result) {
+            if (referencePicker.data() != dialog) return;
+            const bool current = isCurrentReferenceRequest(targetGuard.data(), requestGeneration, requestedPath, requestedDraft);
+            const QString chosen = result == QDialog::Accepted ? selectedReference() : QString();
+            referencePicker.clear();
+            referenceTarget.clear();
+            // No refresh and no alteration of the already applied comparison.
+            if (current && !chosen.isEmpty() && targetGuard) targetGuard->setText(chosen);
+        });
+        applyFilter();
+        dialog->resize(820, 460);
+        filter->setFocus();
+        dialog->open();
+    }
+
+    void browseReferences(QLineEdit *target)
+    {
+        if (!available || busy || currentMode != Revisions || path->text().isEmpty()
+            || (target != leftRevision && target != rightRevision)) return;
+        const QString requestedPath = path->text(), requestedDraft = target->text();
+        const QString priorStatus = status->text(), priorToolTip = status->toolTip();
+        const quint64 requestGeneration = generation + 1; // run() invalidates the previous request.
+        const QPointer<QLineEdit> targetGuard(target);
+        run(QStringLiteral("正在读取本地 Git 引用…"),
+            [requestedPath](const Backend &backend, RepositoryCache &cache, const std::atomic_bool *cancel) {
+                WorkResult result;
+                result.error = backend.availability();
+                if (result.error.isError()) return result;
+                const auto detected = cache.detect(requestedPath, cancel);
+                if (!detected.ok()) { result.error = detected.error; return result; }
+                const auto references = backend.references(detected.value, cancel);
+                result.error = references.error;
+                result.references = references.value;
+                return result;
+            }, [this, targetGuard, requestGeneration, requestedPath, requestedDraft, priorStatus, priorToolTip](const WorkResult &result) {
+                if (!isCurrentReferenceRequest(targetGuard.data(), requestGeneration, requestedPath, requestedDraft))
+                    return;
+                // The chooser is a draft operation; retain the applied result's status.
+                status->setToolTip(priorToolTip);
+                setStatus(priorStatus);
+                showReferencePicker(targetGuard.data(), requestGeneration, requestedPath, requestedDraft, result.references);
+            }, target);
     }
 
     // Display-only filtering of the already applied, path-scoped Git result.
@@ -631,10 +811,20 @@ public:
         leftRevision->setObjectName(QStringLiteral("vcsLeftRevision"));
         leftRevision->setPlaceholderText(QStringLiteral("提交哈希、分支、标签或 HEAD~2"));
         revisionRow->addWidget(leftRevision, 1);
+        browseLeftReference = new QPushButton(QStringLiteral("浏览…"), revisions);
+        browseLeftReference->setObjectName(QStringLiteral("vcsBrowseLeftReference"));
+        browseLeftReference->setAccessibleName(QStringLiteral("浏览左侧修订引用"));
+        browseLeftReference->setToolTip(QStringLiteral("从本地保存的完整引用名称选择左修订；刷新后才应用。"));
+        revisionRow->addWidget(browseLeftReference);
         revisionRow->addWidget(new QLabel(QStringLiteral("右修订"), revisions));
         rightRevision = new QLineEdit(QStringLiteral("HEAD"), revisions);
         rightRevision->setObjectName(QStringLiteral("vcsRightRevision"));
         revisionRow->addWidget(rightRevision, 1);
+        browseRightReference = new QPushButton(QStringLiteral("浏览…"), revisions);
+        browseRightReference->setObjectName(QStringLiteral("vcsBrowseRightReference"));
+        browseRightReference->setAccessibleName(QStringLiteral("浏览右侧修订引用"));
+        browseRightReference->setToolTip(QStringLiteral("从本地保存的完整引用名称选择右修订；刷新后才应用。"));
+        revisionRow->addWidget(browseRightReference);
         modeRow->addWidget(revisions, 1);
         modeRow->addStretch();
         layout->addLayout(modeRow);
@@ -759,6 +949,10 @@ public:
         QObject::connect(path, &QLineEdit::returnPressed, q, &VcsView::refresh);
         QObject::connect(leftRevision, &QLineEdit::returnPressed, q, &VcsView::refresh);
         QObject::connect(rightRevision, &QLineEdit::returnPressed, q, &VcsView::refresh);
+        QObject::connect(browseLeftReference, &QPushButton::clicked, q, [this] { browseReferences(leftRevision); });
+        QObject::connect(browseRightReference, &QPushButton::clicked, q, [this] { browseReferences(rightRevision); });
+        for (QLineEdit *field : {path, leftRevision, rightRevision})
+            QObject::connect(field, &QLineEdit::textChanged, q, [this, field] { invalidateReferenceDraft(field); });
         QObject::connect(browse, &QPushButton::clicked, q, [this] {
             const QString directory = QFileDialog::getExistingDirectory(q, QStringLiteral("选择 Git 仓库内的目录"), path->text());
             if (!directory.isEmpty()) q->setPath(directory);

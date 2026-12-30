@@ -1,5 +1,7 @@
 #include <QtTest>
 #include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -138,8 +140,23 @@ public:
         content.objectId = "fake-object";
         return {content, {}};
     }
-    Result<QVector<Reference>> references(const Repository &, const std::atomic_bool *) const override
-    { recordThread(); return {}; }
+    Result<QVector<Reference>> references(const Repository &repo, const std::atomic_bool *cancel) const override
+    {
+        recordThread();
+        QVector<Reference> result;
+        {
+            QMutexLocker lock(&mutex);
+            referencePaths.append(repo.root);
+            result = refs;
+        }
+        if (blockNextReference.exchange(false)) {
+            blockedReferenceEntered.store(true);
+            blockedReferenceRelease.acquire();
+            if (cancel && cancel->load()) referenceCancellationObserved.store(true);
+            blockedReferenceExited.store(true);
+        }
+        return {result, {}};
+    }
     Result<QVector<BlameLine>> blame(const Repository &, const QString &, const QString &,
                                     const std::atomic_bool *) const override
     { recordThread(); return {}; }
@@ -154,6 +171,10 @@ public:
     { QMutexLocker lock(&mutex); changes = std::move(value); }
     void setCommits(QVector<Commit> value)
     { QMutexLocker lock(&mutex); commits = std::move(value); }
+    void setReferences(QVector<Reference> value)
+    { QMutexLocker lock(&mutex); refs = std::move(value); }
+    QStringList referenceRoots() const
+    { QMutexLocker lock(&mutex); return referencePaths; }
     void setHead(bool value)
     { QMutexLocker lock(&mutex); hasHead = value; }
     void setRoot(const QString &value)
@@ -182,6 +203,11 @@ public:
     mutable QSemaphore blockedLogRelease;
     mutable std::atomic_bool blockedLogExited{false};
     mutable std::atomic_bool logCancellationObserved{false};
+    mutable std::atomic_bool blockNextReference{false};
+    mutable std::atomic_bool blockedReferenceEntered{false};
+    mutable QSemaphore blockedReferenceRelease;
+    mutable std::atomic_bool blockedReferenceExited{false};
+    mutable std::atomic_bool referenceCancellationObserved{false};
 
 private:
     void recordThread() const
@@ -193,6 +219,8 @@ private:
     Error unavailable, detectionError, diffError;
     QVector<Change> changes;
     QVector<Commit> commits;
+    QVector<Reference> refs;
+    mutable QStringList referencePaths;
     mutable int detectCount = 0;
     mutable QVector<DiffCall> diffs;
     mutable QVector<LogQuery> logs;
@@ -344,6 +372,42 @@ bool chooseVcsFilterComboItem(QComboBox *combo, int row)
     return combo->currentIndex() == row && !popup->isVisible()
         && activated.size() == 1 && activated.first().first().toInt() == row
         && changed.size() == 1 && changed.first().first().toInt() == row;
+}
+
+QDialog *visibleReferencePicker(QWidget *owner)
+{
+    for (auto *dialog : owner->findChildren<QDialog *>("vcsReferencePicker"))
+        if (dialog->isVisible()) return dialog;
+    return nullptr;
+}
+
+QTreeWidgetItem *findStoredReference(QTreeWidget *tree, const QString &name)
+{
+    if (!tree) return nullptr;
+    for (int row = 0; row < tree->topLevelItemCount(); ++row) {
+        auto *item = tree->topLevelItem(row);
+        if (item->text(1) == name) return item;
+    }
+    return nullptr;
+}
+
+int visibleStoredReferences(QTreeWidget *tree)
+{
+    int visible = 0;
+    for (int row = 0; row < tree->topLevelItemCount(); ++row)
+        if (!tree->topLevelItem(row)->isHidden()) ++visible;
+    return visible;
+}
+
+bool chooseStoredReference(QTreeWidget *tree, const QString &name)
+{
+    auto *item = findStoredReference(tree, name);
+    if (!item || item->isHidden() || !tree->isVisible() || !tree->isEnabled()) return false;
+    tree->scrollToItem(item, QAbstractItemView::EnsureVisible);
+    const QRect rect = tree->visualItemRect(item).intersected(tree->viewport()->rect());
+    if (rect.isEmpty() || tree->itemAt(rect.center()) != item) return false;
+    QTest::mouseClick(tree->viewport(), Qt::LeftButton, Qt::NoModifier, rect.center());
+    return tree->currentItem() == item && item->isSelected() && !item->isHidden();
 }
 
 QByteArray readFile(const QString &path)
@@ -782,6 +846,421 @@ private slots:
             QTest::qWait(50);
             QVERIFY(view.grab().save(screenshot));
         }
+    }
+
+    void revisionReferenceBrowserUsesExactStoredNames_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::newRow("existing-manual-direct-revisions-control") << 0;
+        QTest::newRow("same-short-name-branch-tag-left-right") << 1;
+        QTest::newRow("annotated-tag-and-local-remote-tracking-ref") << 2;
+        QTest::newRow("filter-hidden-selection-cancel-no-draft-change") << 3;
+        QTest::newRow("browse-repairs-invalid-typed-revision") << 4;
+    }
+
+    void revisionReferenceBrowserUsesExactStoredNames()
+    {
+        QFETCH(int, mode);
+        const QString git = QStandardPaths::findExecutable(QStringLiteral("git"));
+        QVERIFY2(!git.isEmpty(), "Real Git required for reference browser fixture");
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        ViewGitFixture fixture(git, directory.path());
+        QVERIFY2(fixture.init(), qPrintable(fixture.error));
+        QVERIFY(QDir(directory.path()).mkdir("scope"));
+        const QString file = QStringLiteral("scope/report.txt");
+        const QString outside = QStringLiteral("outside.txt");
+        const QByteArray oldBytes("older revision payload\n");
+        const QByteArray newBytes("newer revision payload\n");
+        const auto write = [&](const QString &path, const QByteArray &bytes) {
+            QFile output(directory.filePath(path));
+            return output.open(QIODevice::WriteOnly | QIODevice::Truncate) && output.write(bytes) == bytes.size();
+        };
+        const auto commit = [&](const QByteArray &bytes, const QByteArray &outsideBytes,
+                                const QString &message) -> QByteArray {
+            if (!write(file, bytes) || !write(outside, outsideBytes)
+                || !fixture.command({"add", "--", file, outside})
+                || !fixture.command({"commit", "-q", "-m", message})) return {};
+            QByteArray hash;
+            if (!fixture.command({"rev-parse", "HEAD"}, &hash)) return {};
+            return hash.trimmed();
+        };
+        const QByteArray a = commit(oldBytes, "old outside\n", "Older revision");
+        QVERIFY2(!a.isEmpty(), qPrintable(fixture.error));
+        const QByteArray b = commit(newBytes, "new outside\n", "Newer revision");
+        QVERIFY2(!b.isEmpty() && b != a, qPrintable(fixture.error));
+        const QString branch = QStringLiteral("refs/heads/release");
+        const QString tag = QStringLiteral("refs/tags/release");
+        const QString annotation = QStringLiteral("refs/tags/annotated-release");
+        const QString remote = QStringLiteral("refs/remotes/origin/review");
+        QVERIFY2(fixture.command({"update-ref", branch, QString::fromLatin1(a)}), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"tag", "release", QString::fromLatin1(b)}), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"tag", "-a", "annotated-release", "-m", "Annotation", QString::fromLatin1(a)}),
+                 qPrintable(fixture.error));
+        // A local remote-tracking ref fixture, not a fetch or remote request.
+        QVERIFY2(fixture.command({"update-ref", remote, QString::fromLatin1(b)}), qPrintable(fixture.error));
+        QByteArray annotatedObject, annotatedCommit, exact;
+        QVERIFY2(fixture.command({"rev-parse", annotation}, &annotatedObject), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"rev-parse", annotation + "^{commit}"}, &annotatedCommit), qPrintable(fixture.error));
+        QVERIFY(!annotatedObject.trimmed().isEmpty() && annotatedObject.trimmed() != a);
+        QCOMPARE(annotatedCommit.trimmed(), a);
+        QVERIFY2(fixture.command({"rev-parse", branch}, &exact), qPrintable(fixture.error));
+        QCOMPARE(exact.trimmed(), a);
+        QVERIFY2(fixture.command({"rev-parse", tag}, &exact), qPrintable(fixture.error));
+        QCOMPARE(exact.trimmed(), b);
+        QVERIFY2(fixture.command({"rev-parse", remote}, &exact), qPrintable(fixture.error));
+        QCOMPARE(exact.trimmed(), b);
+        // Make overwriting or reading working data visibly wrong.
+        const QByteArray working("working bytes, not either selected revision\n");
+        QVERIFY(write(file, working));
+        QByteArray head, refs, index, porcelain;
+        QVERIFY2(fixture.command({"rev-parse", "HEAD"}, &head), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"show-ref"}, &refs), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"ls-files", "--stage", "-z"}, &index), qPrintable(fixture.error));
+        QVERIFY2(fixture.command({"status", "--porcelain=v1", "-z"}, &porcelain), qPrintable(fixture.error));
+        const QByteArray indexBytes = readFile(directory.filePath(".git/index"));
+        const QByteArray configBytes = readFile(directory.filePath(".git/config"));
+        QVERIFY(!indexBytes.isEmpty() && !configBytes.isEmpty());
+
+        VcsView view(directory.filePath("scope"));
+        view.setMode(VcsView::Revisions);
+        view.resize(1200, 680);
+        view.show();
+        view.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&view));
+        auto *left = view.findChild<QLineEdit *>("vcsLeftRevision");
+        auto *right = view.findChild<QLineEdit *>("vcsRightRevision");
+        auto *refresh = view.findChild<QPushButton *>("vcsRefresh");
+        auto *compare = view.findChild<QPushButton *>("vcsCompare");
+        auto *files = view.findChild<QTreeWidget *>("vcsChanges");
+        auto *direction = view.findChild<QLabel *>("vcsDirection");
+        QVERIFY(left && right && refresh && compare && files && direction);
+        QVERIFY(left->isVisible() && right->isVisible());
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+        QCOMPARE(files->topLevelItemCount(), 1); // path scope excludes outside.txt
+        QCOMPARE(files->topLevelItem(0)->text(2), file);
+        QVERIFY(direction->text().contains(QString::fromLatin1(a.left(12))));
+        QVERIFY(direction->text().contains(QString::fromLatin1(b.left(12))));
+        const auto type = [](QLineEdit *edit, const QString &text) {
+            QTest::mouseClick(edit, Qt::LeftButton);
+            if (!edit->hasFocus()) return false;
+            QTest::keySequence(edit, QKeySequence::SelectAll);
+            if (text.isEmpty()) QTest::keyClick(edit, Qt::Key_Backspace);
+            else QTest::keyClicks(edit, text);
+            return edit->text() == text;
+        };
+        QSignalSpy comparisons(&view, &VcsView::compareRequested);
+        QSignalSpy errors(&view, &VcsView::errorOccurred);
+        if (mode == 4) {
+            QVERIFY(type(left, QStringLiteral("refs/heads/definitely-absent")));
+            QTest::mouseClick(refresh, Qt::LeftButton);
+            QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+            QCOMPARE(errors.count(), 1);
+            QCOMPARE(files->topLevelItemCount(), 0);
+            QVERIFY(!compare->isEnabled());
+        }
+        const QString originalLeft = left->text(), originalRight = right->text();
+        const QString originalDirection = direction->text();
+        auto *originalRow = files->currentItem();
+        const int originalFileCount = files->topLevelItemCount();
+
+        QString selectedLeft = branch, selectedRight = tag;
+        if (mode == 0) {
+            // Existing native direct revision entry is the positive control.
+            QVERIFY(type(left, branch) && type(right, tag));
+        } else {
+            auto *browseLeft = view.findChild<QPushButton *>("vcsBrowseLeftReference");
+            auto *browseRight = view.findChild<QPushButton *>("vcsBrowseRightReference");
+            QVERIFY2(browseLeft && browseRight && browseLeft->isVisible() && browseRight->isVisible(),
+                     "Missing actual left/right stored reference browsers");
+            QVERIFY(browseLeft->isEnabled() && browseRight->isEnabled());
+
+            const auto open = [&](QPushButton *button) -> QDialog * {
+                view.activateWindow();
+                if (!QTest::qWaitForWindowActive(&view) || !button->isEnabled()) return nullptr;
+                QTest::mouseClick(button, Qt::LeftButton);
+                QElapsedTimer elapsed;
+                elapsed.start();
+                do {
+                    if (auto *dialog = visibleReferencePicker(&view)) {
+                        return QTest::qWaitForWindowActive(dialog) ? dialog : nullptr;
+                    }
+                    QTest::qWait(10);
+                } while (elapsed.elapsed() < 10000);
+                return nullptr;
+            };
+            const auto dismiss = [&](QDialog *dialog, QDialogButtonBox::StandardButton button) {
+                auto *box = dialog->findChild<QDialogButtonBox *>();
+                auto *action = box ? box->button(button) : nullptr;
+                if (!action || !action->isEnabled()) return false;
+                QPointer<QDialog> guard(dialog);
+                QTest::mouseClick(action, Qt::LeftButton);
+                return !guard || !guard->isVisible();
+            };
+            const auto filterBy = [&](QDialog *dialog, const QString &query) {
+                auto *field = dialog->findChild<QLineEdit *>("vcsReferenceFilter");
+                if (!field || !field->isVisible()) return false;
+                QTest::mouseClick(field, Qt::LeftButton);
+                QApplication::processEvents();
+                if (dialog->focusWidget() != field) return false;
+                if (QApplication::activeWindow() != dialog) {
+                    dialog->activateWindow();
+                    if (!QTest::qWaitForWindowActive(dialog)) return false;
+                }
+                if (!field->hasFocus()) return false;
+                QTest::keySequence(field, QKeySequence::SelectAll);
+                if (query.isEmpty()) QTest::keyClick(field, Qt::Key_Backspace);
+                else QTest::keyClicks(field, query);
+                return field->text() == query;
+            };
+            const auto verifyRef = [&](QTreeWidget *tree, const QString &name,
+                                       const QByteArray &object, const QString &kind) {
+                auto *item = findStoredReference(tree, name);
+                const QString id = QString::fromLatin1(object.trimmed());
+                return item && item->text(0).contains(kind) && item->text(1) == name
+                    && (item->text(2) == id || item->toolTip(2) == id);
+            };
+
+            auto *picker = open(browseLeft);
+            QVERIFY2(picker, "Left reference browser failed to open after actual request");
+            auto *tree = picker->findChild<QTreeWidget *>("vcsReferenceList");
+            auto *box = picker->findChild<QDialogButtonBox *>();
+            QVERIFY(tree && tree->isVisible() && box);
+            QVERIFY(tree->headerItem()->text(2).contains(QStringLiteral("对象")));
+            QVERIFY(verifyRef(tree, branch, a, QStringLiteral("分支")));
+            QVERIFY(verifyRef(tree, tag, b, QStringLiteral("标签")));
+            QVERIFY(verifyRef(tree, annotation, annotatedObject, QStringLiteral("标签")));
+            QVERIFY(verifyRef(tree, remote, b, QStringLiteral("远程")));
+            QVERIFY(filterBy(picker, QStringLiteral("ReLeAsE")));
+            QCOMPARE(visibleStoredReferences(tree), 3);
+            QVERIFY(!findStoredReference(tree, remote) || findStoredReference(tree, remote)->isHidden());
+
+            if (mode == 3) {
+                QVERIFY(chooseStoredReference(tree, branch));
+                QVERIFY(box->button(QDialogButtonBox::Ok)->isEnabled());
+                QVERIFY(filterBy(picker, tag));
+                QCOMPARE(visibleStoredReferences(tree), 1);
+                QVERIFY(tree->selectedItems().isEmpty() && !box->button(QDialogButtonBox::Ok)->isEnabled());
+                QVERIFY(filterBy(picker, QStringLiteral("no-such-reference")));
+                QCOMPARE(visibleStoredReferences(tree), 0);
+                QVERIFY(!box->button(QDialogButtonBox::Ok)->isEnabled());
+                QVERIFY(dismiss(picker, QDialogButtonBox::Cancel));
+                QCOMPARE(left->text(), originalLeft);
+                QCOMPARE(right->text(), originalRight);
+                QCOMPARE(direction->text(), originalDirection);
+                QCOMPARE(files->topLevelItemCount(), originalFileCount);
+                QVERIFY(files->currentItem() == originalRow);
+                QCOMPARE(comparisons.count(), 0);
+            } else {
+                if (mode == 2) {
+                    selectedLeft = annotation;
+                    selectedRight = remote;
+                } else if (mode == 4) {
+                    selectedRight = originalRight; // repair only the bad left side
+                }
+                QVERIFY(chooseStoredReference(tree, selectedLeft));
+                QVERIFY(dismiss(picker, QDialogButtonBox::Ok));
+                QCOMPARE(left->text(), selectedLeft);
+                QCOMPARE(right->text(), originalRight);
+                QCOMPARE(direction->text(), originalDirection);
+                QCOMPARE(files->topLevelItemCount(), originalFileCount);
+                QVERIFY(files->currentItem() == originalRow);
+                QCOMPARE(comparisons.count(), 0);
+                if (mode != 4) {
+                    picker = open(browseRight);
+                    QVERIFY2(picker, "Right reference browser failed to open after actual request");
+                    tree = picker->findChild<QTreeWidget *>("vcsReferenceList");
+                    QVERIFY(tree);
+                    QVERIFY(filterBy(picker, selectedRight));
+                    QCOMPARE(visibleStoredReferences(tree), 1);
+                    QVERIFY(chooseStoredReference(tree, selectedRight));
+                    QVERIFY(dismiss(picker, QDialogButtonBox::Ok));
+                    QCOMPARE(left->text(), selectedLeft);
+                    QCOMPARE(right->text(), selectedRight);
+                    QCOMPARE(direction->text(), originalDirection);
+                    QCOMPARE(files->topLevelItemCount(), originalFileCount);
+                    QVERIFY(files->currentItem() == originalRow);
+                    QCOMPARE(comparisons.count(), 0);
+                }
+            }
+        }
+        if (mode != 3) {
+            // Browsing is a draft action. Only the existing explicit Refresh
+            // applies both revisions and resolves annotated tags to commits.
+            QVERIFY(!view.isBusy());
+            view.activateWindow();
+            QVERIFY(QTest::qWaitForWindowActive(&view));
+            QTest::mouseClick(refresh, Qt::LeftButton);
+            QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+            QCOMPARE(files->topLevelItemCount(), 1);
+            QCOMPARE(files->topLevelItem(0)->text(2), file);
+            QVERIFY(direction->text().contains(selectedLeft) && direction->text().contains(selectedRight));
+            QVERIFY(direction->text().contains(QString::fromLatin1(a.left(12))));
+            QVERIFY(direction->text().contains(QString::fromLatin1(b.left(12))));
+            if (mode == 2)
+                QVERIFY(!direction->text().contains(QString::fromLatin1(annotatedObject.trimmed().left(12))));
+            QVERIFY(compare->isEnabled());
+            QTest::mouseClick(compare, Qt::LeftButton);
+            QTRY_COMPARE_WITH_TIMEOUT(comparisons.count(), 1, 10000);
+            QTRY_VERIFY_WITH_TIMEOUT(!view.isBusy(), 10000);
+            const auto snapshot = qvariant_cast<Comparison>(comparisons.first().at(0));
+            QVERIFY(snapshot.lifetime);
+            QCOMPARE(readFile(snapshot.leftPath), oldBytes);
+            QCOMPARE(readFile(snapshot.rightPath), newBytes);
+            QVERIFY(snapshot.leftLabel.contains(QString::fromLatin1(a.left(12))));
+            QVERIFY(snapshot.rightLabel.contains(QString::fromLatin1(b.left(12))));
+            QVERIFY(snapshot.leftLabel.endsWith(file) && snapshot.rightLabel.endsWith(file));
+        }
+        QCOMPARE(errors.count(), mode == 4 ? 1 : 0);
+        QCOMPARE(readFile(directory.filePath(".git/index")), indexBytes);
+        QCOMPARE(readFile(directory.filePath(".git/config")), configBytes);
+        QCOMPARE(readFile(directory.filePath(file)), working);
+        QCOMPARE(readFile(directory.filePath(outside)), QByteArray("new outside\n"));
+        QByteArray after;
+        QVERIFY2(fixture.command({"rev-parse", "HEAD"}, &after), qPrintable(fixture.error));
+        QCOMPARE(after, head);
+        QVERIFY2(fixture.command({"show-ref"}, &after), qPrintable(fixture.error));
+        QCOMPARE(after, refs);
+        QVERIFY2(fixture.command({"ls-files", "--stage", "-z"}, &after), qPrintable(fixture.error));
+        QCOMPARE(after, index);
+        QVERIFY2(fixture.command({"status", "--porcelain=v1", "-z"}, &after), qPrintable(fixture.error));
+        QCOMPARE(after, porcelain);
+    }
+
+    void revisionReferenceBrowserPreservesRequestIdentity_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::newRow("mode-switch-discards-old-references") << 0;
+        QTest::newRow("path-draft-change-discards-old-references") << 1;
+        QTest::newRow("target-revision-draft-change-discards-old-references") << 2;
+        QTest::newRow("cancel-discards-old-references") << 3;
+        QTest::newRow("local-filter-and-draft-no-extra-backend-query") << 4;
+    }
+
+    void revisionReferenceBrowserPreservesRequestIdentity()
+    {
+        QFETCH(int, mode);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        auto backend = QSharedPointer<FakeBackend>::create();
+        backend->setRoot(directory.path());
+        backend->setChanges({change("M", "file.txt")});
+        const QString branch = QStringLiteral("refs/heads/shared");
+        const QString tag = QStringLiteral("refs/tags/shared");
+        backend->setReferences({{branch, QString(40, 'b'), QStringLiteral("branch")},
+                                {tag, QString(40, 'c'), QStringLiteral("tag")}});
+        VcsView view(directory.path(), backend);
+        view.setMode(VcsView::Revisions);
+        view.resize(1200, 680);
+        view.show();
+        view.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&view));
+        auto *left = view.findChild<QLineEdit *>("vcsLeftRevision");
+        auto *right = view.findChild<QLineEdit *>("vcsRightRevision");
+        auto *path = view.findChild<QLineEdit *>("vcsPath");
+        auto *combo = view.findChild<QComboBox *>("vcsMode");
+        auto *cancel = view.findChild<QPushButton *>("vcsCancel");
+        auto *direction = view.findChild<QLabel *>("vcsDirection");
+        auto *files = view.findChild<QTreeWidget *>("vcsChanges");
+        QVERIFY(left && right && path && combo && cancel && direction && files);
+        QTRY_VERIFY(!view.isBusy());
+        QCOMPARE(files->topLevelItemCount(), 1);
+        auto *browse = view.findChild<QPushButton *>("vcsBrowseLeftReference");
+        QVERIFY2(browse && browse->isVisible() && browse->isEnabled(), "Missing native reference browse control");
+        const auto originalLeft = left->text(), originalRight = right->text(), originalPath = path->text();
+        const auto originalDirection = direction->text();
+        auto *originalRow = files->currentItem();
+        const int oldDiffCount = backend->diffCalls().size(), oldLogCount = backend->logCalls().size();
+        QSignalSpy comparisons(&view, &VcsView::compareRequested);
+        QVERIFY(backend->referenceRoots().isEmpty());
+        if (mode == 4) {
+            QTest::mouseClick(browse, Qt::LeftButton);
+            QTRY_VERIFY(visibleReferencePicker(&view));
+            auto *picker = visibleReferencePicker(&view);
+            QVERIFY(QTest::qWaitForWindowActive(picker));
+            auto *tree = picker->findChild<QTreeWidget *>("vcsReferenceList");
+            auto *filter = picker->findChild<QLineEdit *>("vcsReferenceFilter");
+            auto *box = picker->findChild<QDialogButtonBox *>();
+            QVERIFY(tree && filter && box);
+            QCOMPARE(backend->referenceRoots(), QStringList{directory.path()});
+            QCOMPARE(visibleStoredReferences(tree), 2);
+            QTest::mouseClick(filter, Qt::LeftButton);
+            QVERIFY(filter->hasFocus());
+            QTest::keyClicks(filter, "refs/tags");
+            QCOMPARE(visibleStoredReferences(tree), 1);
+            QVERIFY(chooseStoredReference(tree, tag));
+            QPointer<QDialog> guard(picker);
+            QTest::mouseClick(box->button(QDialogButtonBox::Ok), Qt::LeftButton);
+            QTRY_VERIFY(!guard || !guard->isVisible());
+            QCOMPARE(left->text(), tag);
+            QCOMPARE(right->text(), originalRight);
+            QCOMPARE(path->text(), originalPath);
+            QCOMPARE(backend->referenceRoots(), QStringList{directory.path()});
+            QCOMPARE(backend->diffCalls().size(), oldDiffCount);
+            QCOMPARE(backend->logCalls().size(), oldLogCount);
+            QCOMPARE(direction->text(), originalDirection);
+            QVERIFY(files->currentItem() == originalRow);
+            QCOMPARE(comparisons.count(), 0);
+            QVERIFY(!backend->calledOnGui.load());
+            return;
+        }
+
+        // A real blocked worker reply is returned even after cancellation;
+        // only the UI's request identity/generation can discard it.
+        struct Cleanup {
+            QSharedPointer<FakeBackend> backend;
+            QThreadPool *pool = QThreadPool::globalInstance();
+            int previous;
+            explicit Cleanup(QSharedPointer<FakeBackend> backend)
+                : backend(std::move(backend)), previous(pool->maxThreadCount())
+            { pool->setMaxThreadCount(qMax(2, previous)); }
+            ~Cleanup() {
+                backend->blockedReferenceRelease.release();
+                pool->waitForDone();
+                pool->setMaxThreadCount(previous);
+            }
+        } cleanup(backend);
+        backend->blockNextReference.store(true);
+        QTest::mouseClick(browse, Qt::LeftButton);
+        QTRY_VERIFY(backend->blockedReferenceEntered.load());
+        QVERIFY(view.isBusy());
+        QCOMPARE(backend->referenceRoots(), QStringList{directory.path()});
+        const QString newDraft = QStringLiteral("newly typed draft");
+        if (mode == 0) {
+            QVERIFY(chooseVcsFilterComboItem(combo, int(VcsView::Head)));
+            QTRY_VERIFY(!view.isBusy());
+            QCOMPARE(view.mode(), VcsView::Head);
+        } else if (mode == 1 || mode == 2) {
+            auto *edit = mode == 1 ? path : left;
+            QTest::mouseClick(edit, Qt::LeftButton);
+            QVERIFY(edit->hasFocus());
+            QTest::keySequence(edit, QKeySequence::SelectAll);
+            QTest::keyClicks(edit, newDraft);
+            QCOMPARE(edit->text(), newDraft);
+        } else {
+            QVERIFY(cancel->isEnabled());
+            QTest::mouseClick(cancel, Qt::LeftButton);
+            QTRY_VERIFY(!view.isBusy());
+        }
+        backend->blockedReferenceRelease.release();
+        QTRY_VERIFY(backend->blockedReferenceExited.load());
+        QThreadPool::globalInstance()->waitForDone();
+        QApplication::processEvents();
+        QTRY_VERIFY(!view.isBusy());
+        QVERIFY(!visibleReferencePicker(&view));
+        QCOMPARE(left->text(), mode == 2 ? newDraft : originalLeft);
+        QCOMPARE(right->text(), originalRight);
+        QCOMPARE(path->text(), mode == 1 ? newDraft : originalPath);
+        QCOMPARE(comparisons.count(), 0);
+        QCOMPARE(backend->referenceRoots(), QStringList{directory.path()});
+        if (mode == 0 || mode == 3) QVERIFY(backend->referenceCancellationObserved.load());
+        if (mode != 0) {
+            QCOMPARE(backend->diffCalls().size(), oldDiffCount);
+            QCOMPARE(backend->logCalls().size(), oldLogCount);
+            QCOMPARE(direction->text(), originalDirection);
+            QVERIFY(files->currentItem() == originalRow);
+        }
+        QVERIFY(!backend->calledOnGui.load());
     }
 
     void stagedModeUsesExactReadOnlySources_data()
