@@ -1,5 +1,6 @@
 #include "hexcompareview.h"
 #include "hexcomparesession.h"
+#include "hexreview.h"
 #include <QAbstractScrollArea>
 #include <QApplication>
 #include <QClipboard>
@@ -16,20 +17,19 @@
 #include <QPainter>
 #include <QPushButton>
 #include <QScrollBar>
+#include <QScopedValueRollback>
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSplitter>
 #include <QVBoxLayout>
 
 namespace LqCompare {
-// Only the visible rows are read and painted. Scrollbar values are rows, never
-// bytes, and remain in int range under Comparison's 512 MiB input bound.
+// 只读取可见行。滚动条按行计数，512 MiB 的比较上限确保行号在 int 范围内。
 class HexPane : public QAbstractScrollArea {
 public:
-    HexPane(HexCompareSession *session, bool left, QWidget *parent)
-        : QAbstractScrollArea(parent), m_session(session), m_left(left)
+    HexPane(HexCompareSession *session, HexReview *review, bool left, QWidget *parent)
+        : QAbstractScrollArea(parent), m_session(session), m_review(review), m_left(left)
     {
-        setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
         setFocusPolicy(Qt::StrongFocus);
         setObjectName(left ? QStringLiteral("hexLeftPane") : QStringLiteral("hexRightPane"));
         connect(verticalScrollBar(), &QScrollBar::valueChanged, viewport(), QOverload<>::of(&QWidget::update));
@@ -38,7 +38,16 @@ public:
         connect(session, &HexCompareSession::bytesPerRowChanged, this, [this] { reset(); reveal(); });
         connect(session, &HexCompareSession::currentOffsetChanged, this, [this] { reveal(); });
         connect(session, &HexCompareSession::searchChanged, viewport(), QOverload<>::of(&QWidget::update));
+        configure(false);
+    }
+    void configure(bool revealCursor = true)
+    {
+        QFont font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+        if (font.pointSize() > 0) font.setPointSize(qMax(6, font.pointSize() + m_review->fontDelta));
+        else font.setPixelSize(qMax(8, font.pixelSize() + m_review->fontDelta));
+        setFont(font);
         reset();
+        if (revealCursor) reveal();
     }
     void reset()
     {
@@ -48,7 +57,7 @@ public:
         verticalScrollBar()->setPageStep(visible);
         verticalScrollBar()->setRange(0, int(qMax<qint64>(0, rows - visible)));
         horizontalScrollBar()->setPageStep(viewport()->width());
-        horizontalScrollBar()->setRange(0, qMax(0, (17 + widthBytes() * 4) * charWidth() - viewport()->width()));
+        horizontalScrollBar()->setRange(0, qMax(0, (eofColumn() + 4) * charWidth() - viewport()->width()));
         viewport()->update();
     }
 protected:
@@ -82,66 +91,98 @@ protected:
         }
         const int cw = charWidth(), rh = rowHeight();
         const int xShift = horizontalScrollBar()->value();
-        const int hexStart = 11 * cw, asciiStart = (12 + widthBytes() * 3) * cw;
+        const int asciiStart = asciiColumn() * cw;
         for (int row = 0; row * widthBytes() < count; ++row) {
             const qint64 base = start + row * widthBytes();
             if (base >= comparison.extent()) break;
             const int top = row * rh, baseline = top + fontMetrics().ascent() + 3;
-            painter.setPen(palette().mid().color());
-            painter.drawText(cw - xShift, baseline, QStringLiteral("%1").arg(base, 8, 16, QLatin1Char('0')).toUpper());
+            if (m_review->stripes && (base / widthBytes()) % 2)
+                painter.fillRect(0, top, viewport()->width(), rh, palette().alternateBase());
+            if (m_review->addresses) {
+                painter.setPen(palette().mid().color());
+                const QString label = m_review->decimal ? QString::number(base).rightJustified(9, '0')
+                    : QString::number(base, 16).toUpper().rightJustified(8, '0');
+                painter.drawText(cw - xShift, baseline, label);
+            }
             for (int col = 0; col < widthBytes(); ++col) {
                 const qint64 pos = base + col;
                 if (pos >= comparison.extent()) break;
                 const int byteIndex = row * widthBytes() + col;
                 const bool exists = pos < comparison.size(m_left);
-                const bool selected = pos == m_session->currentOffset();
-                const QRect hexRect(hexStart + col * 3 * cw - xShift, top, 2 * cw + 1, rh);
+                const bool changed = comparison.differs(pos);
+                const bool selected = m_review->selected(pos);
+                const QRect hexRect(hexColumn(col) * cw - xShift, top, 2 * cw + 1, rh);
                 const QRect asciiRect(asciiStart + col * cw - xShift, top, cw, rh);
-                if (comparison.differs(pos)) {
-                    const QColor bg = exists ? QColor(255, 222, 165) : QColor(245, 195, 195);
-                    painter.fillRect(hexRect, bg); painter.fillRect(asciiRect, bg);
+                if (selected || changed) {
+                    const QColor bg = selected ? palette().highlight().color() :
+                        exists ? QColor(255, 222, 165) : QColor(245, 195, 195);
+                    painter.fillRect(hexRect, bg);
+                    if (m_review->showAscii) painter.fillRect(asciiRect, bg);
+                    if (selected && changed) painter.fillRect(hexRect.left(), top, hexRect.width(), 2, QColor(255, 162, 33));
                 }
-                painter.setPen(comparison.differs(pos) ? QColor(60, 35, 15) :
-                    exists ? palette().text().color() : palette().mid().color());
                 const uchar byte = exists && byteIndex < bytes.size() ? uchar(bytes.at(byteIndex)) : 0;
+                QColor ink = palette().text().color();
+                if (selected) ink = palette().highlightedText().color();
+                else if (changed) ink = QColor(60, 35, 15);
+                else if (m_review->colors) {
+                    const bool dark = palette().base().color().lightness() < 128;
+                    if (byte >= 128) ink = dark ? QColor("#DDA8FF") : QColor("#7E308F");
+                    else if (byte < 32 || byte == 127) ink = dark ? QColor("#64DBEB") : QColor("#006576");
+                }
+                painter.setPen(ink);
                 painter.drawText(hexRect.left(), baseline, exists ? QStringLiteral("%1").arg(byte, 2, 16, QLatin1Char('0')).toUpper() : QStringLiteral("--"));
-                painter.drawText(asciiRect.left(), baseline, exists ? QString(QChar(byte >= 32 && byte <= 126 ? byte : '.')) : QStringLiteral("·"));
+                if (m_review->showAscii)
+                    painter.drawText(asciiRect.left(), baseline, exists ? QString(QChar(byte >= 32 && byte <= 126 ? byte : '.')) : QStringLiteral("·"));
                 if (m_session->isSearchMatch(m_left, pos)) {
                     painter.setPen(QPen(QColor(15, 130, 75), 2));
                     painter.drawLine(hexRect.bottomLeft(), hexRect.bottomRight());
-                    painter.drawLine(asciiRect.bottomLeft(), asciiRect.bottomRight());
+                    if (m_review->showAscii) painter.drawLine(asciiRect.bottomLeft(), asciiRect.bottomRight());
                 }
-                if (selected) {
-                    painter.setPen(QPen(QColor(45, 105, 190), 2));
+                if (pos == m_session->currentOffset()) {
+                    painter.setPen(QPen(selected ? ink : QColor(45, 105, 190), 2));
                     painter.drawRect(hexRect.adjusted(0, 1, -1, -1));
-                    painter.drawRect(asciiRect.adjusted(0, 1, -1, -1));
+                    if (m_review->showAscii) painter.drawRect(asciiRect.adjusted(0, 1, -1, -1));
                 }
+                if (m_review->bookmarked(pos)) painter.fillRect(hexRect.left() - 3, top, 3, rh, QColor(197, 54, 135));
             }
             if (comparison.size(m_left) >= base && comparison.size(m_left) < base + widthBytes()) {
                 painter.setPen(QColor(170, 45, 45));
-                painter.drawText(asciiStart + widthBytes() * cw + cw - xShift, baseline, tr("EOF"));
+                painter.drawText(eofColumn() * cw - xShift, baseline, tr("EOF"));
             }
         }
     }
+    void focusInEvent(QFocusEvent *event) override
+    {
+        QAbstractScrollArea::focusInEvent(event);
+        if (m_session && (event->reason() == Qt::TabFocusReason || event->reason() == Qt::BacktabFocusReason))
+            m_session->setSearchLeftSide(m_left);
+    }
     void mousePressEvent(QMouseEvent *event) override
     {
-        if (!m_session) return;
+        if (!m_session || event->button() != Qt::LeftButton) return;
         setFocus();
         m_session->setSearchLeftSide(m_left);
-        const int x = event->pos().x() + horizontalScrollBar()->value();
-        const int cw = charWidth(), asciiStart = (12 + widthBytes() * 3) * cw;
-        int col = -1;
-        if (x >= 11 * cw && x < (11 + widthBytes() * 3) * cw) col = (x - 11 * cw) / (3 * cw);
-        else if (x >= asciiStart && x < asciiStart + widthBytes() * cw) col = (x - asciiStart) / cw;
-        if (col >= 0 && col < widthBytes())
-            m_session->jumpToOffset((qint64(verticalScrollBar()->value()) + event->pos().y() / rowHeight()) * widthBytes() + col);
-        QAbstractScrollArea::mousePressEvent(event);
+        m_dragging = pointToByte(event->pos(), event->modifiers().testFlag(Qt::ShiftModifier));
+    }
+    void mouseMoveEvent(QMouseEvent *event) override
+    {
+        if (m_session && m_dragging && event->buttons().testFlag(Qt::LeftButton))
+            pointToByte(event->pos(), true);
+    }
+    void mouseReleaseEvent(QMouseEvent *event) override
+    {
+        if (event->button() == Qt::LeftButton) m_dragging = false;
     }
     void keyPressEvent(QKeyEvent *event) override
     {
         if (!m_session) return;
+        if (event->matches(QKeySequence::Copy)) { m_review->copyBytes(); return; }
+        if (event->matches(QKeySequence::SelectAll)) { m_review->selectAll(); return; }
         qint64 offset = m_session->currentOffset();
+        const int page = verticalScrollBar()->pageStep() * widthBytes();
         switch (event->key()) {
+        case Qt::Key_PageUp: offset = qMax<qint64>(0, offset - page); break;
+        case Qt::Key_PageDown: offset = qMin(m_session->comparison().extent() - 1, offset + page); break;
         case Qt::Key_Left: --offset; break;
         case Qt::Key_Right: ++offset; break;
         case Qt::Key_Up: offset -= widthBytes(); break;
@@ -151,13 +192,38 @@ protected:
             qMin(m_session->comparison().extent() - 1, (offset / widthBytes() + 1) * widthBytes() - 1); break;
         default: QAbstractScrollArea::keyPressEvent(event); return;
         }
-        m_session->jumpToOffset(offset);
+        m_review->move(offset, event->modifiers().testFlag(Qt::ShiftModifier));
         event->accept();
     }
 private:
     int charWidth() const { return qMax(1, fontMetrics().horizontalAdvance(QLatin1Char('0'))); }
     int rowHeight() const { return fontMetrics().height() + 6; }
     int widthBytes() const { return m_session ? m_session->bytesPerRow() : 16; }
+    int hexColumn(int col) const
+    {
+        return (m_review->addresses ? 11 : 1) + col * 3 + (m_review->grouping ? col / m_review->grouping : 0);
+    }
+    int asciiColumn() const { return hexColumn(widthBytes() - 1) + 4; }
+    int eofColumn() const { return asciiColumn() + (m_review->showAscii ? widthBytes() + 1 : 0); }
+    bool pointToByte(const QPoint &point, bool extend)
+    {
+        if (!viewport()->rect().contains(point)) return false;
+        const int x = (point.x() + horizontalScrollBar()->value()) / charWidth();
+        const bool ascii = m_review->showAscii && x >= asciiColumn() && x < asciiColumn() + widthBytes();
+        int column = -1;
+        if (ascii) column = x - asciiColumn();
+        else {
+            for (int i = 0; i < widthBytes(); ++i) {
+                if (x >= hexColumn(i) && x < hexColumn(i) + 2) { column = i; break; }
+            }
+        }
+        if (column < 0) return false;
+        const auto pos = (qint64(verticalScrollBar()->value()) + point.y() / rowHeight()) * widthBytes() + column;
+        if (pos >= m_session->comparison().extent()) return false;
+        m_asciiFocus = ascii;
+        m_review->move(pos, extend);
+        return true;
+    }
     void reveal()
     {
         if (!m_session) return;
@@ -166,8 +232,15 @@ private:
         const int visible = qMax(1, viewport()->height() / rowHeight());
         if (row < first) verticalScrollBar()->setValue(row);
         else if (row >= first + visible) verticalScrollBar()->setValue(row - visible + 1);
-        const int byteLeft = (11 + int(m_session->currentOffset() % widthBytes()) * 3) * charWidth();
-        const int byteRight = byteLeft + 2 * charWidth() + 1;
+        // 联动时由当前侧决定横向位置，另一侧不能把 ASCII 光标拉回十六进制列。
+        if (m_review->link && m_session->searchLeftSide() != m_left) {
+            viewport()->update();
+            return;
+        }
+        const int col = int(m_session->currentOffset() % widthBytes());
+        const bool ascii = m_asciiFocus && m_review->showAscii;
+        const int byteLeft = (ascii ? asciiColumn() + col : hexColumn(col)) * charWidth();
+        const int byteRight = byteLeft + (ascii ? 1 : 2) * charWidth() + 1;
         const int horizontal = horizontalScrollBar()->value();
         if (byteLeft < horizontal) horizontalScrollBar()->setValue(byteLeft);
         else if (byteRight > horizontal + viewport()->width())
@@ -175,6 +248,9 @@ private:
         viewport()->update();
     }
     QPointer<HexCompareSession> m_session;
+    HexReview *m_review;
+    bool m_asciiFocus = false;
+    bool m_dragging = false;
     bool m_left;
 };
 
@@ -229,6 +305,7 @@ HexCompareView::HexCompareView(HexCompareSession *session, QWidget *parent) : QW
     navigation->addWidget(new QLabel(tr("Offset (decimal or 0x):"), this));
     m_offset = new QLineEdit(QStringLiteral("0"), this); m_offset->setMaximumWidth(200);
     m_offset->setObjectName(QStringLiteral("hexOffsetInput")); navigation->addWidget(m_offset);
+    m_offset->setToolTip(tr("Absolute byte address or signed displacement such as +16 or -0x20"));
     auto *go = new QPushButton(tr("Go"), this); navigation->addWidget(go);
     auto *address = new QLabel(this); address->setObjectName(QStringLiteral("hexAddress"));
     navigation->addWidget(address); navigation->addStretch(); layout->addLayout(navigation);
@@ -327,13 +404,21 @@ HexCompareView::HexCompareView(HexCompareSession *session, QWidget *parent) : QW
     const auto jump = [this] {
         if (!m_session) return;
         QString error;
-        m_session->jumpToOffset(m_offset->text(), &error);
+        const auto value = m_offset->text().trimmed();
+        if (value.startsWith('+') || value.startsWith('-')) {
+            qint64 delta;
+            if (Hex::Comparison::parseOffset(value.mid(1), &delta, &error)) {
+                if (delta > m_session->comparison().extent()) error = tr("Displacement exceeds the compared files.");
+                else m_session->jumpToOffset(m_session->currentOffset() + (value.startsWith('-') ? -delta : delta), &error);
+            }
+        } else m_session->jumpToOffset(value, &error);
         m_error->setText(error); m_error->setVisible(!error.isEmpty());
     };
     connect(go, &QPushButton::clicked, this, jump); connect(m_offset, &QLineEdit::returnPressed, this, jump);
     auto *searchRow = new QHBoxLayout;
     auto *searchKind = new QComboBox(this); searchKind->setObjectName(QStringLiteral("hexSearchKind"));
-    searchKind->addItems({tr("Text (UTF-8)"), tr("Hex bytes")}); searchRow->addWidget(searchKind);
+    searchKind->addItems({tr("Text (UTF-8)"), tr("Hex bytes"), tr("Text (UTF-16 LE)"), tr("Text (UTF-16 BE)")});
+    searchRow->addWidget(searchKind);
     auto *query = new QComboBox(this); query->setObjectName(QStringLiteral("hexSearchQuery"));
     query->setEditable(true); query->setInsertPolicy(QComboBox::NoInsert); query->setMaxCount(10);
     query->addItems(session->sessionSettings()->value(QStringLiteral("hex.searchHistory")).toStringList());
@@ -365,7 +450,7 @@ HexCompareView::HexCompareView(HexCompareSession *session, QWidget *parent) : QW
     layout->addLayout(searchOptions);
     auto *searchStatus = new QLabel(this); searchStatus->setObjectName(QStringLiteral("hexSearchStatus"));
     searchStatus->setWordWrap(true); layout->addWidget(searchStatus);
-    query->setToolTip(tr("Text is encoded as UTF-8. Case-insensitive matching folds ASCII A-Z only. Whole-word boundaries use ASCII letters, digits and underscore. Hex mode requires exact byte pairs; wildcards are not supported."));
+    query->setToolTip(tr("UTF-8 supports ASCII case folding and whole words. UTF-16 matches exact code units without adding a BOM. Hex mode requires exact byte pairs."));
     connect(side, QOverload<int>::of(&QComboBox::currentIndexChanged), session, [session](int index) { session->setSearchLeftSide(index == 0); });
     connect(session, &HexCompareSession::searchLeftSideChanged, side, [side](bool left) {
         const QSignalBlocker blocker(side);
@@ -379,10 +464,16 @@ HexCompareView::HexCompareView(HexCompareSession *session, QWidget *parent) : QW
         Hex::SearchPattern pattern;
         QString error;
         const QString text = query->currentText();
-        const bool valid = searchKind->currentIndex() == 0
-            ? Hex::textPattern(text, matchCase->isChecked(), wholeWord->isChecked(), &pattern, &error)
-            : Hex::parseHexPattern(text, &pattern, &error);
-        if (!valid) { searchStatus->setText(error); return; }
+        const int kind = searchKind->currentIndex();
+        if (kind == 0) Hex::textPattern(text, matchCase->isChecked(), wholeWord->isChecked(), &pattern, &error);
+        else if (kind == 1) Hex::parseHexPattern(text, &pattern, &error);
+        else if (text.isEmpty() || text.size() > 2048) error = tr("Enter 1 to 2048 UTF-16 code units.");
+        else {
+            pattern.bytes.resize(text.size() * 2);
+            if (kind == 2) qToLittleEndian<quint16>(text.utf16(), text.size(), pattern.bytes.data());
+            else qToBigEndian<quint16>(text.utf16(), text.size(), pattern.bytes.data());
+        }
+        if (!error.isEmpty()) { searchStatus->setText(error); return; }
         Hex::SearchOptions options;
         options.left = side->currentIndex() == 0; options.backward = backward;
         options.wrap = wrap->isChecked(); options.startOffset = m_session->currentOffset();
@@ -431,20 +522,42 @@ HexCompareView::HexCompareView(HexCompareSession *session, QWidget *parent) : QW
     auto *note = new QLabel(tr("Read-only • Absolute offsets: inserted/deleted bytes shift all following comparisons • Snapshots use temporary disk space (up to 2 GiB during reload) • 512 MiB/file limit"), this);
     note->setWordWrap(true); layout->addWidget(note);
     auto *splitter = new QSplitter(this);
-    // 捕获表里没有 this：这个 lambda 只用到 splitter/session 与自己的形参，
-    // 里面的 tr() 是 QObject 的静态成员，经由外层成员函数的类作用域就能查到，
-    // 不需要对象指针。留着 this 会触发 -Wunused-lambda-capture，也掩盖了
-    // 「这里没有访问 m_left/m_right 等成员」这个事实。
-    const auto panel = [splitter, session](bool left, HexPane **pane) {
+    auto *review = new HexReview(session, splitter, layout, copyFeedback, query, searchKind, this);
+    toolbar->insertWidget(toolbar->count() - 1, review);
+    const auto panel = [splitter, session, review](bool left, HexPane **pane) {
         auto *container = new QWidget(splitter);
         auto *box = new QVBoxLayout(container); box->setContentsMargins(0, 0, 0, 0);
-        box->addWidget(new QLabel(left ? tr("LEFT — Offset / Hex / ASCII") : tr("RIGHT — Offset / Hex / ASCII"), container));
-        *pane = new HexPane(session, left, container); box->addWidget(*pane, 1);
+        box->addWidget(new QLabel(left ? tr("LEFT") : tr("RIGHT"), container));
+        *pane = new HexPane(session, review, left, container); box->addWidget(*pane, 1);
         splitter->addWidget(container);
     };
     panel(true, &m_left); panel(false, &m_right); layout->addWidget(splitter, 1);
-    connect(m_left->verticalScrollBar(), &QScrollBar::valueChanged, m_right->verticalScrollBar(), &QScrollBar::setValue);
-    connect(m_right->verticalScrollBar(), &QScrollBar::valueChanged, m_left->verticalScrollBar(), &QScrollBar::setValue);
+    // 两栏宽度或高度可能不同，目标滚动条钳制后的值不能回写到源栏。
+    const auto sync = [this](QScrollBar *target, int value) {
+        if (m_syncingScroll) return;
+        const QScopedValueRollback<bool> guard(m_syncingScroll, true);
+        target->setValue(value);
+    };
+    review->repaintPanes = [this, review, sync] {
+        m_left->configure();
+        m_right->configure();
+        if (review->link && m_session) {
+            const bool left = m_session->searchLeftSide();
+            auto *source = left ? m_left : m_right;
+            auto *target = left ? m_right : m_left;
+            sync(target->horizontalScrollBar(), source->horizontalScrollBar()->value());
+        }
+    };
+    connect(m_left->horizontalScrollBar(), &QScrollBar::valueChanged, review, [this, review, sync](int n) {
+        if (review->link) sync(m_right->horizontalScrollBar(), n);
+    });
+    connect(m_right->horizontalScrollBar(), &QScrollBar::valueChanged, review, [this, review, sync](int n) {
+        if (review->link) sync(m_left->horizontalScrollBar(), n);
+    });
+    connect(m_left->verticalScrollBar(), &QScrollBar::valueChanged, review,
+            [this, sync](int n) { sync(m_right->verticalScrollBar(), n); });
+    connect(m_right->verticalScrollBar(), &QScrollBar::valueChanged, review,
+            [this, sync](int n) { sync(m_left->verticalScrollBar(), n); });
     auto *summary = new QLabel(session->statusText(), this); summary->setWordWrap(true); layout->addWidget(summary);
     connect(session, &CompareSession::statusTextChanged, summary, &QLabel::setText);
     connect(session, &HexCompareSession::pathsChanged, this, [this] { syncAppliedPaths(); });

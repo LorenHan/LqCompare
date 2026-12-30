@@ -173,8 +173,11 @@ void HexCompareSession::repeatSearch(bool backward)
     Hex::SearchOptions options = m_searchOptions;
     options.backward = backward;
     const qint64 size = m_comparison.size(options.left);
-    options.startOffset = m_offset + (backward ? -1 : 1);
-    // A repeat can start just beyond either end; the cursor wraps once if enabled.
+    // 手动跳转或换侧后，光标所在字节也可能是下一次匹配的起点。
+    const bool repeatHit = m_searchResult.state == Hex::SearchState::Found &&
+        m_matchLeft == options.left && m_searchResult.offset == m_offset;
+    options.startOffset = m_offset;
+    if (repeatHit) options.startOffset += backward ? -1 : 1;
     options.startOffset = qBound<qint64>(-1, options.startOffset, size);
     QString error;
     if (!startSearch(m_searchPattern, options, &error)) reportError(error);

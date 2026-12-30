@@ -20,6 +20,7 @@ private:
     QLineEdit *m_leftPath, *m_rightPath, *m_offset;
     QLabel *m_error;
     HexPane *m_left, *m_right;
+    bool m_syncingScroll = false;
 };
 }
 #endif
