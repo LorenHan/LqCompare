@@ -485,6 +485,24 @@ TextCompareView::TextCompareView(TextCompareSession *session, QWidget *parent)
     m_lineCounts->setObjectName(QStringLiteral("textLineCounts"));
     review->addWidget(m_focusEdits);
     review->addWidget(m_lineCounts);
+    m_moveNumber = new QSpinBox(this);
+    m_moveNumber->setObjectName(QStringLiteral("moveNumber"));
+    m_moveNumber->setPrefix(tr("Move "));
+    m_moveNumber->setToolTip(tr("Locations of matching text in deleted and inserted lines. Line endings may differ."));
+    m_moveNumber->setKeyboardTracking(false);
+    m_moveSource = new QPushButton(this);
+    m_moveSource->setObjectName(QStringLiteral("moveSource"));
+    m_moveTarget = new QPushButton(this);
+    m_moveTarget->setObjectName(QStringLiteral("moveTarget"));
+    review->addWidget(m_moveNumber);
+    review->addWidget(m_moveSource);
+    review->addWidget(m_moveTarget);
+    connect(m_moveNumber, QOverload<int>::of(&QSpinBox::valueChanged), this, [this] {
+        refreshMoveButtons();
+        showMove(true);
+    });
+    connect(m_moveSource, &QPushButton::clicked, this, [this] { showMove(true); });
+    connect(m_moveTarget, &QPushButton::clicked, this, [this] { showMove(false); });
     review->addStretch();
     layout->addLayout(review);
     m_modifications = new QTableView(this);
@@ -737,11 +755,47 @@ void TextCompareView::syncHorizontalScroll(int source)
     m_panes[1 - source]->horizontalScrollBar()->setValue(m_panes[source]->horizontalScrollBar()->value());
 }
 
+void TextCompareView::refreshMoveButtons()
+{
+    const bool visible = !m_session->focusModifications() && !m_moves.sections.isEmpty();
+    m_moveNumber->setVisible(visible);
+    m_moveSource->setVisible(visible);
+    m_moveTarget->setVisible(visible);
+    if (!visible) return;
+    const auto &section = m_moves.sections.at(m_moveNumber->value() - 1);
+    const auto &rows = m_session->comparison().rows;
+    const auto range = [&](int start) {
+        if (section.count == 1) return QString::number(start + 1);
+        return tr("%1–%2").arg(start + 1).arg(start + section.count);
+    };
+    m_moveSource->setText(tr("From L%1").arg(range(rows.at(section.fromRow).leftLine)));
+    m_moveTarget->setText(tr("To R%1").arg(range(rows.at(section.toRow).rightLine)));
+}
+
+void TextCompareView::showMove(bool source)
+{
+    if (m_session->focusModifications() || m_moves.sections.isEmpty()) return;
+    const auto &section = m_moves.sections.at(m_moveNumber->value() - 1);
+    const int row = source ? section.fromRow : section.toRow;
+    m_session->previewRow(row);
+    m_activeSide = source ? 0 : 1;
+    for (TextPane *pane : m_panes) {
+        const QSignalBlocker blocker(pane);
+        pane->setTextCursor(QTextCursor(pane->document()->findBlockByNumber(row)));
+        pane->centerCursor();
+    }
+    m_session->setStatusText(tr("Move %1 of %2 • %3 line(s) • %4 → %5 • Select a difference before copying")
+                             .arg(m_moveNumber->value()).arg(m_moves.sections.size()).arg(section.count)
+                             .arg(m_moveSource->text(), m_moveTarget->text()));
+    highlight();
+}
+
 void TextCompareView::refreshReview()
 {
     const QSignalBlocker focusBlocker(m_focusEdits);
     const bool focused = m_session->focusModifications();
     m_focusEdits->setChecked(focused);
+    refreshMoveButtons();
     m_modifications->setVisible(focused && m_modifiedLines->rowCount() > 0);
     selectModifiedRow(m_session->currentDifference());
     m_copyToLeft->setText(focused ? tr("← Copy line") : tr("← Copy"));
@@ -752,6 +806,12 @@ void TextCompareView::refresh()
 {
     const QScopedValueRollback<bool> scrolling(m_scrolling, true);
     m_modifiedLines->refresh();
+    m_moves = Text::findMoves(m_session->comparison(), m_session->leftDocument().lines(),
+                             m_session->rightDocument().lines());
+    const QSignalBlocker moveBlocker(m_moveNumber);
+    m_moveNumber->setRange(1, qMax(1, m_moves.sections.size()));
+    m_moveNumber->setSuffix(tr(" of %1").arg(m_moves.sections.size()));
+    m_moveNumber->setValue(1);
     refreshReview();
     int inserted = 0, deleted = 0;
     for (const auto &block : m_session->comparison().blocks) {
@@ -760,6 +820,8 @@ void TextCompareView::refresh()
     }
     m_lineCounts->setText(tr("%1 modified   •   %2 inserted   •   %3 deleted")
                           .arg(m_modifiedLines->rowCount()).arg(inserted).arg(deleted));
+    if (m_moves.lineCount)
+        m_lineCounts->setText(m_lineCounts->text() + tr("   (%1 moved)").arg(m_moves.lineCount));
     // Rebuilding documents can temporarily reset ranges and scrollbar values.
     // Preserve both pane offsets while laying out, then intentionally restore
     // the link from the last real source's current legal position.
@@ -931,6 +993,9 @@ void TextCompareView::highlight()
             selection.cursor = QTextCursor(block);
             selection.format.setProperty(QTextFormat::FullWidthSelection, true);
             QColor color = colorFor(entry.change, side == 0);
+            const int move = m_moves.sectionAtRow.value(row, -1);
+            if (move >= 0 && (side == 0 ? entry.leftLine : entry.rightLine) >= 0)
+                color = move == m_moveNumber->value() - 1 ? QColor(151, 222, 234) : QColor(206, 238, 247);
             const bool inRun = currentFirst >= 0 && entry.block >= currentFirst && entry.block <= currentLast;
             if (focused ? row == currentRow : inRun) color = color.darker(106);
             selection.format.setBackground(color);

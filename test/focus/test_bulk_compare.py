@@ -69,6 +69,25 @@ class BulkComparisonTests(unittest.TestCase):
             self.assertEqual(result["deletedLines"], removed)
             self.assertEqual(result["modifiedLines"], 4)
 
+    def test_moved_function_does_not_mask_adjacent_modifications(self):
+        moved = b"int run() {\n    return 12;\n}\n"
+        shared = b"".join(f"record {i}\n".encode() for i in range(1000))
+        (self.root / "left").write_bytes(moved + shared + b"retry = 3\n")
+        (self.root / "right").write_bytes(shared + moved + b"retry = 7\n")
+        for a, b, start, end in [("left", "right", 1, 1001), ("right", "left", 1001, 1)]:
+            report = f"{a}.html"
+            result = self.invoke("--details", "--report=html", f"--report-file={report}", a, b, code=1)
+            self.assertEqual(result["moves"], [dict(count=3, leftStart=start, rightStart=end)])
+            self.assertEqual(result["movedLines"], 3)
+            self.assertFalse(result["movesTruncated"])
+            self.assertEqual(result["modifiedLines"], 1)
+            self.assertEqual(result["deletedLines"], 3)
+            self.assertEqual(result["insertedLines"], 3)
+            html = (self.root / report).read_text(encoding="utf-8")
+            self.assertIn("<h2>Moved lines</h2>", html)
+            self.assertIn("<h2>Line changes</h2>", html)
+        self.assertNotIn("moves", self.invoke("left", "right", code=1))
+
     def test_repeated_edits_between_equal_sized_insertions(self):
         (self.root / "left").write_bytes(b"value = 1\n" * 600)
         padding = b"extra\n" * 350

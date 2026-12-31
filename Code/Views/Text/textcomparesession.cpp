@@ -246,6 +246,15 @@ int TextCompareSession::differenceIndexAtRow(int row) const
     return it != m_modifiedRows.cend() && *it == row ? int(it - m_modifiedRows.cbegin()) : -1;
 }
 
+void TextCompareSession::previewRow(int row)
+{
+    // 查看片段不能顺带选中整块作为复制目标。
+    m_navigationAnchor = row;
+    m_currentDifference = -1;
+    updateStatus();
+    emit currentDifferenceChanged(-1);
+}
+
 void TextCompareSession::setNavigationAnchor(int row)
 {
     m_navigationAnchor = row;

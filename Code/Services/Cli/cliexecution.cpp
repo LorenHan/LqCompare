@@ -3,6 +3,7 @@
 #include "foldercompare.h"
 #include "entrystatus.h"
 #include "textdocument.h"
+#include "movedlines.h"
 #include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
@@ -55,11 +56,25 @@ void addTextDetails(QJsonObject &summary, const Text::Result &compared,
     summary.insert("modifiedLines", modified);
 }
 
-QString detailTable(const QJsonArray &entries)
+void addMovedLines(QJsonObject &summary, const Text::Result &compared, const Text::Moves &moves)
+{
+    QJsonArray sections;
+    for (const auto &move : moves.sections) {
+        if (sections.size() == MaximumDetailRows) break;
+        sections.append(QJsonObject{{"leftStart", compared.rows.at(move.fromRow).leftLine + 1},
+                                    {"rightStart", compared.rows.at(move.toRow).rightLine + 1},
+                                    {"count", move.count}});
+    }
+    summary.insert("moves", sections);
+    summary.insert("movedLines", moves.lineCount);
+    summary.insert("movesTruncated", sections.size() != moves.sections.size());
+}
+
+QString detailTable(const QJsonArray &entries, const QString &title = QStringLiteral("Comparison details"))
 {
     if (entries.isEmpty()) return {};
     const auto keys = entries.first().toObject().keys();
-    QString table = QStringLiteral("<h2>Comparison details</h2><table><thead><tr>");
+    QString table = QStringLiteral("<h2>%1</h2><table><thead><tr>").arg(title.toHtmlEscaped());
     for (const auto &key : keys)
         table += QStringLiteral("<th>%1</th>").arg(key.toHtmlEscaped());
     table += QStringLiteral("</tr></thead><tbody>");
@@ -242,6 +257,7 @@ ExecutionResult compareInputs(const Request &r)
         result.summary.insert("similarityPairingLimited", compared.similarityPairingLimited);
         if (r.details) {
             addTextDetails(result.summary, compared, runs);
+            addMovedLines(result.summary, compared, Text::findMoves(compared, a.lines(), b.lines()));
             result.summary.insert("leftEncoding", QString::fromLatin1(a.codecName()));
             result.summary.insert("rightEncoding", QString::fromLatin1(b.codecName()));
             result.summary.insert("leftMixedEol", a.hasMixedEndings());
@@ -318,7 +334,8 @@ bool writeReport(const QString &path, const QString &format, const ExecutionResu
         for (const QString &key : QStringList{"status", "type", "left", "right", "differences", "ignored", "exitCode",
                                              "recursive", "mask", "excluded", "ignoreNameCase", "timeToleranceMs",
                                              "alignment", "normalization", "bomPolicy", "leftEncoding", "rightEncoding",
-                                             "leftMixedEol", "rightMixedEol", "alignmentLimited", "similarityPairingLimited"}) {
+                                             "leftMixedEol", "rightMixedEol", "alignmentLimited", "similarityPairingLimited",
+                                             "modifiedLines", "insertedLines", "deletedLines", "movedLines"}) {
             if (!summary.contains(key)) continue;
             html += QStringLiteral("<tr><th>%1</th><td>%2</td></tr>").arg(key.toHtmlEscaped(), summary.value(key).toVariant().toString().toHtmlEscaped());
         }
@@ -327,6 +344,12 @@ bool writeReport(const QString &path, const QString &format, const ExecutionResu
         if (summary.value("bomIgnored").toBool()) html += QStringLiteral("<p>A difference in byte order mark presence was ignored.</p>");
         if (summary.value("showEntries").toBool()) html += detailTable(summary.value("entries").toArray());
         html += detailTable(summary.value("changes").toArray());
+        html += detailTable(summary.value("lineChanges").toArray(), QStringLiteral("Line changes"));
+        html += detailTable(summary.value("moves").toArray(), QStringLiteral("Moved lines"));
+        if (summary.value("movedLines").toInt())
+            html += QStringLiteral("<p>Moved lines are already included in the insertion and deletion totals.</p>");
+        if (summary.value("movesTruncated").toBool() || summary.value("lineChangesTruncated").toBool())
+            html += QStringLiteral("<p>Line changes and moves are limited to %1 ranges per list.</p>").arg(MaximumDetailRows);
         if (summary.value("truncated").toBool())
             html += QStringLiteral("<p>Only the first %1 changes are shown. Totals cover all changes.</p>").arg(MaximumDetailRows);
         html += QStringLiteral("</html>\n");

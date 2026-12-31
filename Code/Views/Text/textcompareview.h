@@ -6,6 +6,7 @@
 #include <QWidget>
 #include <QVector>
 #include "textdiff.h"
+#include "movedlines.h"
 
 class QLabel;
 class QLineEdit;
@@ -82,6 +83,8 @@ private:
     bool findTextWithMode(const QString &text, bool backward, bool caseSensitive, bool wholeWords);
     void refresh();
     void refreshReview();
+    void refreshMoveButtons();
+    void showMove(bool source);
     void refreshActions();
     void syncHorizontalScroll(int source);
     void highlight();
@@ -108,6 +111,10 @@ private:
     QPushButton *m_copyToLeft = nullptr;
     QLabel *m_summary = nullptr;
     QLabel *m_lineCounts = nullptr;
+    Text::Moves m_moves;
+    QSpinBox *m_moveNumber = nullptr;
+    QPushButton *m_moveSource = nullptr;
+    QPushButton *m_moveTarget = nullptr;
     QCheckBox *m_focusEdits = nullptr;
     QTableView *m_modifications = nullptr;
     ModifiedLinesModel *m_modifiedLines = nullptr;

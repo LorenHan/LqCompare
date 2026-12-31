@@ -50,6 +50,7 @@ public:
     /// 就会跳到另一处去。
     int differenceIndexOfBlock(int block) const;
     void setNavigationAnchor(int row);
+    void previewRow(int row);
     bool isRefreshingRules() const { return m_refreshingRules; }
 
     bool setPaths(const QString &left, const QString &right, QString *error = nullptr);
