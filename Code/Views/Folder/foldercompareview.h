@@ -24,6 +24,7 @@ namespace LqCompare {
 
 class FolderTreeModel;
 class FolderFilterModel;
+class FolderPreview;
 
 // 状态图标（DIR-012 第 1 条后半句：图标随主题切换自动适配深浅）。
 //
@@ -128,6 +129,7 @@ private:
     void selectFileRows(bool invert);
     void copyComparisonJson() const;
     void updateCount();
+    void updatePreview(const QModelIndex &index);
     // 把档位写进两个控件，并决定深度控件是否可改。
     // `fromUser` 为真时（用户真的选了档位）才把档位确定的深度写回控件；
     // 为假时（恢复存档 / 深度控件自己把档位带下来）**一个值都不动**——
@@ -175,6 +177,8 @@ private:
     QPushButton *m_cancel;
     QPushButton *m_compareSelected = nullptr;
     QPushButton *m_findMoves = nullptr;
+    QCheckBox *m_showPreview = nullptr;
+    FolderPreview *m_preview = nullptr;
     QLabel *m_status;
     QLabel *m_count = nullptr;
     QTreeView *m_leftTree;

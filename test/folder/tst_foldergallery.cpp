@@ -1,5 +1,8 @@
 #include <QtTest>
 #include <QComboBox>
+#include <QCheckBox>
+#include <QLabel>
+#include <QTableWidget>
 #include <QLineEdit>
 #include <QPushButton>
 #include <QTableView>
@@ -28,6 +31,98 @@ class FolderGallery : public QObject {
     }
 
 private slots:
+    void previewLargeInsertionsAndLateBinaryChange()
+    {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const auto left = temp.filePath("stable");
+        const auto right = temp.filePath("candidate");
+        QByteArray inserted;
+        for (int i = 0; i < 4096; ++i)
+            inserted += "route_" + QByteArray::number(i) + " = /events/" + QByteArray::number(i) + "\n";
+        const QByteArray header = "[routes]\n";
+        const QByteArray common = "default = enabled\n\n[network]\n";
+        put(left + "/gateway.ini", header + common +
+            "timeout = 15, retries = 3\ncache_limit = 64 MB\nprotocol = https\nport = 8080\n");
+        put(right + "/gateway.ini", header + inserted + common +
+            "timeout = 30, retries = 5\ncache_limit = 96 MB\nprotocol = https\nport = 8443\n");
+        put(left + "/release.txt", "channel=light\nbuild=2201\n");
+        put(right + "/release.txt", "channel=light\nbuild=2202\n");
+        QByteArray data(1024 * 1024, '\0');
+        put(left + "/data.bin", data);
+        data[999999] = 'X';
+        put(right + "/data.bin", data);
+        put(left + "/logs.dat", data);
+        put(right + "/logs.dat", data + "END");
+        put(left + "/format.csv", "key,value\n");
+        put(right + "/format.csv", "key,value\r\n");
+        put(right + "/right-only.md", "# Title\n");
+        Folder::Options options;
+        options.locateSizeDifferences = true;
+        const auto scan = Folder::compare(left, right, options);
+        QVERIFY(scan.complete);
+        FolderCompareView view;
+        view.resize(1550, 690);
+        view.setPaths(left, right);
+        view.setOptions(options);
+        view.setResult(scan);
+        view.setStatus("Full content comparison complete");
+        view.show();
+        auto *tree = view.leftTree();
+        auto *table = view.findChild<QTableWidget *>("folderPreviewRows");
+        auto *summary = view.findChild<QLabel *>("folderPreviewSummary");
+        auto *toggle = view.findChild<QCheckBox *>("folderQuickPreview");
+        QVERIFY(toggle && toggle->isChecked() && table && summary);
+        auto select = [&](const QString &file) {
+            const auto index = tree->model()->match(tree->model()->index(0, 0), Qt::DisplayRole,
+                                                    file, 1, Qt::MatchExactly);
+            QCOMPARE(index.size(), 1);
+            tree->setFocus();
+            tree->setCurrentIndex(index.front());
+        };
+        select("gateway.ini");
+        QTRY_COMPARE(table->rowCount(), 3);
+        QVERIFY(summary->text().contains("3 modified lines"));
+        QVERIFY(summary->text().contains("4096 added"));
+        QCOMPARE(table->item(0, 0)->text(), QString("5"));
+        QCOMPARE(table->item(0, 2)->text(), QString("4101"));
+        QCOMPARE(table->item(0, 1)->text(), QString("Col 11  15   |   Col 25  3"));
+        QCOMPARE(table->item(0, 3)->text(), QString("Col 11  30   |   Col 25  5"));
+        capture(&view, "09-folder-preview");
+        select("data.bin");
+        QTRY_VERIFY(summary->text().contains("offset 999999"));
+        QCOMPARE(table->rowCount(), 1);
+        QVERIFY(table->item(0, 1)->text().contains("[00]"));
+        QVERIFY(table->item(0, 3)->text().contains("[58]"));
+        capture(&view, "10-folder-binary");
+        select("logs.dat");
+        QTRY_COMPARE(table->rowCount(), 1);
+        QCOMPARE(table->item(0, 0)->text(), QString("1048576"));
+        QVERIFY(table->item(0, 1)->text().contains("[EOF]"));
+        QVERIFY(table->item(0, 3)->text().contains("[45]"));
+        select("format.csv");
+        QTRY_COMPARE(table->rowCount(), 1);
+        QCOMPARE(table->item(0, 1)->text(), QString("LF"));
+        QCOMPARE(table->item(0, 3)->text(), QString("CRLF"));
+        select("data.bin");
+        select("gateway.ini");
+        select("release.txt");
+        QTRY_VERIFY(summary->text().contains("1 modified line"));
+        QVERIFY(summary->text().contains("release.txt"));
+        QCOMPARE(table->rowCount(), 1);
+        toggle->setChecked(false);
+        QVERIFY(!table->isVisible());
+        put(right + "/release.txt", "replaced\n");
+        toggle->setChecked(true);
+        QTRY_VERIFY(summary->text().contains("Run the comparison again"));
+        QCOMPARE(table->rowCount(), 0);
+        select("gateway.ini");
+        view.setScanning(true);
+        QVERIFY(!summary->isVisible());
+        view.setScanning(false);
+        QTRY_COMPARE(table->rowCount(), 3);
+    }
+
     void reviewTree()
     {
         QTemporaryDir temporary;
@@ -67,6 +162,7 @@ private slots:
         view.resize(1550, 755);
         view.setPaths(left, right);
         view.setResult(scan);
+        view.setStatus("Full content comparison complete");
         view.show();
         view.leftTree()->expandAll();
         view.rightTree()->expandAll();

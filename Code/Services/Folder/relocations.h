@@ -31,6 +31,7 @@ Relocations findRelocations(const Result &scan, Qt::CaseSensitivity names,
 QString pairEvidenceName(PairEvidence evidence);
 QString originalPath(const Result &scan, int entry, bool left);
 bool pairStillCurrent(const Result &scan, const FilePair &pair);
+bool sourceStillCurrent(const Files::FileInfo &info, const QString &root);
 QJsonObject relocationSummary(const Result &scan, const Relocations &review);
 
 }

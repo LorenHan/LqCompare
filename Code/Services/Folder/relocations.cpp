@@ -128,14 +128,17 @@ QString originalPath(const Result &scan, int index, bool left)
         QDir::fromNativeSeparators((left ? entry.left : entry.right).info.path));
 }
 
+bool sourceStillCurrent(const Files::FileInfo &info, const QString &root)
+{
+    const auto path = QFileInfo(root).canonicalFilePath();
+    std::unique_ptr<Files::FileSystem> fs(Files::createNativeFileSystem());
+    return !path.isEmpty() && unchanged(info, *fs, QDir(path));
+}
+
 bool pairStillCurrent(const Result &scan, const FilePair &pair)
 {
-    const auto left = QFileInfo(scan.leftRoot).canonicalFilePath();
-    const auto right = QFileInfo(scan.rightRoot).canonicalFilePath();
-    std::unique_ptr<Files::FileSystem> fs(Files::createNativeFileSystem());
-    return !left.isEmpty() && !right.isEmpty()
-        && unchanged(scan.entries.at(pair.leftEntry).left.info, *fs, QDir(left))
-        && unchanged(scan.entries.at(pair.rightEntry).right.info, *fs, QDir(right));
+    return sourceStillCurrent(scan.entries.at(pair.leftEntry).left.info, scan.leftRoot)
+        && sourceStillCurrent(scan.entries.at(pair.rightEntry).right.info, scan.rightRoot);
 }
 
 Relocations findRelocations(const Result &scan, Qt::CaseSensitivity names, const std::atomic_bool *stop)

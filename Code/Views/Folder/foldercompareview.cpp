@@ -1,5 +1,6 @@
 #include "foldercompareview.h"
 #include "relocationdialog.h"
+#include "folderpreview.h"
 #include "entrystatus.h"
 #include "maskfilter.h"
 #include "pathname.h"
@@ -226,7 +227,7 @@ public:
         switch (section) {
         case LeftName: return tr("左侧名称");
         case RightName: return tr("右侧名称");
-        case LeftSize: case RightSize: return tr("大小（字节）");
+        case LeftSize: case RightSize: return tr("Bytes");
         case LeftModified: case RightModified: return tr("修改时间");
         case State: return tr("状态");
         case TimeDelta: return tr("时间差（左−右）");
@@ -772,6 +773,12 @@ FolderCompareView::FolderCompareView(QWidget *parent) : QWidget(parent)
     auto *resetDisplay = new QPushButton(tr("重置显示"), this);
     resetDisplay->setObjectName(QStringLiteral("folderResetDisplay"));
     displayToolbar->addWidget(resetDisplay);
+    m_showPreview = new QCheckBox(tr("Quick preview"), this);
+    m_showPreview->setObjectName("folderQuickPreview");
+    m_showPreview->setChecked(true);
+    m_showPreview->setToolTip(tr("Compare the selected pair in full up to 512 KiB and 20,000 lines per file. "
+                                 "For larger files, show the first verified byte difference."));
+    displayToolbar->addWidget(m_showPreview);
     displayToolbar->addStretch();
     auto *expandDifferences = new QPushButton(tr("展开差异目录"), this);
     expandDifferences->setObjectName(QStringLiteral("folderExpandDifferences"));
@@ -882,6 +889,10 @@ FolderCompareView::FolderCompareView(QWidget *parent) : QWidget(parent)
         connect(tree, &QTreeView::activated, this, &FolderCompareView::activate);
         connect(tree->selectionModel(), &QItemSelectionModel::selectionChanged,
                 this, [this] { updateCount(); });
+        connect(tree->selectionModel(), &QItemSelectionModel::currentChanged,
+                this, [this, tree](const QModelIndex &index) {
+            if (activeTree() == tree) updatePreview(index);
+        });
         // A collapsed branch can retain its selected child in the selection
         // model. Do not let an invisible retained selection enable opening.
         connect(tree, &QTreeView::expanded, this, &FolderCompareView::updateCompareSelectedAvailability);
@@ -904,8 +915,8 @@ FolderCompareView::FolderCompareView(QWidget *parent) : QWidget(parent)
         m_rightTree->hideColumn(column);
     m_rightTree->setTreePosition(FolderTreeModel::RightName);
     m_rightTree->header()->moveSection(m_rightTree->header()->visualIndex(FolderTreeModel::State), 6);
-    m_leftTree->setColumnWidth(FolderTreeModel::LeftName, 180);
-    m_rightTree->setColumnWidth(FolderTreeModel::RightName, 180);
+    m_leftTree->setColumnWidth(FolderTreeModel::LeftName, 235);
+    m_rightTree->setColumnWidth(FolderTreeModel::RightName, 235);
     m_leftTree->setColumnWidth(FolderTreeModel::LeftSize, 85);
     m_rightTree->setColumnWidth(FolderTreeModel::RightSize, 85);
     m_leftTree->setColumnWidth(FolderTreeModel::LeftModified, 170);
@@ -922,6 +933,12 @@ FolderCompareView::FolderCompareView(QWidget *parent) : QWidget(parent)
     connect(m_rightTree->verticalScrollBar(), &QScrollBar::valueChanged,
             m_leftTree->verticalScrollBar(), &QScrollBar::setValue);
     layout->addWidget(splitter, 1);
+    m_preview = new FolderPreview(this);
+    m_preview->hide();
+    layout->addWidget(m_preview);
+    connect(m_showPreview, &QCheckBox::toggled, this, [this] {
+        updatePreview(activeTree()->currentIndex());
+    });
 
     auto *bottom = new QHBoxLayout;
     m_status = new QLabel(tr("选择两个文件夹，开始比较。"), this);
@@ -1234,6 +1251,7 @@ void FolderCompareView::setPaths(const QString &leftPath, const QString &rightPa
 
 void FolderCompareView::setResult(const Folder::Result &result)
 {
+    updatePreview({});
     if (auto *dialog = findChild<RelocationDialog *>()) dialog->close();
     m_findMoves->setEnabled(!m_cancel->isEnabled() && result.complete && !result.cancelled
                             && result.error.isEmpty() && !result.entries.isEmpty());
@@ -1294,6 +1312,7 @@ void FolderCompareView::setResult(const Folder::Result &result)
 void FolderCompareView::setScanning(bool scanning)
 {
     m_cancel->setEnabled(scanning);
+    updatePreview(scanning ? QModelIndex() : activeTree()->currentIndex());
     if (scanning) {
         if (auto *dialog = findChild<RelocationDialog *>()) dialog->close();
     }
@@ -1528,6 +1547,17 @@ void FolderCompareView::copyComparisonJson() const
     QApplication::clipboard()->setText(QString::fromUtf8(QJsonDocument(rows).toJson()));
 }
 
+void FolderCompareView::updatePreview(const QModelIndex &index)
+{
+    const auto &scan = m_model->result();
+    const auto *entry = m_showPreview->isChecked() && !m_cancel->isEnabled()
+        ? entryForIndex(index) : nullptr;
+    const bool visible = entry && !entry->excludedByMask && entry->left.kind == Folder::Kind::File
+        && entry->right.kind == Folder::Kind::File && entry->status != Folder::Status::Error;
+    m_preview->setVisible(visible);
+    m_preview->select(visible ? entry : nullptr, scan.leftRoot, scan.rightRoot);
+}
+
 void FolderCompareView::updateCount()
 {
     if (!m_count || m_applyingPathFilter)
@@ -1546,6 +1576,7 @@ bool FolderCompareView::eventFilter(QObject *watched, QEvent *event)
     if (event->type() == QEvent::FocusIn) {
         if (watched == m_leftTree) m_rightActive = false;
         if (watched == m_rightTree) m_rightActive = true;
+        updatePreview(activeTree()->currentIndex());
     }
     return QWidget::eventFilter(watched, event);
 }
