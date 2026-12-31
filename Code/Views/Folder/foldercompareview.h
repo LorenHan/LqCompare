@@ -130,6 +130,7 @@ private:
     void copyComparisonJson() const;
     void updateCount();
     void updatePreview(const QModelIndex &index);
+    void clearGroupFilter();
     // 把档位写进两个控件，并决定深度控件是否可改。
     // `fromUser` 为真时（用户真的选了档位）才把档位确定的深度写回控件；
     // 为假时（恢复存档 / 深度控件自己把档位带下来）**一个值都不动**——
@@ -177,6 +178,8 @@ private:
     QPushButton *m_cancel;
     QPushButton *m_compareSelected = nullptr;
     QPushButton *m_findMoves = nullptr;
+    QPushButton *m_groups = nullptr;
+    QPushButton *m_clearGroup = nullptr;
     QCheckBox *m_showPreview = nullptr;
     FolderPreview *m_preview = nullptr;
     QLabel *m_status;

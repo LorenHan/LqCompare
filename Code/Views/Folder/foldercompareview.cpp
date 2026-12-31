@@ -1,6 +1,7 @@
 #include "foldercompareview.h"
 #include "relocationdialog.h"
 #include "folderpreview.h"
+#include "folderrollup.h"
 #include "entrystatus.h"
 #include "maskfilter.h"
 #include "pathname.h"
@@ -434,6 +435,11 @@ public:
     void setStatusFilter(int filter) { m_filter = filter; invalidateFilter(); }
     void setHideExcluded(bool hide) { m_hideExcluded = hide; invalidateFilter(); }
     void setHideEmpty(bool hide) { m_hideEmpty = hide; invalidateFilter(); }
+    void setGroupPaths(const QSet<QString> &paths)
+    {
+        m_groupPaths = paths;
+        invalidateFilter();
+    }
     void setPathFilter(const QString &text, MatchMode mode, Review review, bool matchCase, bool invert)
     {
         m_mode = mode;
@@ -479,6 +485,7 @@ protected:
         const int status = index.data(FolderTreeModel::StatusRole).toInt();
         const auto *entry = static_cast<const FolderTreeModel *>(sourceModel())->entry(index);
         if (!entry || !matchesReview(*entry, m_review)) return false;
+        if (!m_groupPaths.isEmpty() && !m_groupPaths.contains(entry->relativePath)) return false;
         // 条件只作用于扫描结果。空查询不反选，不覆盖排除规则。
         if (!m_pathFilter.isEmpty() && matchesEntry(*entry) == m_invert)
             return false;
@@ -522,6 +529,7 @@ private:
     QString m_pathFilter;
     bool m_hideExcluded = true;
     bool m_hideEmpty = false;
+    QSet<QString> m_groupPaths;
 };
 
 namespace {
@@ -610,6 +618,11 @@ FolderCompareView::FolderCompareView(QWidget *parent) : QWidget(parent)
     toolbar->addWidget(next);
     toolbar->addWidget(selectDifferences);
     toolbar->addWidget(m_compareSelected);
+    m_groups = new QPushButton(tr("Group changes"), this);
+    m_groups->setObjectName("folderGroupChanges");
+    m_groups->setToolTip(tr("Summarize all scanned files by folder or file extension."));
+    m_groups->setEnabled(false);
+    toolbar->addWidget(m_groups);
     toolbar->addStretch();
     auto *optionsToggle = new QToolButton(this);
     optionsToggle->setText(tr("文件夹选项"));
@@ -857,6 +870,12 @@ FolderCompareView::FolderCompareView(QWidget *parent) : QWidget(parent)
     connect(copy, &QAction::triggered, this, &FolderCompareView::copyComparisonJson);
     pathToolbar->addWidget(tools);
     layout->addLayout(pathToolbar);
+    m_clearGroup = new QPushButton(this);
+    m_clearGroup->setObjectName("folderClearGroup");
+    m_clearGroup->hide();
+    m_clearGroup->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    layout->addWidget(m_clearGroup);
+    connect(m_clearGroup, &QPushButton::clicked, this, &FolderCompareView::clearGroupFilter);
 
     m_model = new FolderTreeModel(this);
     m_filterModel = new FolderFilterModel(this);
@@ -957,6 +976,23 @@ FolderCompareView::FolderCompareView(QWidget *parent) : QWidget(parent)
     connect(next, &QPushButton::clicked, this, &FolderCompareView::nextDifference);
     connect(selectDifferences, &QPushButton::clicked, this, &FolderCompareView::selectAllDifferences);
     connect(m_compareSelected, &QPushButton::clicked, this, &FolderCompareView::compareSelectedFiles);
+    connect(m_groups, &QPushButton::clicked, this, [this] {
+        auto *dialog = new FolderRollupDialog(m_model->result(), this);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        connect(dialog, &QDialog::accepted, this, [this, dialog] {
+            const auto paths = dialog->selectedPaths();
+            if (paths.isEmpty()) return;
+            resetDisplayFilters();
+            m_filterModel->setGroupPaths(paths);
+            m_clearGroup->setText(tr("Clear group filter    |    %1    |    %2 files")
+                                  .arg(dialog->selectionLabel()).arg(paths.size()));
+            m_clearGroup->show();
+            if (paths.size() < 10000) m_leftTree->expandAll();
+            updateCount();
+            emit navigationStatus(tr("Showing the selected groups. Scan scope is unchanged."));
+        });
+        dialog->open();
+    });
     connect(m_findMoves, &QPushButton::clicked, this, [this] {
         if (auto *previous = findChild<RelocationDialog *>()) {
             previous->raise();
@@ -1251,6 +1287,9 @@ void FolderCompareView::setPaths(const QString &leftPath, const QString &rightPa
 
 void FolderCompareView::setResult(const Folder::Result &result)
 {
+    if (auto *dialog = findChild<FolderRollupDialog *>()) dialog->reject();
+    clearGroupFilter();
+    m_groups->setEnabled(!m_cancel->isEnabled() && !result.entries.isEmpty());
     updatePreview({});
     if (auto *dialog = findChild<RelocationDialog *>()) dialog->close();
     m_findMoves->setEnabled(!m_cancel->isEnabled() && result.complete && !result.cancelled
@@ -1312,6 +1351,10 @@ void FolderCompareView::setResult(const Folder::Result &result)
 void FolderCompareView::setScanning(bool scanning)
 {
     m_cancel->setEnabled(scanning);
+    if (scanning) {
+        if (auto *dialog = findChild<FolderRollupDialog *>()) dialog->reject();
+    }
+    m_groups->setEnabled(!scanning && m_model->totalCount() > 0);
     updatePreview(scanning ? QModelIndex() : activeTree()->currentIndex());
     if (scanning) {
         if (auto *dialog = findChild<RelocationDialog *>()) dialog->close();
@@ -1772,8 +1815,17 @@ void FolderCompareView::selectAllDifferences()
                               .arg(m_rightActive ? tr("右") : tr("左")).arg(differences.size()));
 }
 
+void FolderCompareView::clearGroupFilter()
+{
+    if (m_clearGroup->isHidden()) return;
+    m_clearGroup->hide();
+    m_filterModel->setGroupPaths({});
+    updateCount();
+}
+
 void FolderCompareView::resetDisplayFilters()
 {
+    clearGroupFilter();
     // 同时解除反选和匹配条件，避免中间状态把原本仍可见的选区清掉。
     const QSignalBlocker mode(m_matchMode), matchCase(m_matchCase), invert(m_invertMatch), review(m_reviewFilter);
     m_matchMode->setCurrentIndex(0);

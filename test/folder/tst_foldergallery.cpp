@@ -9,6 +9,7 @@
 #include <QTreeView>
 #include "foldercompareview.h"
 #include "relocationdialog.h"
+#include "folderrollup.h"
 
 using namespace LqCompare;
 
@@ -179,6 +180,46 @@ private slots:
         review->setCurrentText("Equal size and time, bytes differ");
         QCOMPARE(view.visibleDifferenceCount(), 3);
         capture(&view, "04-folder-deep-check");
+        auto *groups = view.findChild<QPushButton *>("folderGroupChanges");
+        auto *clear = view.findChild<QPushButton *>("folderClearGroup");
+        QVERIFY(groups && clear && groups->isEnabled() && !clear->isVisible());
+        groups->click();
+        QPointer<FolderRollupDialog> summary = view.findChild<FolderRollupDialog *>();
+        QVERIFY(summary);
+        auto *filter = summary->findChild<QLineEdit *>("folderRollupSearch");
+        auto *select = summary->findChild<QPushButton *>("folderRollupShowFiles");
+        QVERIFY(filter && select);
+        filter->setText("config");
+        QTRY_COMPARE(summary->selectedPaths().size(), 4);
+        select->click();
+        QTRY_VERIFY(!summary);
+        QCOMPARE(view.visibleDifferenceCount(), 4);
+        QCOMPARE(view.leftTree()->model()->rowCount(), 1);
+        QCOMPARE(view.leftTree()->model()->index(0, 0).data().toString(), QString("config"));
+        QVERIFY(clear->isVisible());
+        QVERIFY(clear->text().contains("config"));
+        capture(&view, "23-drill-down");
+        review->setCurrentText("Modified files");
+        QCOMPARE(view.visibleDifferenceCount(), 2);
+        clear->click();
+        QCOMPARE(view.visibleDifferenceCount(), 4);
+        QVERIFY(!clear->isVisible());
+        groups->click();
+        summary = view.findChild<FolderRollupDialog *>();
+        QVERIFY(summary);
+        summary->reject();
+        QTRY_VERIFY(!summary);
+        QCOMPARE(view.visibleDifferenceCount(), 4);
+        groups->click();
+        summary = view.findChild<FolderRollupDialog *>();
+        QVERIFY(summary);
+        summary->findChild<QPushButton *>("folderRollupShowFiles")->click();
+        QTRY_VERIFY(!summary);
+        QVERIFY(clear->isVisible());
+        view.setResult(scan);
+        QVERIFY(!clear->isVisible());
+        review->setCurrentText("Modified files");
+        QCOMPARE(view.visibleDifferenceCount(), 4);
 
         auto *find = view.findChild<QPushButton *>("folderFindMoves");
         QVERIFY(find && find->isEnabled());

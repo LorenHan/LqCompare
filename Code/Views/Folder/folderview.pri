@@ -6,3 +6,5 @@ SOURCES += $$PWD/relocationdialog.cpp
 include($$PWD/../../Services/Text/text.pri)
 HEADERS += $$PWD/folderpreview.h
 SOURCES += $$PWD/folderpreview.cpp
+HEADERS += $$PWD/folderrollup.h
+SOURCES += $$PWD/folderrollup.cpp
