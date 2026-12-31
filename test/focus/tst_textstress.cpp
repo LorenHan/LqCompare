@@ -205,6 +205,30 @@ private slots:
         QCOMPARE(result.blocks.last().change, Change::Insert);
     }
 
+    void identifiersSurviveFeatureLimit()
+    {
+        constexpr int count = 100000;
+        QVector<Line> left, right;
+        left.reserve(count);
+        right.reserve(2 * count);
+        for (int i = 0; i < count; ++i) {
+            const QString key = QString("route_%1 = ").arg(1000000 + i);
+            left.append({key + "0;", Eol::LF});
+            right.append({"# generated", Eol::LF});
+            right.append({key + "1;", Eol::LF});
+        }
+        const auto diff = compare(left, right);
+        QVERIFY(diff.similarityPairingLimited);
+        QCOMPARE(diff.rows.size(), 2 * count);
+        for (int i = 0; i < count; ++i) {
+            QCOMPARE(diff.rows.at(2 * i).change, Change::Insert);
+            const auto &edit = diff.rows.at(2 * i + 1);
+            QCOMPARE(edit.change, Change::Replace);
+            QCOMPARE(edit.leftLine, i);
+            QCOMPARE(edit.rightLine, 2 * i + 1);
+        }
+    }
+
     void movedBlockAndIndependentEdits()
     {
         Scenario sample;

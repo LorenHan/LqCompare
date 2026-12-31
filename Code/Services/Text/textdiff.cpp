@@ -329,10 +329,26 @@ QVector<SimilarityPair> sparsePairs(const QVector<QString> &a, const QVector<QSt
         QVector<int> earlier;
     };
     QHash<QString, Occurrence> index;
+    constexpr int maximumFeatures = 200000;
+    // 先给每一行的记录编号预留位置。否则前面的行占满全部索引后，后半段会失去
+    // 标识符，只能靠文件首尾的位置猜测。实际出现次数仍由下面的完整扫描统计。
+    if (!uniqueIdentifiersOnly && n > maximumFeatures / 15) {
+        for (int i = 0; i < n && index.size() < maximumFeatures; ++i) {
+            const auto features = lineFeatures(text(true, i));
+            for (const auto &feature : features) {
+                if (feature.startsWith(QLatin1Char('#'))
+                    || (feature.front().isLetter() && std::any_of(feature.cbegin(), feature.cend(),
+                                                                 [](QChar c) { return c.isDigit(); }))) {
+                    index.insert(feature, Occurrence{});
+                    break;
+                }
+            }
+        }
+    }
     for (int i = 0; i < n; ++i) {
         for (const auto &feature : lineFeatures(text(true, i))) {
             if (uniqueIdentifiersOnly && (feature.size() < 4 || !feature.at(0).isLetter())) continue;
-            if (index.size() >= 200000 && !index.contains(feature)) continue;
+            if (index.size() >= maximumFeatures && !index.contains(feature)) continue;
             ++index[feature].smallCount;
         }
     }
