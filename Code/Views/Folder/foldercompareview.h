@@ -157,6 +157,8 @@ private:
     QComboBox *m_recursionTier;
     QSpinBox *m_maximumDepth;
     QCheckBox *m_content;
+    QComboBox *m_byteLimit;
+    QCheckBox *m_locateSizeDifferences;
     QCheckBox *m_compareTimestamps;
     QDoubleSpinBox *m_timeTolerance;
     QCheckBox *m_caseSensitive;
@@ -172,6 +174,7 @@ private:
     QCheckBox *m_invertMatch;
     QPushButton *m_cancel;
     QPushButton *m_compareSelected = nullptr;
+    QPushButton *m_findMoves = nullptr;
     QLabel *m_status;
     QLabel *m_count = nullptr;
     QTreeView *m_leftTree;
@@ -181,10 +184,6 @@ private:
     bool m_hasResult = false;
     bool m_rightActive = false;
     bool m_applyingPathFilter = false;
-    // 与 m_recursionTier / m_maximumDepth 同样的处理：视图目前没有对应的控件，
-    // 但要**原样保留**「只比较前 N 字节」的值。若 options() 不把它带回来，
-    // 任何一次「读视图选项 → 写回会话」都会把用户设好的预算静默重置成 0（关闭）。
-    qint64 m_compareFirstBytes = 0;
     // 配色方案（DIR-012）。下拉里铺的是**出厂表 + 本次会话导入的那一套**，
     // 而「实际生效的方案」只在模型里有一份存储——视图不另存一份标识符，
     // 那是同一件事的第二份说法（改成保存标识符的话，界面切了颜色而模型没切

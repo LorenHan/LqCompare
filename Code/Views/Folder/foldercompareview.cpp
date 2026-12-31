@@ -1,4 +1,5 @@
 #include "foldercompareview.h"
+#include "relocationdialog.h"
 #include "entrystatus.h"
 #include "maskfilter.h"
 #include "pathname.h"
@@ -168,6 +169,7 @@ public:
         refreshHighlight();
     }
     int totalCount() const { return m_result.entries.size(); }
+    const Folder::Result &result() const { return m_result; }
     int excludedCount() const { return m_result.excludedCount; }
     QString sidePath(const Folder::Entry &entry, bool left) const
     {
@@ -374,7 +376,8 @@ private:
 namespace {
 enum class MatchMode { Path, Name, Wildcard, Suffix };
 enum class Review { All, Files, Directories, Links, CaseMismatch, Partial, EqualSizeChanged, SizeMismatch,
-                    LeftNewer, RightNewer, Empty, Modified };
+                    LeftNewer, RightNewer, Empty, Modified, EmptyDirectories, Unverified,
+                    MatchingMetadataChanged, IdenticalWithTimeDifference, TrailingBytes, EarlierChange };
 
 bool matchesReview(const Folder::Entry &entry, Review review)
 {
@@ -390,9 +393,26 @@ bool matchesReview(const Folder::Entry &entry, Review review)
     case Review::Links: return left.kind == Folder::Kind::SymbolicLink || right.kind == Folder::Kind::SymbolicLink;
     case Review::CaseMismatch: return entry.nameCaseDifference;
     case Review::Partial: return entry.partialComparison();
+    case Review::EmptyDirectories: return entry.confirmedEmptyDirectory;
+    case Review::Unverified:
+        return pair && entry.inComparison() && entry.status == Folder::Status::Unknown
+            && (entry.partialComparison() || entry.contentEvidence == Folder::ContentEvidence::NotCompared);
+    case Review::MatchingMetadataChanged:
+        return pair && entry.timeRelation == Folder::TimeRelation::Same && left.info.size == right.info.size
+            && entry.contentEvidence == Folder::ContentEvidence::ByteDifferent;
+    case Review::IdenticalWithTimeDifference:
+        return pair && entry.contentEvidence == Folder::ContentEvidence::ByteIdentical
+            && (entry.timeRelation == Folder::TimeRelation::LeftNewer
+                || entry.timeRelation == Folder::TimeRelation::RightNewer);
     case Review::EqualSizeChanged:
         return pair && left.info.size == right.info.size && entry.contentEvidence == Folder::ContentEvidence::ByteDifferent;
     case Review::SizeMismatch: return pair && left.info.size != right.info.size;
+    case Review::TrailingBytes:
+        return pair && left.info.size != right.info.size && entry.firstDifference >= 0
+            && quint64(entry.firstDifference) == qMin(left.info.size, right.info.size);
+    case Review::EarlierChange:
+        return pair && left.info.size != right.info.size && entry.firstDifference >= 0
+            && quint64(entry.firstDifference) < qMin(left.info.size, right.info.size);
     case Review::LeftNewer: return entry.timeRelation == Folder::TimeRelation::LeftNewer;
     case Review::RightNewer: return entry.timeRelation == Folder::TimeRelation::RightNewer;
     case Review::Empty: return (left.kind == Folder::Kind::File && left.info.size == 0)
@@ -463,9 +483,7 @@ protected:
             return false;
         if (m_hideExcluded && !index.data(FolderTreeModel::InComparisonRole).toBool())
             return false;
-        if (m_hideEmpty && index.data(FolderTreeModel::DirectoryRole).toBool()
-            && sourceModel()->rowCount(index) == 0 && status != int(Folder::Status::Error)
-            && status != int(Folder::Status::Unknown) && status != int(Folder::Status::TypeConflict))
+        if (m_hideEmpty && entry->confirmedEmptyDirectory)
             return false;
         if (m_filter == -2)
             return status != int(Folder::Status::Same);
@@ -571,10 +589,11 @@ FolderCompareView::FolderCompareView(QWidget *parent) : QWidget(parent)
     m_maximumDepth->setObjectName(QStringLiteral("folderMaximumDepth"));
     m_maximumDepth->setRange(0, Folder::kMaximumRecursionDepth);
     toolbar->addWidget(m_maximumDepth);
-    m_content = new QCheckBox(tr("逐字节比较内容"), this);
+    m_content = new QCheckBox(tr("Compare contents"), this);
     m_content->setObjectName(QStringLiteral("folderCompareContent"));
     m_content->setChecked(true);
-    m_content->setToolTip(tr("关闭后仅比较大小；大小相同会显示未知。符号链接只比较链接本身。"));
+    m_content->setToolTip(tr("Clear to compare sizes only. Equal-size files stay unverified. "
+                             "Choose a byte limit or recheck full contents in folder options."));
     toolbar->addWidget(m_content);
     auto *previous = new QPushButton(tr("上一差异"), this);
     auto *next = new QPushButton(tr("下一差异"), this);
@@ -617,6 +636,11 @@ FolderCompareView::FolderCompareView(QWidget *parent) : QWidget(parent)
     m_caseSensitive->setChecked(true);
     m_caseSensitive->setToolTip(tr("这是本次比较的名称配对规则；不更改文件系统。忽略大小写产生重名歧义时将显示错误。"));
     optionsNotes->addWidget(m_caseSensitive);
+    m_locateSizeDifferences = new QCheckBox(tr("Find first change in different-size files"), optionsPanel);
+    m_locateSizeDifferences->setObjectName(QStringLiteral("folderLocateSizeDifferences"));
+    m_locateSizeDifferences->setToolTip(tr("Full file mode can distinguish trailing bytes from earlier changes. "
+                                          "This may read the entire shorter file."));
+    optionsNotes->addWidget(m_locateSizeDifferences);
     auto *scopeNote = new QLabel(tr("扫描掩码改变比较范围；下方显示筛选仅改变显示。"), optionsPanel);
     scopeNote->setWordWrap(true);
     optionsNotes->addWidget(scopeNote);
@@ -650,11 +674,44 @@ FolderCompareView::FolderCompareView(QWidget *parent) : QWidget(parent)
     ignoreTime->setToolTip(tr("忽略时间，只比大小与完整内容；同时关闭前 N 字节限制。"));
     ignoreTime->setAccessibleName(tr("忽略时间，只比大小与内容"));
     timeRow->addWidget(ignoreTime);
+    m_byteLimit = new QComboBox(optionsPanel);
+    m_byteLimit->setObjectName(QStringLiteral("folderByteLimit"));
+    m_byteLimit->setAccessibleName(tr("Content comparison limit"));
+    m_byteLimit->setToolTip(tr("Matching prefixes leave longer files unverified. "
+                               "Full file checks every byte of equal-size files."));
+    m_byteLimit->addItem(tr("Full file"), qint64(0));
+    m_byteLimit->addItem(tr("First 4 KiB"), qint64(4096));
+    m_byteLimit->addItem(tr("First 64 KiB"), qint64(65536));
+    m_byteLimit->addItem(tr("First 1 MiB"), qint64(1048576));
+    timeRow->addWidget(m_byteLimit);
+    auto *recheck = new QPushButton(tr("Recheck full contents"), optionsPanel);
+    recheck->setObjectName(QStringLiteral("folderVerifyContent"));
+    recheck->setToolTip(tr("Remove the byte limit and compare all in-scope file pairs again, "
+                           "including files with matching sizes and times."));
+    timeRow->addWidget(recheck);
     timeRow->addStretch();
     optionsRows->addLayout(timeRow);
     optionsPanel->setVisible(false);
     layout->addWidget(optionsPanel);
     connect(optionsToggle, &QToolButton::toggled, optionsPanel, &QWidget::setVisible);
+    connect(m_content, &QCheckBox::toggled, this, [this](bool enabled) {
+        m_byteLimit->setEnabled(enabled);
+        m_locateSizeDifferences->setEnabled(enabled && m_byteLimit->currentData().toLongLong() == 0);
+        emit rescanRequested();
+    });
+    connect(m_byteLimit, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
+        m_locateSizeDifferences->setEnabled(m_content->isChecked() && m_byteLimit->currentData().toLongLong() == 0);
+        emit rescanRequested();
+    });
+    connect(m_locateSizeDifferences, &QCheckBox::toggled, this, &FolderCompareView::rescanRequested);
+    connect(recheck, &QPushButton::clicked, this, [this] {
+        auto staged = options();
+        staged.compareContent = true;
+        staged.compareFirstBytes = 0;
+        staged.locateSizeDifferences = true;
+        setOptions(staged);
+        emit rescanRequested();
+    });
     connect(m_scanMask, &QPlainTextEdit::textChanged, this, [this] {
         const auto parsed = Filter::MaskFilter::parse(m_scanMask->toPlainText());
         m_maskError->setText(parsed.ok() ? QString() : parsed.describeErrors());
@@ -760,12 +817,23 @@ FolderCompareView::FolderCompareView(QWidget *parent) : QWidget(parent)
     m_reviewFilter->addItem(tr("Symbolic links"), int(Review::Links));
     m_reviewFilter->addItem(tr("Name case differs"), int(Review::CaseMismatch));
     m_reviewFilter->addItem(tr("Partially compared"), int(Review::Partial));
+    m_reviewFilter->addItem(tr("Unverified file pairs"), int(Review::Unverified));
+    m_reviewFilter->addItem(tr("Equal size and time, bytes differ"), int(Review::MatchingMetadataChanged));
+    m_reviewFilter->addItem(tr("Equal bytes, different times"), int(Review::IdenticalWithTimeDifference));
     m_reviewFilter->addItem(tr("Equal size, bytes differ"), int(Review::EqualSizeChanged));
     m_reviewFilter->addItem(tr("Different sizes"), int(Review::SizeMismatch));
+    m_reviewFilter->addItem(tr("Only trailing bytes differ"), int(Review::TrailingBytes));
+    m_reviewFilter->addItem(tr("Changed before shorter file ends"), int(Review::EarlierChange));
     m_reviewFilter->addItem(tr("Newer on left"), int(Review::LeftNewer));
     m_reviewFilter->addItem(tr("Newer on right"), int(Review::RightNewer));
     m_reviewFilter->addItem(tr("Empty files"), int(Review::Empty));
+    m_reviewFilter->addItem(tr("Empty folders"), int(Review::EmptyDirectories));
     pathToolbar->addWidget(m_reviewFilter);
+    m_findMoves = new QPushButton(tr("Find moves"), this);
+    m_findMoves->setObjectName("folderFindMoves");
+    m_findMoves->setToolTip(tr("Review moves and renames across all scanned folders, regardless of display filters."));
+    m_findMoves->setEnabled(false);
+    pathToolbar->addWidget(m_findMoves);
     auto *tools = new QToolButton(this);
     tools->setText(tr("Results"));
     tools->setPopupMode(QToolButton::InstantPopup);
@@ -872,6 +940,17 @@ FolderCompareView::FolderCompareView(QWidget *parent) : QWidget(parent)
     connect(next, &QPushButton::clicked, this, &FolderCompareView::nextDifference);
     connect(selectDifferences, &QPushButton::clicked, this, &FolderCompareView::selectAllDifferences);
     connect(m_compareSelected, &QPushButton::clicked, this, &FolderCompareView::compareSelectedFiles);
+    connect(m_findMoves, &QPushButton::clicked, this, [this] {
+        if (auto *previous = findChild<RelocationDialog *>()) {
+            previous->raise();
+            previous->activateWindow();
+            return;
+        }
+        auto *dialog = new RelocationDialog(m_model->result(), options().nameCaseSensitivity, this);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        connect(dialog, &RelocationDialog::comparePair, this, &FolderCompareView::compareFilesRequested);
+        dialog->show();
+    });
     connect(resetDisplay, &QPushButton::clicked, this, &FolderCompareView::resetDisplayFilters);
     connect(m_pathFilter, &QLineEdit::textChanged, this, &FolderCompareView::applyPathFilter);
     const auto refilter = [this] { applyPathFilter(m_pathFilter->text()); };
@@ -1155,6 +1234,9 @@ void FolderCompareView::setPaths(const QString &leftPath, const QString &rightPa
 
 void FolderCompareView::setResult(const Folder::Result &result)
 {
+    if (auto *dialog = findChild<RelocationDialog *>()) dialog->close();
+    m_findMoves->setEnabled(!m_cancel->isEnabled() && result.complete && !result.cancelled
+                            && result.error.isEmpty() && !result.entries.isEmpty());
     if (!m_hasResult || !m_model->matchesRoots(result)) {
         // 相同相对路径可能属于另一对目录，不能继承旧的文件操作选择。
         m_model->setResult(result);
@@ -1212,6 +1294,12 @@ void FolderCompareView::setResult(const Folder::Result &result)
 void FolderCompareView::setScanning(bool scanning)
 {
     m_cancel->setEnabled(scanning);
+    if (scanning) {
+        if (auto *dialog = findChild<RelocationDialog *>()) dialog->close();
+    }
+    const auto &result = m_model->result();
+    m_findMoves->setEnabled(!scanning && result.complete && !result.cancelled
+                            && result.error.isEmpty() && !result.entries.isEmpty());
     updateCompareSelectedAvailability();
 }
 
@@ -1229,9 +1317,10 @@ Folder::Options FolderCompareView::options() const
     options.recursive = Folder::recursionTierRecurses(recursionTier());
     options.maximumDepth = m_maximumDepth->value();
     options.compareContent = m_content->isChecked();
+    options.locateSizeDifferences = m_locateSizeDifferences->isChecked();
     options.scanMaskDeclaration = m_scanMask->toPlainText();
     options.nameCaseSensitivity = m_caseSensitive->isChecked() ? Qt::CaseSensitive : Qt::CaseInsensitive;
-    options.compareFirstBytes = m_compareFirstBytes;
+    options.compareFirstBytes = m_byteLimit->currentData().toLongLong();
     options.compareTimestamps = m_compareTimestamps->isChecked();
     options.timeToleranceMs = qRound(m_timeTolerance->value() * 1000.0);
     return options;
@@ -1249,10 +1338,22 @@ void FolderCompareView::setOptions(const Folder::Options &options)
         const QSignalBlocker blocker(m_maximumDepth);
         m_maximumDepth->setValue(qBound(0, options.maximumDepth, Folder::kMaximumRecursionDepth));
     }
+    const QSignalBlocker contentBlocker(m_content);
+    const QSignalBlocker byteLimitBlocker(m_byteLimit);
+    const QSignalBlocker locateBlocker(m_locateSizeDifferences);
+    m_locateSizeDifferences->setChecked(options.locateSizeDifferences);
+    m_locateSizeDifferences->setEnabled(options.compareContent && options.compareFirstBytes == 0);
     m_content->setChecked(options.compareContent);
+    m_byteLimit->setEnabled(options.compareContent);
+    // 会话文件可能有预设之外的精确字节数，恢复时不能向最近档位取整。
+    int limitIndex = m_byteLimit->findData(options.compareFirstBytes);
+    if (limitIndex < 0) {
+        limitIndex = m_byteLimit->count();
+        m_byteLimit->addItem(tr("First %1 bytes").arg(options.compareFirstBytes), options.compareFirstBytes);
+    }
+    m_byteLimit->setCurrentIndex(limitIndex);
     m_scanMask->setPlainText(options.scanMaskDeclaration);
     m_caseSensitive->setChecked(options.nameCaseSensitivity == Qt::CaseSensitive);
-    m_compareFirstBytes = options.compareFirstBytes;
     const QSignalBlocker timestampsBlocker(m_compareTimestamps);
     const QSignalBlocker toleranceBlocker(m_timeTolerance);
     m_compareTimestamps->setChecked(options.compareTimestamps);
@@ -1414,6 +1515,7 @@ void FolderCompareView::copyComparisonJson() const
             {"nameCaseDifference", entry.nameCaseDifference}};
         if (entry.left.exists()) row.insert("leftPath", m_model->sidePath(entry, true));
         if (entry.right.exists()) row.insert("rightPath", m_model->sidePath(entry, false));
+        if (entry.confirmedEmptyDirectory) row.insert("emptyFolder", true);
         const auto &leftTime = entry.left.info.lastModified;
         const auto &rightTime = entry.right.info.lastModified;
         if (leftTime.isValid()) row.insert("leftModifiedNs", QString::number(leftTime.nanosecondsSinceEpoch()));

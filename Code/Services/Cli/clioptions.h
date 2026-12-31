@@ -62,6 +62,7 @@ struct Request {
     int timeToleranceMs = -1;
     bool differencesOnly = false;
     bool details = false;
+    bool findMoves = false;
 };
 
 struct ParseResult {

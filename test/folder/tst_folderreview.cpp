@@ -1,4 +1,6 @@
 #include <QtTest>
+#include <cmath>
+#include <limits>
 #include <QAction>
 #include <QCheckBox>
 #include <QClipboard>
@@ -9,6 +11,7 @@
 #include <QTreeView>
 #include <QTreeWidget>
 #include "foldercompareview.h"
+#include "foldercomparesession.h"
 #include "foldermergeview.h"
 #include "foldermergesession.h"
 #include "syncpreviewdialog.h"
@@ -37,6 +40,14 @@ bool put(const QString &path, const QByteArray &bytes)
     return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size();
 }
 
+bool putAt(const QString &path, const QByteArray &bytes, qint64 time)
+{
+    if (!put(path, bytes)) return false;
+    QFile file(path);
+    return file.open(QIODevice::ReadWrite)
+        && file.setFileTime(QDateTime::fromMSecsSinceEpoch(time, Qt::UTC), QFileDevice::FileModificationTime);
+}
+
 QByteArray readFile(const QString &path)
 {
     QFile file(path);
@@ -61,6 +72,13 @@ private slots:
     void modifiedFilesOnly();
     void sortByOriginalTime();
     void compareEvidence();
+    void fullRecheckAfterQuickScan();
+    void locateInsertionsAndAppends();
+    void compareAcrossByteLimits();
+    void exactPrefixLimit();
+    void verifyMetadataFilters();
+    void unscannedFoldersStayVisible();
+    void emptyFolderScope();
     void staleActivation();
     void mergeReview();
     void blockedMergeEntries();
@@ -68,6 +86,271 @@ private slots:
     void readonlyWarning();
     void syncOptions();
 };
+
+void FolderReview::fullRecheckAfterQuickScan()
+{
+    Fixture f;
+    const qint64 time = 1712345678000LL;
+    const QByteArray bytes(256 * 1024 + 1, 'x');
+    QVERIFY(putAt(f.left + "/item.bin", bytes + "A", time));
+    QVERIFY(putAt(f.right + "/item.bin", bytes + "B", time));
+    QVERIFY(put(f.left + "/skip.txt", "left"));
+    QVERIFY(put(f.right + "/skip.txt", "right"));
+    FolderCompareSession session(f.left, f.right);
+    std::unique_ptr<QWidget> widget(session.createWidget());
+    Folder::Options options;
+    options.scanMaskDeclaration = "*.BIN";
+    options.nameCaseSensitivity = Qt::CaseInsensitive;
+    options.compareContent = false;
+    options.compareFirstBytes = 4096;
+    options.timeToleranceMs = 5;
+    QVERIFY(session.setComparisonOptions(options));
+    auto *view = session.view();
+    auto *content = view->findChild<QCheckBox *>("folderCompareContent");
+    auto *prefix = view->findChild<QComboBox *>("folderByteLimit");
+    auto *recheck = view->findChild<QPushButton *>("folderVerifyContent");
+    auto *source = view->findChild<QLineEdit *>("folderLeftPath");
+    auto *review = view->findChild<QComboBox *>("folderReviewFilter");
+    QVERIFY(content && prefix && recheck && source && review);
+    QVERIFY(!prefix->isEnabled());
+    QSignalSpy finished(&session, &FolderCompareSession::scanFinished);
+    QSignalSpy rescans(view, &FolderCompareView::rescanRequested);
+    QVERIFY(session.open());
+    QTRY_COMPARE(finished.count(), 1);
+    QCOMPARE(session.result().entries.first().contentEvidence, Folder::ContentEvidence::NotCompared);
+    review->setCurrentText("Unverified file pairs");
+    QCOMPARE(review->currentText(), QString("Unverified file pairs"));
+    QCOMPARE(view->visibleDifferenceCount(), 1);
+    content->click();
+    QTRY_COMPARE(finished.count(), 2);
+    QVERIFY(prefix->isEnabled());
+    QVERIFY(session.result().entries.first().partialComparison());
+    QCOMPARE(view->visibleDifferenceCount(), 1);
+    prefix->setCurrentText("First 64 KiB");
+    QTRY_COMPARE(finished.count(), 3);
+    QCOMPARE(session.resultOptions().compareFirstBytes, qint64(65536));
+    source->setText(f.base);
+    recheck->click();
+    QTRY_COMPARE(finished.count(), 4);
+    QCOMPARE(rescans.count(), 3);
+    QCOMPARE(session.leftPath(), f.left);
+    QCOMPARE(session.resultOptions().compareFirstBytes, qint64(0));
+    QCOMPARE(session.resultOptions().scanMaskDeclaration, options.scanMaskDeclaration);
+    QCOMPARE(session.resultOptions().nameCaseSensitivity, options.nameCaseSensitivity);
+    QCOMPARE(session.resultOptions().timeToleranceMs, 5);
+    QCOMPARE(session.result().entries.size(), 2);
+    const auto &found = session.result().entries.first();
+    QCOMPARE(found.firstDifference, qint64(bytes.size()));
+    QCOMPARE(found.contentEvidence, Folder::ContentEvidence::ByteDifferent);
+    QCOMPARE(found.timeRelation, Folder::TimeRelation::Same);
+    QVERIFY(session.result().entries.last().excludedByMask);
+    QCOMPARE(view->visibleDifferenceCount(), 0);
+    review->setCurrentText("Equal size and time, bytes differ");
+    QCOMPARE(view->visibleDifferenceCount(), 1);
+    QVERIFY(putAt(f.right + "/item.bin", bytes + "A", time));
+    recheck->click();
+    QTRY_COMPARE(finished.count(), 5);
+    QCOMPARE(session.result().entries.first().contentEvidence, Folder::ContentEvidence::ByteIdentical);
+    QCOMPARE(view->visibleDifferenceCount(), 0);
+}
+
+void FolderReview::locateInsertionsAndAppends()
+{
+    Fixture f;
+    const QByteArray firstBlock(256 * 1024, 'A');
+    const QByteArray inserted = QByteArray("new line\n").repeated(4096);
+    QVERIFY(put(f.left + "/append", firstBlock));
+    QVERIFY(put(f.right + "/append", firstBlock + inserted));
+    QVERIFY(put(f.left + "/empty", "start"));
+    QVERIFY(put(f.right + "/empty", ""));
+    QVERIFY(put(f.left + "/insert", firstBlock + "prefix\ntail\n"));
+    QVERIFY(put(f.right + "/insert", firstBlock + "prefix\n" + inserted + "tail\n"));
+    FolderCompareSession session(f.left, f.right);
+    std::unique_ptr<QWidget> widget(session.createWidget());
+    auto *recheck = widget->findChild<QPushButton *>("folderVerifyContent");
+    auto *limit = widget->findChild<QComboBox *>("folderByteLimit");
+    auto *review = widget->findChild<QComboBox *>("folderReviewFilter");
+    auto *copy = widget->findChild<QAction *>("folderCopyResultsJson");
+    QVERIFY(recheck && limit && review && copy);
+    QSignalSpy finished(&session, &FolderCompareSession::scanFinished);
+    QVERIFY(session.open());
+    QTRY_COMPARE(finished.count(), 1);
+    QCOMPARE(session.result().entries.size(), 3);
+    for (const auto &entry : session.result().entries) {
+        QCOMPARE(entry.status, Folder::Status::Different);
+        QCOMPARE(entry.firstDifference, qint64(-1));
+    }
+    recheck->click();
+    QTRY_COMPARE(finished.count(), 2);
+    const QString locateKey = "folder.locateSizeDifferences";
+    QVERIFY(session.sessionSettings()->value(locateKey).toBool());
+    FolderCompareSession restored(f.left, f.right);
+    QVERIFY(restored.sessionSettings()->setValue(locateKey, true));
+    QVERIFY(restored.comparisonOptions().locateSizeDifferences);
+    QVERIFY(restored.setComparisonOptions(Folder::Options()));
+    QVERIFY(!restored.sessionSettings()->value(locateKey).isValid());
+    const auto &entries = session.result().entries;
+    QCOMPARE(entries.size(), 3);
+    QCOMPARE(entries.at(0).firstDifference, qint64(firstBlock.size()));
+    QCOMPARE(entries.at(1).firstDifference, qint64(0));
+    QCOMPARE(entries.at(2).firstDifference, qint64(firstBlock.size() + 7));
+    for (const auto &entry : entries) {
+        QCOMPARE(entry.status, Folder::Status::Different);
+        QCOMPARE(entry.contentEvidence, Folder::ContentEvidence::ByteDifferent);
+    }
+    review->setCurrentText("Only trailing bytes differ");
+    copy->trigger();
+    auto rows = clipboardJson().array();
+    QCOMPARE(rows.size(), 2);
+    QCOMPARE(rows.first().toObject().value("path").toString(), QString("append"));
+    QCOMPARE(rows.last().toObject().value("path").toString(), QString("empty"));
+    review->setCurrentText("Changed before shorter file ends");
+    copy->trigger();
+    rows = clipboardJson().array();
+    QCOMPARE(rows.size(), 1);
+    QCOMPARE(rows.first().toObject().value("path").toString(), QString("insert"));
+    QCOMPARE(rows.first().toObject().value("firstDifference").toString(), QString::number(firstBlock.size() + 7));
+    limit->setCurrentText("First 4 KiB");
+    QTRY_COMPARE(finished.count(), 3);
+    for (const auto &entry : session.result().entries) {
+        QCOMPARE(entry.status, Folder::Status::Different);
+        QCOMPARE(entry.firstDifference, qint64(-1));
+        QCOMPARE(entry.contentEvidence, Folder::ContentEvidence::NotCompared);
+    }
+}
+
+void FolderReview::compareAcrossByteLimits()
+{
+    Fixture f;
+    const QList<int> offsets{0, 1, 4095, 4096, 4097, 65535, 65536, 65537,
+                             262143, 262144, 262145, 1048575, 1048576, 1048577};
+    for (int offset : offsets) {
+        const QString path = "/" + QString::number(offset);
+        const QByteArray common(offset, '\0');
+        QVERIFY(put(f.left + path, common + "X"));
+        QVERIFY(put(f.right + path, common + "Y"));
+    }
+    for (qint64 limit : {4096, 65536, 1048576, 0}) {
+        Folder::Options options;
+        options.compareFirstBytes = limit;
+        const auto result = Folder::compare(f.left, f.right, options);
+        QCOMPARE(result.entries.size(), offsets.size());
+        for (const auto &entry : result.entries) {
+            const qint64 offset = entry.relativePath.toLongLong();
+            const bool partial = limit > 0 && offset >= limit;
+            QCOMPARE(entry.firstDifference, partial ? qint64(-1) : offset);
+            QCOMPARE(entry.status, partial ? Folder::Status::Unknown : Folder::Status::Different);
+            QCOMPARE(entry.partialComparison(), partial);
+        }
+    }
+}
+
+void FolderReview::exactPrefixLimit()
+{
+    Fixture f;
+    FolderCompareSession session(f.left, f.right);
+    std::unique_ptr<QWidget> widget(session.createWidget());
+    const QString key = "folder.compareFirstBytes";
+    const qint64 precise = 9007199254740993LL;
+    QVERIFY(session.sessionSettings()->setValue(key, precise));
+    QCOMPARE(session.comparisonOptions().compareFirstBytes, precise);
+    QCOMPARE(session.view()->options().compareFirstBytes, precise);
+    const qint64 largest = std::numeric_limits<qint64>::max();
+    QVERIFY(session.sessionSettings()->setValue(key, largest));
+    QCOMPARE(session.view()->options().compareFirstBytes, largest);
+    QString error;
+    QVERIFY(session.sessionSettings()->setValue(key, std::numeric_limits<quint64>::max()));
+    QVERIFY(!session.open(&error));
+    QVERIFY(error.contains(key));
+    QVERIFY(session.sessionSettings()->setValue(key, std::ldexp(1.0, 63)));
+    QVERIFY(!session.open(&error));
+    QVERIFY(error.contains(key));
+}
+
+void FolderReview::verifyMetadataFilters()
+{
+    Fixture f;
+    const qint64 time = 1712345678000LL;
+    QVERIFY(putAt(f.left + "/equal", "ab", time));
+    QVERIFY(putAt(f.right + "/equal", "ac", time + 2));
+    QVERIFY(putAt(f.left + "/newer", "ab", time));
+    QVERIFY(putAt(f.right + "/newer", "ab", time + 3));
+    QVERIFY(putAt(f.left + "/empty", "", time));
+    QVERIFY(putAt(f.right + "/empty", "", time + 2));
+    Folder::Options options;
+    options.timeToleranceMs = 2;
+    FolderCompareView view;
+    view.setResult(Folder::compare(f.left, f.right, options));
+    auto *review = view.findChild<QComboBox *>("folderReviewFilter");
+    auto *copy = view.findChild<QAction *>("folderCopyResultsJson");
+    QVERIFY(review && copy);
+    review->setCurrentText("Equal size and time, bytes differ");
+    copy->trigger();
+    auto rows = clipboardJson().array();
+    QCOMPARE(rows.size(), 1);
+    QCOMPARE(rows.first().toObject().value("path").toString(), QString("equal"));
+    review->setCurrentText("Equal bytes, different times");
+    copy->trigger();
+    rows = clipboardJson().array();
+    QCOMPARE(rows.size(), 1);
+    QCOMPARE(rows.first().toObject().value("path").toString(), QString("newer"));
+    options.timeToleranceMs = 3;
+    view.setResult(Folder::compare(f.left, f.right, options));
+    copy->trigger();
+    QVERIFY(clipboardJson().array().isEmpty());
+    options.compareTimestamps = false;
+    view.setResult(Folder::compare(f.left, f.right, options));
+    review->setCurrentText("Equal size and time, bytes differ");
+    copy->trigger();
+    QVERIFY(clipboardJson().array().isEmpty());
+}
+
+void FolderReview::unscannedFoldersStayVisible()
+{
+    Fixture f;
+    QVERIFY(put(f.left + "/nonempty/nested", "item"));
+    Folder::Options options;
+    options.recursive = false;
+    FolderCompareView view;
+    view.setResult(Folder::compare(f.left, f.right, options));
+    auto *hide = view.findChild<QCheckBox *>("folderHideEmpty");
+    QVERIFY(hide);
+    QCOMPARE(view.visibleDifferenceCount(), 1);
+    hide->setChecked(true);
+    QCOMPARE(view.visibleDifferenceCount(), 1);
+}
+
+void FolderReview::emptyFolderScope()
+{
+    Fixture f;
+    QVERIFY(QDir().mkpath(f.left + "/both"));
+    QVERIFY(QDir().mkpath(f.right + "/both"));
+    QVERIFY(QDir().mkpath(f.left + "/single"));
+    QVERIFY(put(f.left + "/masked/ignored.tmp", "item"));
+    QVERIFY(put(f.left + "/Conflict", "item"));
+    QVERIFY(QDir().mkpath(f.right + "/conflict"));
+    Folder::Options options;
+    options.scanMaskDeclaration = "-*.tmp";
+    options.nameCaseSensitivity = Qt::CaseInsensitive;
+    const auto result = Folder::compare(f.left, f.right, options);
+    FolderCompareView view;
+    view.setResult(result);
+    auto *review = view.findChild<QComboBox *>("folderReviewFilter");
+    auto *copy = view.findChild<QAction *>("folderCopyResultsJson");
+    QVERIFY(review && copy);
+    review->setCurrentText("Empty folders");
+    copy->trigger();
+    const auto rows = clipboardJson().array();
+    QCOMPARE(rows.size(), 2);
+    QCOMPARE(rows.first().toObject().value("path").toString(), QString("both"));
+    QCOMPARE(rows.last().toObject().value("path").toString(), QString("single"));
+    review->setCurrentText("Name case differs");
+    copy->trigger();
+    const auto conflicts = clipboardJson().array();
+    QCOMPARE(conflicts.size(), 1);
+    QCOMPARE(conflicts.first().toObject().value("leftPath").toString(), QString("Conflict"));
+    QCOMPARE(conflicts.first().toObject().value("rightPath").toString(), QString("conflict"));
+}
 
 void FolderReview::restoreGuard()
 {

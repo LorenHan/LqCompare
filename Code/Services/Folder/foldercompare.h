@@ -124,6 +124,8 @@ struct Entry
     // 时间关系（DIR-011 第 2 条）。两侧有一侧不存在时为 Unknown：
     // 「孤儿项没有时间关系」和「两侧时间一样」是两件事，不能塌成一档。
     TimeRelation timeRelation = TimeRelation::Unknown;
+    // 只有成功列举了全部存在的目录、且两侧都没有条目时才可确认空目录。
+    bool confirmedEmptyDirectory = false;
     bool inComparison() const { return !excludedByMask || hasIncludedDescendants; }
     bool isDirectory() const;
     bool canCompareAsText() const;
@@ -151,6 +153,8 @@ struct Options
     // 时间只影响独立的时间关系，绝不据此判定内容相同。
     bool compareTimestamps = true;
     int timeToleranceMs = 2000;
+    // 仅完整复核时可选，定位大小不同文件中的首个差异。
+    bool locateSizeDifferences = false;
 };
 
 struct Result

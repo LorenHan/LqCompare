@@ -1,6 +1,7 @@
 #include "cliexecution.h"
 #include "compareconclusion.h"
 #include "foldercompare.h"
+#include "relocations.h"
 #include "entrystatus.h"
 #include "textdocument.h"
 #include "movedlines.h"
@@ -173,7 +174,7 @@ ExecutionResult compareInputs(const Request &r)
         || !rules.alignSimilarLines || rules.similarityThreshold != Text::CompareOptions().similarityThreshold;
     const bool encoding = !r.encoding.isEmpty() || !r.leftEncoding.isEmpty() || !r.rightEncoding.isEmpty();
     if (!left.isDir() && (!r.recursive || !r.scanMask.isEmpty() || r.ignoreNameCase
-                          || r.timeToleranceMs >= 0 || r.differencesOnly))
+                          || r.timeToleranceMs >= 0 || r.differencesOnly || r.findMoves))
         return errorResult(UsageError, QStringLiteral("Folder comparison options require two folders."), r.json);
     const auto leftCodec = r.leftEncoding.isEmpty() ? r.encoding : r.leftEncoding;
     const auto rightCodec = r.rightEncoding.isEmpty() ? r.encoding : r.rightEncoding;
@@ -221,6 +222,11 @@ ExecutionResult compareInputs(const Request &r)
         if (!compared.complete && r.recursive)
             return errorResult(DataError, QStringLiteral("Folder comparison did not complete: %1").arg(compared.warnings.join(QStringLiteral("; "))), r.json);
         result.summary.insert(QStringLiteral("entries"), entries);
+        if (r.findMoves) {
+            const auto review = Folder::findRelocations(compared, options.nameCaseSensitivity);
+            const auto report = Folder::relocationSummary(compared, review);
+            for (auto it = report.begin(); it != report.end(); ++it) result.summary.insert(it.key(), it.value());
+        }
         result.summary.insert(QStringLiteral("recursive"), r.recursive);
         if (!r.scanMask.isEmpty()) {
             result.summary.insert("mask", r.scanMask);
@@ -335,13 +341,18 @@ bool writeReport(const QString &path, const QString &format, const ExecutionResu
                                              "recursive", "mask", "excluded", "ignoreNameCase", "timeToleranceMs",
                                              "alignment", "normalization", "bomPolicy", "leftEncoding", "rightEncoding",
                                              "leftMixedEol", "rightMixedEol", "alignmentLimited", "similarityPairingLimited",
-                                             "modifiedLines", "insertedLines", "deletedLines", "movedLines"}) {
+                                             "modifiedLines", "insertedLines", "deletedLines", "movedLines",
+                                             "sameContentPairs", "sameNamePairs", "similarPairs", "ambiguousFiles",
+                                             "unpairedLeft", "unpairedRight", "skippedFileCount", "relocationsLimited"}) {
             if (!summary.contains(key)) continue;
             html += QStringLiteral("<tr><th>%1</th><td>%2</td></tr>").arg(key.toHtmlEscaped(), summary.value(key).toVariant().toString().toHtmlEscaped());
         }
         html += QStringLiteral("</table>");
         if (summary.value("bomDifference").toBool()) html += QStringLiteral("<p>Byte order marks differ.</p>");
         if (summary.value("bomIgnored").toBool()) html += QStringLiteral("<p>A difference in byte order mark presence was ignored.</p>");
+        html += detailTable(summary.value("relocations").toArray(), QStringLiteral("Cross-folder matches"));
+        if (summary.value("relocationsTruncated").toBool())
+            html += QStringLiteral("<p>Only the first 4096 cross-folder matches are shown.</p>");
         if (summary.value("showEntries").toBool()) html += detailTable(summary.value("entries").toArray());
         html += detailTable(summary.value("changes").toArray());
         html += detailTable(summary.value("lineChanges").toArray(), QStringLiteral("Line changes"));

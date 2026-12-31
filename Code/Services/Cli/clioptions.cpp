@@ -138,6 +138,7 @@ const QVector<Option> &options()
         {"no-recursive", {}, {}, "Comparison", "Compare immediate folder children only."},
         {"mask", {}, "pattern", "Comparison", "Folder scan mask, for example *.cpp or -*.bak. Repeat for more patterns.", true},
         {"ignore-name-case", {}, {}, "Comparison", "Pair folder entries and match masks without case distinctions."},
+        {"find-moves", {}, {}, "Comparison", "Review unmatched files across subfolders by content, name and shared text lines."},
         {"time-tolerance", {}, "ms", "Comparison", "Folder time tolerance in milliseconds. Does not affect byte equality."},
         {"differences-only", {}, {}, "Output", "Omit unchanged folder entries from headless reports."},
         {"details", {}, {}, "Output", "Include comparison details in JSON and HTML. Runs without a window."},
@@ -308,6 +309,7 @@ ParseResult parse(const QStringList &arguments, Platform platform)
             r.scanMask += value;
         }
         else if (key == "ignore-name-case") r.ignoreNameCase = true;
+        else if (key == "find-moves") { r.findMoves = true; r.details = true; }
         else if (key == "time-tolerance") {
             bool valid = false;
             r.timeToleranceMs = value.toInt(&valid);
@@ -443,6 +445,8 @@ ParseResult parse(const QStringList &arguments, Platform platform)
         return fail(QStringLiteral("Script arguments and --continue-on-error require --script."));
     if (!r.scriptFile.isEmpty() && (!r.left.isEmpty() || !r.reportFile.isEmpty()))
         return fail(QStringLiteral("A script cannot be combined with CLI input paths or report options; put load/report commands in the script."));
+    if (r.findMoves && (r.left.isEmpty() || r.right.isEmpty() || !r.base.isEmpty() || !r.output.isEmpty()))
+        return fail(QStringLiteral("--find-moves requires two folders."));
     const int count = inputPaths(r).size();
     if (!r.sessionType.isEmpty() && count > 0) {
         const bool merge = r.sessionType.endsWith(QStringLiteral("-merge"));

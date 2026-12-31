@@ -202,7 +202,10 @@ private:
         // 任何一条早退分支都必须把它落到与环境相符的档上，否则会留下
         // 「判成相同、证据却是未比较」这种组合（由 statusModelViolations 抓）。
         entry.contentEvidence = ContentEvidence::NotCompared;
-        if (entry.left.info.size != entry.right.info.size) {
+        // 快速比较保留大小短路。完整复核可以继续找出首次修改或纯追加的偏移。
+        const bool locateChanges = options.locateSizeDifferences && options.compareContent
+            && options.compareFirstBytes == 0;
+        if (entry.left.info.size != entry.right.info.size && !locateChanges) {
             entry.status = Status::Different;
             entry.explanation = QObject::tr("文件大小不同，字节内容必然不同。");
         } else if (!options.compareContent) {
@@ -223,9 +226,7 @@ private:
             }
             // 「只比较前 N 字节」的字节预算；-1 表示不设限（读到底）。
             //
-            // 放在大小比较**之后**是有意的：大小不等已经**证明**了内容不同，
-            // 而且不需要读一个字节。把它降级成「部分比较」等于把一个确定的结论
-            // 说成不确定的——那不是保守，是把已经拿到的证据丢掉。
+            // 限制字节数时，大小不同的文件已在前面判为不同，不会再降为部分比较。
             const qint64 budget = options.compareFirstBytes > 0 ? options.compareFirstBytes : -1;
             qint64 offset = 0;
             bool budgetReached = false;
@@ -265,8 +266,16 @@ private:
                     entry.status = Status::Different;
                     entry.contentEvidence = ContentEvidence::ByteDifferent;
                     entry.firstDifference = offset + first;
-                    entry.explanation = QObject::tr("字节内容不同；首个差异偏移：%1。")
-                                            .arg(entry.firstDifference);
+                    if (quint64(entry.firstDifference) == qMin(entry.left.info.size, entry.right.info.size)) {
+                        const bool longerLeft = entry.left.info.size > entry.right.info.size;
+                        const quint64 extra = qMax(entry.left.info.size, entry.right.info.size) - quint64(entry.firstDifference);
+                        entry.explanation = (longerLeft
+                            ? QObject::tr("Matching prefix. Left has %1 extra bytes starting at offset %2.")
+                            : QObject::tr("Matching prefix. Right has %1 extra bytes starting at offset %2."))
+                            .arg(extra).arg(entry.firstDifference);
+                    } else {
+                        entry.explanation = QObject::tr("First different byte at offset %1.").arg(entry.firstDifference);
+                    }
                     break;
                 }
                 offset += a.size();
@@ -501,6 +510,10 @@ private:
         }
 
         if (parent >= 0 && !listFailed) {
+            auto &directory = result.entries[parent];
+            directory.confirmedEmptyDirectory = !stopped() && leftEntries.isEmpty() && rightEntries.isEmpty()
+                && (!directory.left.exists() || directory.left.kind == Kind::Directory)
+                && (!directory.right.exists() || directory.right.kind == Kind::Directory);
             // 父目录的结论走 `aggregateChildren()`——引擎与用例调用的是**同一份**
             // 实现，否则「固定数据源与准则下父子视图结论一致」这条标准就变成了
             // 「两套口径碰巧今天结果相同」。

@@ -563,8 +563,9 @@ QVector<ReasonLine> statusReasonLines(const Entry &entry, const Options &options
     // ---- 覆盖策略 ----
     if (!options.compareContent)
         override(QObject::tr("内容比较已关闭：大小相同的条目最多只能到「未知」。"));
-    else if (entry.left.exists() && entry.right.exists() && !entry.isDirectory()
-             && entry.left.info.size != entry.right.info.size)
+    else if (entry.left.kind == Kind::File && entry.right.kind == Kind::File
+             && entry.left.info.size != entry.right.info.size && entry.firstDifference < 0
+             && entry.status == Status::Different)
         // 只在**真的**短路过时才说这句话。大小相同时把「短路」也印出来，
         // 会让「为什么是这个状态」这一栏解释一件没发生过的事。
         override(QObject::tr("大小不同时短路内容比较：字节内容必然不同，无需读任何字节。"));

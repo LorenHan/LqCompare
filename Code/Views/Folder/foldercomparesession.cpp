@@ -17,6 +17,7 @@ const QString maskKey = QStringLiteral("folder.scanMaskDeclaration");
 const QString caseKey = QStringLiteral("folder.nameCaseSensitivity");
 const QString recursiveKey = QStringLiteral("folder.recursive");
 const QString contentKey = QStringLiteral("folder.compareContent");
+const QString locateKey = QStringLiteral("folder.locateSizeDifferences");
 const QString depthKey = QStringLiteral("folder.maximumDepth");
 const QString bytesKey = QStringLiteral("folder.compareFirstBytes");
 const QString timestampsKey = QStringLiteral("folder.compareTimestamps");
@@ -75,15 +76,24 @@ bool exactByteCount(const QVariant &value, qint64 *bytes)
 {
     switch (value.type()) {
     case QVariant::Int: case QVariant::UInt: case QVariant::LongLong:
-    case QVariant::ULongLong: case QVariant::Double: break;
+        *bytes = value.toLongLong();
+        return *bytes >= 0;
+    case QVariant::ULongLong:
+        if (value.toULongLong() > quint64(std::numeric_limits<qint64>::max()))
+            return false;
+        *bytes = value.toLongLong();
+        return true;
+    case QVariant::Double: {
+        // double 会将有符号上界舍入到 2^63，必须在转换前排除该值。
+        const double candidate = value.toDouble();
+        if (!std::isfinite(candidate) || candidate < 0.0 || candidate >= std::ldexp(1.0, 63)
+            || std::floor(candidate) != candidate)
+            return false;
+        *bytes = static_cast<qint64>(candidate);
+        return true;
+    }
     default: return false;
     }
-    bool ok = false;
-    const double candidate = value.toDouble(&ok);
-    if (!ok || !std::isfinite(candidate) || candidate < 0.0 || std::floor(candidate) != candidate)
-        return false;
-    *bytes = static_cast<qint64>(candidate);
-    return true;
 }
 
 QString settingsOptions(SessionSettings *settings, Folder::Options *options)
@@ -104,6 +114,10 @@ QString settingsOptions(SessionSettings *settings, Folder::Options *options)
     if (content.type() != QVariant::Bool)
         return invalid(contentKey);
     restored.compareContent = content.toBool();
+    const QVariant locate = settings->value(locateKey, restored.locateSizeDifferences);
+    if (locate.type() != QVariant::Bool)
+        return invalid(locateKey);
+    restored.locateSizeDifferences = locate.toBool();
     const QVariant timestamps = settings->value(timestampsKey, restored.compareTimestamps);
     if (timestamps.type() != QVariant::Bool)
         return invalid(timestampsKey);
@@ -139,7 +153,7 @@ FolderCompareSession::FolderCompareSession(QObject *parent)
         if (m_writingSettings)
             return;
         if (key.isEmpty() || key == maskKey || key == caseKey || key == recursiveKey
-            || key == contentKey || key == depthKey || key == bytesKey
+            || key == contentKey || key == locateKey || key == depthKey || key == bytesKey
             || key == timestampsKey || key == toleranceKey)
             readComparisonSettings();
     });
@@ -374,6 +388,11 @@ bool FolderCompareSession::setComparisonOptions(const Folder::Options &options, 
     settings->setValue(caseKey, int(options.nameCaseSensitivity));
     settings->setValue(recursiveKey, options.recursive);
     settings->setValue(contentKey, options.compareContent);
+    // 保持默认会话原有的八个键，只在启用额外定位时保存可选项。
+    if (options.locateSizeDifferences)
+        settings->setValue(locateKey, true);
+    else
+        settings->remove(locateKey);
     settings->setValue(depthKey, options.maximumDepth);
     settings->setValue(bytesKey, options.compareFirstBytes);
     settings->setValue(timestampsKey, options.compareTimestamps);
