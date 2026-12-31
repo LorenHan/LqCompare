@@ -21,6 +21,13 @@ Use disposable left, right and ancestor directories. Build `test/folder/FolderRe
 15. Copy matching results as JSON. Check raw relative names, status, evidence, time comparison, exact byte counts and the first differing offset. Display reset clears all new filters without rescanning.
 16. Activate a file during a rescan, or replace a listed file with a directory and press Enter. Neither action opens an obsolete comparison. A fresh valid pair still opens once.
 
+### Reviewing paired changes
+
+- Choose **Modified files** to review files present on both sides with a proven difference. A size mismatch qualifies, including an empty file compared with a nonempty one. Unverified matching prefixes, orphans and type conflicts stay out of this view. Recompare after copying a change to confirm that the resolved file disappears.
+- Pair `SRC/Main.TxT` with `src/main.txt` by ignoring case during the scan, then enable **Match case** for display. Each original relative path finds the pair. A hybrid path such as `SRC/main.txt` finds nothing. **Exclude matches** excludes the whole pair when either path matches.
+- Sort by each pane's name and modification time. Names use the selected side's spelling, and timestamps preserve the precision supplied by the file system.
+- Copy the results as JSON. The shared `path` identifies the row. `leftPath` and `rightPath` contain the original relative names on the sides that exist. Valid `leftModifiedNs` and `rightModifiedNs` values are decimal strings in nanoseconds since the Unix epoch.
+
 ## Folder merge
 
 17. Filter a merge plan by a literal path fragment. Match counts exclude context folders, and selecting a context-only parent cannot trigger a subtree decision.

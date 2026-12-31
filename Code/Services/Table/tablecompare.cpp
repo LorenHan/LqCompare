@@ -450,6 +450,9 @@ double rowSimilarity(const Document &left, const Document &right, int leftRow, i
         // source length, so charge before doing them for a fuzzy candidate.
         if (*work < 0)
             return -1;
+        // 两个短记录都没有这个字段时，不能把它当作一次内容匹配。
+        if (!hasCell(left, leftRow, column.left) && !hasCell(right, rightRow, column.right))
+            continue;
         ++count;
         if (cellStatus(left, right, leftRow, rightRow, column) == CellStatus::Equal) {
             score += 1;
@@ -462,6 +465,37 @@ double rowSimilarity(const Document &left, const Document &right, int leftRow, i
             return -1;
     }
     return count ? score / count : -1;
+}
+
+// 大表只在单个已映射列内找双方唯一的值。它们决定先检查哪些候选，
+// 真正配对仍须通过整行相似度和相同的阈值。空字段不能作为定位依据。
+QVector<int> uniquePartners(const Document &left, const Document &right,
+                            const QVector<int> &leftRows, const QVector<int> &rightRows,
+                            const ColumnRule &column)
+{
+    QHash<QString, int> positions;
+    QVector<int> partners(leftRows.size(), -1);
+    for (int i = 0; i < leftRows.size(); ++i) {
+        const int row = leftRows.at(i);
+        if (!hasCell(left, row, column.left) || left.rows.at(row).at(column.left).isEmpty())
+            continue;
+        QString key;
+        appendValue(&key, left, row, column.left, column, false);
+        auto found = positions.find(key);
+        if (found == positions.end()) positions.insert(key, i);
+        else found.value() = -1;
+    }
+    for (const int row : rightRows) {
+        if (!hasCell(right, row, column.right) || right.rows.at(row).at(column.right).isEmpty())
+            continue;
+        QString key;
+        appendValue(&key, right, row, column.right, column, false);
+        const int index = positions.value(key, -1);
+        if (index < 0) continue;
+        int &match = partners[index];
+        match = match == -1 ? row : -2;
+    }
+    return partners;
 }
 
 void alignContent(const Document &left, const Document &right, const CompareOptions &options,
@@ -495,22 +529,39 @@ void alignContent(const Document &left, const Document &right, const CompareOpti
     qint64 remainingWork = 2000000;
     int remainingPairs = 200000;
     bool limitReached = false;
-    for (int l : leftRows) {
-        for (int r : rightRows) {
-            if (--remainingPairs < 0) {
-                limitReached = true;
-                break;
-            }
-            const double score = rowSimilarity(left, right, l, r, result->columns, &remainingWork);
-            if (remainingWork < 0) {
-                limitReached = true;
-                break;
-            }
-            if (score >= options.minimumSimilarity)
-                candidates.append({l, r, score});
+    const auto consider = [&](int l, int r) {
+        if (--remainingPairs < 0) {
+            limitReached = true;
+            return;
         }
-        if (limitReached)
-            break;
+        const double score = rowSimilarity(left, right, l, r, result->columns, &remainingWork);
+        if (remainingWork < 0) limitReached = true;
+        else if (score >= options.minimumSimilarity) candidates.append({l, r, score});
+    };
+    // 预算可能不足以遍历整个矩阵时，先让靠后的记录也有机会被检查。
+    // 每个文本字段最多采样两侧各 512 个字符，另计一次单元格访问。
+    QSet<QPair<int, int>> checked;
+    const qint64 pairs = qint64(leftRows.size()) * rightRows.size();
+    if (pairs > remainingPairs || pairs * result->columns.size() > remainingWork / 1025) {
+        for (const auto &column : result->columns) {
+            if (limitReached) break;
+            if (!participates(column) || column.left < 0 || column.right < 0) continue;
+            const auto partners = uniquePartners(left, right, leftRows, rightRows, column);
+            for (int i = 0; i < leftRows.size() && !limitReached; ++i) {
+                const int l = leftRows.at(i), r = partners.at(i);
+                if (r < 0 || checked.contains({l, r})) continue;
+                checked.insert({l, r});
+                consider(l, r);
+            }
+        }
+    }
+    for (int l : leftRows) {
+        if (limitReached) break;
+        for (int r : rightRows) {
+            if (!checked.isEmpty() && checked.contains({l, r})) continue;
+            consider(l, r);
+            if (limitReached) break;
+        }
     }
     std::sort(candidates.begin(), candidates.end(), [](const Candidate &a, const Candidate &b) {
         if (a.score != b.score)
@@ -556,6 +607,13 @@ bool alignKeys(const Document &left, const Document &right, Result *result, Pair
     };
     add(left, true, &leftGroups);
     add(right, false, &rightGroups);
+    const bool tolerant = std::any_of(result->columns.cbegin(), result->columns.cend(),
+        [](const ColumnRule &column) {
+            return column.role == ColumnRole::Compare && column.numeric && !column.compareFormatting
+                && (column.absoluteTolerance > 0 || column.relativeTolerance > 0);
+        });
+    qint64 toleranceWork = 2000000;
+    int tolerancePairs = 200000;
     int duplicateGroups = 0;
     for (const QString &key : keys) {
         const auto leftRows = leftGroups.value(key);
@@ -568,6 +626,22 @@ bool alignKeys(const Document &left, const Document &right, Result *result, Pair
                 pairing->rightDuplicate[row] = true;
         }
         matchExact(left, right, result->columns, leftRows, rightRows, pairing);
+        // 数值容差不满足传递性，不能直接编码进哈希键。先保留精确配对，
+        // 再在同一重复键内匹配容差下相等的记录，剩余记录保持原顺序。
+        if (tolerant && (leftRows.size() > 1 || rightRows.size() > 1)) {
+            for (int l : leftRows) {
+                if (toleranceWork < 0 || tolerancePairs < 0) break;
+                if (pairing->rightForLeft.at(l) >= 0) continue;
+                for (int r : rightRows) {
+                    if (--tolerancePairs < 0 || toleranceWork < 0) break;
+                    if (pairing->leftForRight.at(r) >= 0) continue;
+                    if (rowSimilarity(left, right, l, r, result->columns, &toleranceWork) == 1) {
+                        pairing->pair(l, r);
+                        break;
+                    }
+                }
+            }
+        }
         int rightPosition = 0;
         for (int l : leftRows) {
             if (pairing->rightForLeft.at(l) >= 0)
@@ -580,7 +654,9 @@ bool alignKeys(const Document &left, const Document &right, Result *result, Pair
         }
     }
     if (duplicateGroups)
-        result->warnings.append(QStringLiteral("%1 duplicate key group(s): every row was retained; exact content matches were paired before remaining rows in source order.").arg(duplicateGroups));
+        result->warnings.append(QStringLiteral("%1 duplicate key group(s): all records retained, equivalent rows first, then source order.").arg(duplicateGroups));
+    if (toleranceWork < 0 || tolerancePairs < 0)
+        result->warnings.append(QStringLiteral("Duplicate key tolerance work limit reached. Remaining records use source order."));
     return true;
 }
 

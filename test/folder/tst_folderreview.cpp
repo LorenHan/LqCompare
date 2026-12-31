@@ -56,6 +56,10 @@ private slots:
     void restoreGuard();
     void exclusionScope();
     void compareFilters();
+    void searchBothActualPaths();
+    void sortByDisplayedName();
+    void modifiedFilesOnly();
+    void sortByOriginalTime();
     void compareEvidence();
     void staleActivation();
     void mergeReview();
@@ -174,6 +178,157 @@ void FolderReview::compareFilters()
     QCOMPARE(view.leftTree()->selectionModel()->selectedRows().size(), 2);
     QCOMPARE(view.rightTree()->selectionModel()->selectedRows().size(), 0);
     QVERIFY(rescan.isEmpty());
+}
+
+void FolderReview::searchBothActualPaths()
+{
+    Fixture f;
+    QVERIFY(put(f.left + "/SRC/Main.TxT", "left"));
+    QVERIFY(put(f.right + "/src/main.txt", "right"));
+    QVERIFY(put(f.right + "/src/added.txt", ""));
+    Folder::Options options;
+    options.nameCaseSensitivity = Qt::CaseInsensitive;
+    FolderCompareView view;
+    const auto result = Folder::compare(f.left, f.right, options);
+    QCOMPARE(result.entries.size(), 3);
+    view.setResult(result);
+    auto *query = view.findChild<QLineEdit *>("folderPathFilter");
+    auto *mode = view.findChild<QComboBox *>("folderMatchMode");
+    auto *review = view.findChild<QComboBox *>("folderReviewFilter");
+    auto *matchCase = view.findChild<QCheckBox *>("folderMatchCase");
+    auto *invert = view.findChild<QCheckBox *>("folderInvertMatch");
+    auto *copy = view.findChild<QAction *>("folderCopyResultsJson");
+    QVERIFY(query && mode && review && matchCase && invert && copy);
+    QSignalSpy rescan(&view, &FolderCompareView::rescanRequested);
+    review->setCurrentText("Files");
+    matchCase->setChecked(true);
+    query->setText("src/main.txt");
+    QCOMPARE(view.visibleDifferenceCount(), 1);
+    copy->trigger();
+    const auto rows = clipboardJson().array();
+    QCOMPARE(rows.size(), 1);
+    const auto row = rows.first().toObject();
+    QCOMPARE(row.value("path").toString(), QString("SRC/Main.TxT"));
+    QCOMPARE(row.value("leftPath").toString(), QString("SRC/Main.TxT"));
+    QCOMPARE(row.value("rightPath").toString(), QString("src/main.txt"));
+    QVERIFY(row.value("nameCaseDifference").toBool());
+    query->setText(QDir::toNativeSeparators("src/main.txt"));
+    QCOMPARE(view.visibleDifferenceCount(), 1);
+    query->setText("SRC/main.txt");
+    QCOMPARE(view.visibleDifferenceCount(), 0);
+    query->setText("src/added.txt");
+    QCOMPARE(view.visibleDifferenceCount(), 1);
+    copy->trigger();
+    const auto added = clipboardJson().array().first().toObject();
+    QVERIFY(!added.contains("leftPath"));
+    QCOMPARE(added.value("rightPath").toString(), QString("src/added.txt"));
+    query->setText("SRC/added.txt");
+    QCOMPARE(view.visibleDifferenceCount(), 0);
+    mode->setCurrentText("Exact name");
+    query->setText("main.txt");
+    QCOMPARE(view.visibleDifferenceCount(), 1);
+    invert->setChecked(true);
+    copy->trigger();
+    QCOMPARE(clipboardJson().array().first().toObject(), added);
+    invert->setChecked(false);
+    mode->setCurrentText("Name wildcard");
+    query->setText("m?in.*");
+    QCOMPARE(view.visibleDifferenceCount(), 1);
+    mode->setCurrentText("Extension");
+    query->setText(".txt");
+    QCOMPARE(view.visibleDifferenceCount(), 2);
+    query->setText("TxT");
+    QCOMPARE(view.visibleDifferenceCount(), 1);
+    QVERIFY(rescan.isEmpty());
+}
+
+void FolderReview::sortByDisplayedName()
+{
+    Fixture f;
+    QVERIFY(put(f.left + "/Z.txt", "left"));
+    QVERIFY(put(f.left + "/a.txt", "left"));
+    QVERIFY(put(f.right + "/z.txt", "right"));
+    QVERIFY(put(f.right + "/A.txt", "right"));
+    Folder::Options options;
+    options.nameCaseSensitivity = Qt::CaseInsensitive;
+    FolderCompareView view;
+    view.setResult(Folder::compare(f.left, f.right, options));
+    auto *model = view.leftTree()->model();
+    QCOMPARE(model->rowCount(), 2);
+    view.leftTree()->sortByColumn(0, Qt::AscendingOrder);
+    QCOMPARE(model->index(0, 0).data().toString(), QString("Z.txt"));
+    view.rightTree()->sortByColumn(4, Qt::AscendingOrder);
+    QCOMPARE(model->index(0, 4).data().toString(), QString("A.txt"));
+    QCOMPARE(model->index(0, 0).data().toString(), QString("a.txt"));
+}
+
+void FolderReview::modifiedFilesOnly()
+{
+    Fixture f;
+    QVERIFY(put(f.left + "/src/value.txt", "value = 1"));
+    QVERIFY(put(f.right + "/src/value.txt", "value = 2"));
+    QVERIFY(put(f.left + "/empty", ""));
+    QVERIFY(put(f.right + "/empty", "new"));
+    QVERIFY(put(f.left + "/same", "same"));
+    QVERIFY(put(f.right + "/same", "same"));
+    QVERIFY(put(f.left + "/removed", "old"));
+    QVERIFY(put(f.right + "/added", "added"));
+    QVERIFY(put(f.left + "/type", "file"));
+    QVERIFY(QDir().mkpath(f.right + "/type"));
+    FolderCompareView view;
+    view.setResult(Folder::compare(f.left, f.right));
+    auto *review = view.findChild<QComboBox *>("folderReviewFilter");
+    auto *copy = view.findChild<QAction *>("folderCopyResultsJson");
+    QVERIFY(review && copy);
+    review->setCurrentText("Modified files");
+    QCOMPARE(view.visibleDifferenceCount(), 2);
+    copy->trigger();
+    const auto rows = clipboardJson().array();
+    QCOMPARE(rows.size(), 2);
+    QCOMPARE(rows.at(0).toObject().value("path").toString(), QString("empty"));
+    QCOMPARE(rows.at(1).toObject().value("path").toString(), QString("src/value.txt"));
+    view.selectAllDifferences();
+    QCOMPARE(view.leftTree()->selectionModel()->selectedRows().size(), 2);
+    Folder::Options options;
+    options.compareFirstBytes = 2;
+    view.setResult(Folder::compare(f.left, f.right, options));
+    QCOMPARE(view.visibleDifferenceCount(), 1);
+    QVERIFY(put(f.right + "/empty", ""));
+    view.setResult(Folder::compare(f.left, f.right));
+    QCOMPARE(view.visibleDifferenceCount(), 1);
+    copy->trigger();
+    QCOMPARE(clipboardJson().array().first().toObject().value("path").toString(), QString("src/value.txt"));
+}
+
+void FolderReview::sortByOriginalTime()
+{
+    Folder::Result result;
+    constexpr qint64 epoch = 1700000000000000000LL;
+    for (int i = 0; i < 3; ++i) {
+        Folder::Entry entry;
+        entry.relativePath = QString("file-%1").arg(i);
+        entry.left.info.name = entry.right.info.name = entry.relativePath;
+        entry.left.kind = entry.right.kind = Folder::Kind::File;
+        entry.left.info.exists = entry.right.info.exists = true;
+        entry.left.info.lastModified = Files::FileTime::fromNanosecondsSinceEpoch(epoch + 2 - i);
+        entry.right.info.lastModified = Files::FileTime::fromNanosecondsSinceEpoch(epoch + i);
+        entry.status = Folder::Status::Same;
+        entry.contentEvidence = Folder::ContentEvidence::ByteIdentical;
+        result.entries.append(entry);
+    }
+    FolderCompareView view;
+    view.setResult(result);
+    auto *model = view.leftTree()->model();
+    view.leftTree()->sortByColumn(2, Qt::AscendingOrder);
+    QCOMPARE(model->index(0, 0).data().toString(), QString("file-2"));
+    view.rightTree()->sortByColumn(6, Qt::AscendingOrder);
+    QCOMPARE(model->index(0, 0).data().toString(), QString("file-0"));
+    auto *copy = view.findChild<QAction *>("folderCopyResultsJson");
+    QVERIFY(copy);
+    copy->trigger();
+    const auto row = clipboardJson().array().first().toObject();
+    QCOMPARE(row.value("leftModifiedNs").toString(), QString::number(epoch + 2));
+    QCOMPARE(row.value("rightModifiedNs").toString(), QString::number(epoch));
 }
 
 void FolderReview::compareEvidence()

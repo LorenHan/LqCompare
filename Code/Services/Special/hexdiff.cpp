@@ -4,7 +4,9 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QTemporaryFile>
+#include <QtEndian>
 #include <algorithm>
 #include <limits>
 
@@ -166,6 +168,226 @@ Difference Comparison::previousDifference(qint64 offset) const
     const qint64 start = current.isValid() ? current.offset - 1 : offset - 1;
     return differenceAt(findBit(qMin(extent() - 1, start), true, false));
 }
+namespace {
+// 短区间按最少字节编辑次数对齐。大区间先通过两侧唯一的连续八字节定位，
+// 保留位置递增的锚点，逐段计算，避免全文件二次方内存开销。
+class ByteAligner {
+public:
+    ByteAligner(const QByteArray &a, const QByteArray &b, qint64 prefix)
+        : left(a), right(b), base(prefix) {}
+
+    AlignedChanges run()
+    {
+        if (qint64(left.size()) * right.size() <= MaxCells) {
+            gap(0, left.size(), 0, right.size());
+            return result;
+        }
+        result.approximate = true;
+        int pa = 0, pb = 0;
+        for (const auto &match : anchors()) {
+            if (match.first < pa || match.second < pb) continue;
+            gap(pa, match.first - pa, pb, match.second - pb);
+            pa = match.first + KeyBytes;
+            pb = match.second + KeyBytes;
+        }
+        gap(pa, left.size() - pa, pb, right.size() - pb);
+        return result;
+    }
+
+private:
+    static constexpr int KeyBytes = 8;
+    static constexpr int MaxCells = 262144;
+    int budget = 4 * 1024 * 1024;
+    const QByteArray &left, &right;
+    qint64 base;
+    AlignedChanges result;
+    AlignedRange previous{};
+
+    QVector<QPair<int, int>> anchors() const
+    {
+        const bool reverse = left.size() > right.size();
+        const auto &sample = reverse ? right : left;
+        const auto &target = reverse ? left : right;
+        constexpr int step = 32;
+        if (sample.size() < KeyBytes) return {};
+        struct Position { int sample = -1, target = -1; };
+        QHash<quint64, Position> locations;
+        locations.reserve(sample.size() / step + 1);
+        for (int i = 0; i + KeyBytes <= sample.size(); i += step) {
+            auto &position = locations[qFromLittleEndian<quint64>(sample.constData() + i)];
+            position.sample = position.sample == -1 ? i : -2;
+        }
+        for (int j = 0; j + KeyBytes <= target.size(); ++j) {
+            auto pos = locations.find(qFromLittleEndian<quint64>(target.constData() + j));
+            if (pos == locations.end() || pos->sample < 0) continue;
+            pos->target = pos->target == -1 ? j : -2;
+        }
+        QVector<QPair<int, int>> candidates;
+        QVector<int> tails, parents;
+        for (int i = 0; i + KeyBytes <= sample.size(); i += step) {
+            const auto pos = locations.value(qFromLittleEndian<quint64>(sample.constData() + i));
+            if (pos.sample != i || pos.target < 0) continue;
+            const auto it = std::lower_bound(tails.begin(), tails.end(), pos.target,
+                [&candidates](int index, int value) { return candidates.at(index).second < value; });
+            parents.append(it == tails.begin() ? -1 : *(it - 1));
+            if (it == tails.end()) tails.append(candidates.size());
+            else *it = candidates.size();
+            candidates.append({i, pos.target});
+        }
+        QVector<QPair<int, int>> matches(tails.size());
+        if (tails.isEmpty()) return matches;
+        int index = tails.last();
+        for (int i = matches.size() - 1; i >= 0; --i) {
+            auto pair = candidates.at(index);
+            if (reverse) std::swap(pair.first, pair.second);
+            matches[i] = pair;
+            index = parents.at(index);
+        }
+        return matches;
+    }
+
+    void add(int a, int n, int b, int m)
+    {
+        if (!n && !m) return;
+        if (!n) result.inserted += m;
+        else if (!m) result.deleted += n;
+        else result.modified += n;
+        const bool extend = result.totalRanges > 0 && previous.leftOffset + previous.leftLength == base + a
+            && previous.rightOffset + previous.rightLength == base + b
+            && (previous.leftLength == 0) == (n == 0) && (previous.rightLength == 0) == (m == 0);
+        if (extend) {
+            previous.leftLength += n;
+            previous.rightLength += m;
+            if (result.totalRanges <= Comparison::MaximumAlignedRanges) result.ranges.last() = previous;
+        } else {
+            previous = {base + a, n, base + b, m};
+            ++result.totalRanges;
+            if (result.totalRanges <= Comparison::MaximumAlignedRanges) result.ranges.append(previous);
+        }
+    }
+
+    // 重复数据可能没有唯一锚点。对两个对角线累计匹配数，在线性时间内找出
+    // 最能解释长度差的一次增删；仍有不确定的配对时明确提示。
+    void approximateGap(int a, int n, int b, int m)
+    {
+        const int common = qMin(n, m), extraA = n - common, extraB = m - common;
+        int best = 0, score = 0, split = 0;
+        if (n != m) {
+            for (int i = 0; i < common; ++i) {
+                score += left.at(a + i) == right.at(b + i);
+                score -= left.at(a + i + extraA) == right.at(b + i + extraB);
+                if (score > best) { best = score; split = i + 1; }
+            }
+        }
+        for (int i = 0; i < split; ++i)
+            if (left.at(a + i) != right.at(b + i)) add(a + i, 1, b + i, 1);
+        add(a + split, extraA, b + split, extraB);
+        for (int i = split; i < common; ++i)
+            if (left.at(a + extraA + i) != right.at(b + extraB + i))
+                add(a + extraA + i, 1, b + extraB + i, 1);
+    }
+
+    void gap(int a, int n, int b, int m)
+    {
+        while (n && m && left.at(a) == right.at(b)) { ++a; ++b; --n; --m; }
+        while (n && m && left.at(a + n - 1) == right.at(b + m - 1)) { --n; --m; }
+        if (!n || !m) { add(a, n, b, m); return; }
+        const qint64 cells = qint64(n) * m;
+        if (cells > MaxCells || cells > budget) { approximateGap(a, n, b, m); return; }
+        budget -= int(cells);
+        const int stride = m + 1;
+        QVector<int> matrix((n + 1) * stride);
+        const auto cost = [&](int i, int j) -> int & { return matrix[i * stride + j]; };
+        for (int i = 0; i <= n; ++i) cost(i, m) = n - i;
+        for (int j = 0; j <= m; ++j) cost(n, j) = m - j;
+        for (int i = n - 1; i >= 0; --i) {
+            for (int j = m - 1; j >= 0; --j) {
+                const int diagonal = cost(i + 1, j + 1) + (left.at(a + i) != right.at(b + j));
+                cost(i, j) = qMin(diagonal, 1 + qMin(cost(i + 1, j), cost(i, j + 1)));
+            }
+        }
+        int i = 0, j = 0;
+        while (i < n && j < m) {
+            if (left.at(a + i) == right.at(b + j)) { ++i; ++j; continue; }
+            const int next = cost(i, j) - 1;
+            const bool canInsert = cost(i, j + 1) == next;
+            const bool canDelete = cost(i + 1, j) == next;
+            if (canInsert && m - j > n - i) {
+                add(a + i, 0, b + j, 1);
+                ++j;
+            } else if (canDelete && (n - i > m - j || cost(i + 1, j + 1) != next)) {
+                add(a + i, 1, b + j, 0);
+                ++i;
+            } else if (cost(i + 1, j + 1) == next) {
+                add(a + i, 1, b + j, 1);
+                ++i; ++j;
+            } else {
+                add(a + i, 0, b + j, 1);
+                ++j;
+            }
+        }
+        add(a + i, n - i, b + j, m - j);
+    }
+};
+}
+
+AlignedChanges Comparison::alignedChanges(QString *error) const
+{
+    if (error) error->clear();
+    if (!m_data) {
+        fail(error, QStringLiteral("Open two binary snapshots first."));
+        return {};
+    }
+    if (m_data->first < 0) return {};
+    // 先从末尾剥离完全相同的后缀，单段插删即便跨页也不需载入整个文件。
+    const qint64 start = m_data->first;
+    qint64 a = size(true), b = size(false);
+    if (a == b) {
+        a = b = m_data->last + 1;
+    } else {
+        while (qMin(a, b) > start) {
+            const int count = int(qMin<qint64>(MaximumReadBytes, qMin(a, b) - start));
+            const auto x = read(true, a - count, count, error);
+            if (x.size() != count) return {};
+            const auto y = read(false, b - count, count, error);
+            if (y.size() != count) return {};
+            int k = count;
+            while (k > 0 && x.at(k - 1) == y.at(k - 1)) --k;
+            a -= count - k;
+            b -= count - k;
+            if (k) break;
+        }
+    }
+    if (a == start || b == start) {
+        AlignedChanges result;
+        result.ranges.append({start, a - start, start, b - start});
+        result.deleted = a - start;
+        result.inserted = b - start;
+        result.totalRanges = 1;
+        return result;
+    }
+    if (qMax(a, b) - start > MaximumAlignedWindow) {
+        fail(error, QStringLiteral("Aligned review supports up to 8 MiB per side between matching ends. Absolute offsets remain available."));
+        return {};
+    }
+    const auto window = [&](bool side, qint64 end) {
+        QByteArray bytes;
+        bytes.reserve(int(end - start));
+        for (qint64 i = start; i < end; i += MaximumReadBytes) {
+            const int count = int(qMin<qint64>(end - i, MaximumReadBytes));
+            const auto part = read(side, i, count, error);
+            if (part.size() != count) return QByteArray();
+            bytes.append(part);
+        }
+        return bytes;
+    };
+    const auto x = window(true, a);
+    if (x.isEmpty()) return {};
+    const auto y = window(false, b);
+    if (y.isEmpty()) return {};
+    return ByteAligner(x, y, start).run();
+}
+
 bool Comparison::parseOffset(const QString &text, qint64 *offset, QString *error)
 {
     QString value = text.trimmed();

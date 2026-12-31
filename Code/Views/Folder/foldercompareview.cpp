@@ -11,6 +11,7 @@
 #include <QColor>
 #include <QComboBox>
 #include <QDateTime>
+#include <QDir>
 #include <QDoubleSpinBox>
 #include <QEvent>
 #include <QFileDialog>
@@ -168,6 +169,13 @@ public:
     }
     int totalCount() const { return m_result.entries.size(); }
     int excludedCount() const { return m_result.excludedCount; }
+    QString sidePath(const Folder::Entry &entry, bool left) const
+    {
+        const auto &side = left ? entry.left : entry.right;
+        const auto &root = left ? m_result.leftRoot : m_result.rightRoot;
+        if (root.isEmpty() || side.info.path.isEmpty()) return entry.relativePath;
+        return QDir(root).relativeFilePath(QDir::fromNativeSeparators(side.info.path));
+    }
     bool matchesRoots(const Folder::Result &result) const
     {
         return m_result.leftRoot == result.leftRoot && m_result.rightRoot == result.rightRoot;
@@ -286,13 +294,13 @@ public:
             if (index.column() == TimeDelta)
                 return {}; // 差值由代理按精确符号与幅度排序。
             if (nameColumn)
-                return item->relativePath;
+                return side.info.name.isEmpty() ? item->relativePath.section('/', -1) : side.info.name;
             if (sizeColumn)
                 return side.exists() ? QVariant::fromValue<qulonglong>(side.info.size) : QVariant();
             if (index.column() == State)
                 return int(item->status);
             return side.info.lastModified.isValid()
-                ? QVariant(side.info.lastModified.millisecondsSinceEpoch()) : QVariant();
+                ? QVariant(side.info.lastModified.nanosecondsSinceEpoch()) : QVariant();
         }
         if (role != Qt::DisplayRole)
             return {};
@@ -366,7 +374,7 @@ private:
 namespace {
 enum class MatchMode { Path, Name, Wildcard, Suffix };
 enum class Review { All, Files, Directories, Links, CaseMismatch, Partial, EqualSizeChanged, SizeMismatch,
-                    LeftNewer, RightNewer, Empty };
+                    LeftNewer, RightNewer, Empty, Modified };
 
 bool matchesReview(const Folder::Entry &entry, Review review)
 {
@@ -376,6 +384,8 @@ bool matchesReview(const Folder::Entry &entry, Review review)
     switch (review) {
     case Review::All: return true;
     case Review::Files: return left.kind == Folder::Kind::File || right.kind == Folder::Kind::File;
+    case Review::Modified:
+        return pair && (entry.status == Folder::Status::Different || entry.status == Folder::Status::Conflict);
     case Review::Directories: return entry.isDirectory();
     case Review::Links: return left.kind == Folder::Kind::SymbolicLink || right.kind == Folder::Kind::SymbolicLink;
     case Review::CaseMismatch: return entry.nameCaseDifference;
@@ -409,7 +419,7 @@ public:
         m_review = review;
         m_sensitivity = matchCase ? Qt::CaseSensitive : Qt::CaseInsensitive;
         m_invert = invert;
-        m_pathFilter = text;
+        m_pathFilter = mode == MatchMode::Path ? QDir::fromNativeSeparators(text) : text;
         if (mode == MatchMode::Wildcard) {
             m_pattern = QRegularExpression(QRegularExpression::wildcardToRegularExpression(text),
                 matchCase ? QRegularExpression::NoPatternOption : QRegularExpression::CaseInsensitiveOption);
@@ -449,7 +459,7 @@ protected:
         const auto *entry = static_cast<const FolderTreeModel *>(sourceModel())->entry(index);
         if (!entry || !matchesReview(*entry, m_review)) return false;
         // 条件只作用于扫描结果。空查询不反选，不覆盖排除规则。
-        if (!m_pathFilter.isEmpty() && matchesPath(entry->relativePath) == m_invert)
+        if (!m_pathFilter.isEmpty() && matchesEntry(*entry) == m_invert)
             return false;
         if (m_hideExcluded && !index.data(FolderTreeModel::InComparisonRole).toBool())
             return false;
@@ -463,6 +473,17 @@ protected:
     }
 
 private:
+    bool matchesEntry(const Folder::Entry &entry) const
+    {
+        // 合并路径优先使用左侧拼写。区分大小写的搜索必须按各侧真实路径判断，
+        // 排除匹配项时也要先汇总两侧，再对整行反选。
+        if (m_sensitivity == Qt::CaseInsensitive || (!entry.left.exists() && !entry.right.exists()))
+            return matchesPath(entry.relativePath);
+        const auto *model = static_cast<const FolderTreeModel *>(sourceModel());
+        return (entry.left.exists() && matchesPath(model->sidePath(entry, true)))
+            || (entry.right.exists() && matchesPath(model->sidePath(entry, false)));
+    }
+
     bool matchesPath(const QString &path) const
     {
         if (m_mode == MatchMode::Path) return path.contains(m_pathFilter, m_sensitivity);
@@ -712,7 +733,7 @@ FolderCompareView::FolderCompareView(QWidget *parent) : QWidget(parent)
     m_pathFilter->setObjectName(QStringLiteral("folderPathFilter"));
     m_pathFilter->setClearButtonEnabled(true);
     m_pathFilter->setPlaceholderText(tr("Filter scan results"));
-    m_pathFilter->setToolTip(tr("Search relative paths, exact names, name patterns (*.txt) or extensions (tar.gz). "
+    m_pathFilter->setToolTip(tr("Search either side by relative path, exact name, pattern (*.txt) or extension (tar.gz). "
                                "Parent folders provide context. Display filters never change the scan scope."));
     pathLabel->setBuddy(m_pathFilter);
     pathToolbar->addWidget(pathLabel);
@@ -734,6 +755,7 @@ FolderCompareView::FolderCompareView(QWidget *parent) : QWidget(parent)
     m_reviewFilter->setObjectName("folderReviewFilter");
     m_reviewFilter->addItem(tr("All results"), int(Review::All));
     m_reviewFilter->addItem(tr("Files"), int(Review::Files));
+    m_reviewFilter->addItem(tr("Modified files"), int(Review::Modified));
     m_reviewFilter->addItem(tr("Folders"), int(Review::Directories));
     m_reviewFilter->addItem(tr("Symbolic links"), int(Review::Links));
     m_reviewFilter->addItem(tr("Name case differs"), int(Review::CaseMismatch));
@@ -1388,7 +1410,14 @@ void FolderCompareView::copyComparisonJson() const
         const auto &entry = *entryForIndex(index);
         QJsonObject row{{"path", entry.relativePath}, {"status", Folder::statusIdentifier(entry.status)},
             {"evidence", Folder::contentEvidenceIdentifier(entry.contentEvidence)},
-            {"time", Folder::timeRelationIdentifier(entry.timeRelation)}, {"inScope", entry.inComparison()}};
+            {"time", Folder::timeRelationIdentifier(entry.timeRelation)}, {"inScope", entry.inComparison()},
+            {"nameCaseDifference", entry.nameCaseDifference}};
+        if (entry.left.exists()) row.insert("leftPath", m_model->sidePath(entry, true));
+        if (entry.right.exists()) row.insert("rightPath", m_model->sidePath(entry, false));
+        const auto &leftTime = entry.left.info.lastModified;
+        const auto &rightTime = entry.right.info.lastModified;
+        if (leftTime.isValid()) row.insert("leftModifiedNs", QString::number(leftTime.nanosecondsSinceEpoch()));
+        if (rightTime.isValid()) row.insert("rightModifiedNs", QString::number(rightTime.nanosecondsSinceEpoch()));
         if (entry.left.kind == Folder::Kind::File) row.insert("leftBytes", QString::number(entry.left.info.size));
         if (entry.right.kind == Folder::Kind::File) row.insert("rightBytes", QString::number(entry.right.info.size));
         if (entry.firstDifference >= 0) row.insert("firstDifference", QString::number(entry.firstDifference));

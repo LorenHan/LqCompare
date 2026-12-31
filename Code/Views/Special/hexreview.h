@@ -264,7 +264,10 @@ public:
         zoom("hexZoomReset", tr("Reset font size"), 0);
 
         connect(session, &HexCompareSession::currentOffsetChanged, this, [this] {
-            if (!m_extending) m_anchor = -1;
+            if (!m_extending) {
+                m_anchor = -1;
+                m_alignedSelection = false;
+            }
             if (m_anchor >= 0) {
                 message(tr("%1 selection %2–%3 • %4 bytes")
                     .arg(left() ? tr("Left") : tr("Right"), address(start()), address(start() + length() - 1)).arg(length()));
@@ -272,11 +275,17 @@ public:
             inspect();
         });
         connect(session, &HexCompareSession::searchLeftSideChanged, this, [this] {
+            if (m_alignedSelection) {
+                m_alignedSelection = false;
+                m_anchor = -1;
+                repaintPanes();
+            }
             if (m_anchor >= 0) message(tr("Selection on %1: %2 bytes").arg(left() ? tr("left") : tr("right")).arg(length()));
         });
         connect(session, &HexCompareSession::comparisonChanged, this, [this] {
             ++m_generation;
             m_anchor = -1;
+            m_alignedSelection = false;
             m_marks.clear();
             refreshList();
             inspect();
@@ -294,7 +303,16 @@ public:
     bool colors = false, stripes = false, link = false;
     int grouping = 0, fontDelta = 0;
 
-    bool selected(qint64 pos) const { return m_anchor >= 0 && pos >= start() && pos < start() + length(); }
+    bool selected(bool side, qint64 pos) const
+    {
+        return m_anchor >= 0 && (!m_alignedSelection || side == left()) && pos >= start() && pos < start() + length();
+    }
+    // 对齐后的另一侧可能在完全不同的地址，绝对地址窗格仅高亮被激活的原文范围。
+    void selectAligned(bool side, const Hex::AlignedRange &range)
+    {
+        m_session->setSearchLeftSide(side);
+        select(side ? range.leftOffset : range.rightOffset, side ? range.leftLength : range.rightLength, true);
+    }
     bool bookmarked(qint64 pos) const { return m_marks.contains(pos); }
 
     void move(qint64 pos, bool extend)
@@ -371,12 +389,13 @@ private:
         m_feedback->setToolTip(text);
     }
 
-    void select(qint64 offset, qint64 count)
+    void select(qint64 offset, qint64 count, bool aligned = false)
     {
         if (offset < 0 || count <= 0 || count > snapshot().extent() - offset) {
             message(tr("Select at least one byte within the comparison."));
             return;
         }
+        m_alignedSelection = aligned;
         m_anchor = offset + count - 1;
         move(offset, true);
     }
@@ -561,6 +580,7 @@ private:
     qint64 m_anchor = -1;
     quint64 m_generation = 0;
     bool m_extending = false;
+    bool m_alignedSelection = false;
     bool m_individual = false;
     bool m_bigEndian = false;
 };

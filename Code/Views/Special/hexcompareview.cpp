@@ -2,6 +2,7 @@
 #include "hexcomparesession.h"
 #include "hexreview.h"
 #include <QAbstractScrollArea>
+#include <QAbstractTableModel>
 #include <QApplication>
 #include <QClipboard>
 #include <QComboBox>
@@ -21,9 +22,194 @@
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSplitter>
+#include <QTableView>
 #include <QVBoxLayout>
 
 namespace LqCompare {
+namespace {
+// 对齐列表独立于原始地址窗格。预览按可见行读取，跳转和选择仍使用快照原始地址。
+class HexAlignedModel : public QAbstractTableModel {
+public:
+    HexAlignedModel(HexCompareSession *session, QObject *parent)
+        : QAbstractTableModel(parent), m_session(session) {}
+
+    void reload(bool enabled)
+    {
+        beginResetModel();
+        m_error.clear();
+        m_changes = enabled && m_session && m_session->comparison().isLoaded()
+            ? m_session->comparison().alignedChanges(&m_error) : Hex::AlignedChanges();
+        filter();
+        endResetModel();
+    }
+
+    void setModifiedOnly(bool on)
+    {
+        beginResetModel();
+        m_modifiedOnly = on;
+        filter();
+        endResetModel();
+    }
+
+    QString summary() const
+    {
+        if (!m_error.isEmpty()) return m_error;
+        if (!m_session || !m_session->comparison().isLoaded()) return tr("Open two binary files.");
+        QString label = tr("Aligned bytes • %1 modified • %2 inserted • %3 deleted")
+            .arg(m_changes.modified).arg(m_changes.inserted).arg(m_changes.deleted);
+        if (m_changes.approximate) label += tr(" • Approximate pairing");
+        if (truncated()) label += tr(" • First %1 of %2 ranges").arg(m_changes.ranges.size()).arg(m_changes.totalRanges);
+        return label;
+    }
+
+    int rowCount(const QModelIndex &parent = {}) const override { return parent.isValid() ? 0 : m_indices.size(); }
+    int columnCount(const QModelIndex &parent = {}) const override { return parent.isValid() ? 0 : 7; }
+    QVariant headerData(int section, Qt::Orientation orientation, int role) const override
+    {
+        if (orientation != Qt::Horizontal || role != Qt::DisplayRole) return {};
+        switch (section) {
+        case 0: return tr("Change");
+        case 1: return tr("Left offset");
+        case 2: return tr("Left bytes");
+        case 3: return tr("Before");
+        case 4: return tr("Right offset");
+        case 5: return tr("Right bytes");
+        case 6: return tr("After");
+        }
+        return {};
+    }
+
+    const Hex::AlignedRange &range(int row) const { return m_changes.ranges.at(m_indices.at(row)); }
+    QVariant data(const QModelIndex &index, int role) const override
+    {
+        if (!index.isValid() || role != Qt::DisplayRole || !m_session) return {};
+        const auto &item = range(index.row());
+        if (index.column() == 0) return kind(item);
+        const bool left = index.column() <= 3;
+        const auto offset = left ? item.leftOffset : item.rightOffset;
+        const auto count = left ? item.leftLength : item.rightLength;
+        if (index.column() == 1 || index.column() == 4)
+            return QStringLiteral("0x") + QString::number(offset, 16).toUpper();
+        if (index.column() == 2 || index.column() == 5) return count;
+        if (!count) return QStringLiteral("—");
+        const auto preview = m_session->comparison().read(left, offset, int(qMin<qint64>(count, 8)));
+        if (preview.isEmpty()) return tr("Read error");
+        return QString::fromLatin1(preview.toHex(' ').toUpper()) + (count > 8 ? QStringLiteral(" …") : QString());
+    }
+
+    bool canCopy() const { return !truncated() && !m_indices.isEmpty(); }
+    QString csv() const
+    {
+        QString text = QStringLiteral("Change,LeftOffset,LeftLength,RightOffset,RightLength\r\n");
+        for (int i : m_indices) {
+            const auto &item = m_changes.ranges.at(i);
+            text += QStringLiteral("%1,%2,%3,%4,%5\r\n").arg(kind(item))
+                .arg(item.leftOffset).arg(item.leftLength).arg(item.rightOffset).arg(item.rightLength);
+        }
+        return text;
+    }
+
+private:
+    static QString kind(const Hex::AlignedRange &item)
+    {
+        if (!item.leftLength) return QStringLiteral("Insert");
+        if (!item.rightLength) return QStringLiteral("Delete");
+        return QStringLiteral("Modify");
+    }
+    bool truncated() const { return m_changes.totalRanges > m_changes.ranges.size(); }
+    void filter()
+    {
+        m_indices.clear();
+        for (int i = 0; i < m_changes.ranges.size(); ++i) {
+            const auto &item = m_changes.ranges.at(i);
+            if (!m_modifiedOnly || (item.leftLength && item.rightLength)) m_indices.append(i);
+        }
+    }
+
+    QPointer<HexCompareSession> m_session;
+    Hex::AlignedChanges m_changes;
+    QVector<int> m_indices;
+    QString m_error;
+    bool m_modifiedOnly = false;
+};
+
+void addAlignedReview(HexCompareSession *session, HexReview *review, QHBoxLayout *toolbar,
+                      QVBoxLayout *layout, QWidget *parent)
+{
+    auto *show = new QCheckBox(HexCompareView::tr("Aligned edits"), parent);
+    show->setObjectName("hexAlignedEdits");
+    show->setToolTip(HexCompareView::tr("Find insertions and deletions by matching content. The panes keep absolute offsets."));
+    toolbar->insertWidget(toolbar->count() - 1, show);
+    auto *panel = new QWidget(parent);
+    auto *box = new QVBoxLayout(panel);
+    box->setContentsMargins(0, 0, 0, 0);
+    auto *bar = new QHBoxLayout;
+    auto *summary = new QLabel(panel);
+    summary->setObjectName("hexAlignedSummary");
+    summary->setTextFormat(Qt::PlainText);
+    summary->setWordWrap(true);
+    auto *only = new QCheckBox(HexCompareView::tr("Modified only"), panel);
+    only->setObjectName("hexModifiedOnly");
+    auto *copy = new QPushButton(HexCompareView::tr("Copy aligned CSV"), panel);
+    copy->setObjectName("hexCopyAligned");
+    bar->addWidget(summary, 1);
+    bar->addWidget(only);
+    bar->addWidget(copy);
+    box->addLayout(bar);
+    auto *table = new QTableView(panel);
+    auto *model = new HexAlignedModel(session, table);
+    table->setObjectName("hexAlignedRanges");
+    table->setToolTip(HexCompareView::tr("Double-click a side to select its original bytes. A zero length marks a gap."));
+    table->setModel(model);
+    table->verticalHeader()->hide();
+    table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    table->setMaximumHeight(165);
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table->setSelectionMode(QAbstractItemView::SingleSelection);
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setAlternatingRowColors(true);
+    table->setWordWrap(false);
+    box->addWidget(table);
+    layout->addWidget(panel);
+
+    QObject::connect(model, &QAbstractItemModel::modelReset, panel, [model, summary, copy, table] {
+        summary->setText(model->summary());
+        copy->setEnabled(model->canCopy());
+        table->setVisible(model->rowCount() > 0);
+    });
+    QObject::connect(copy, &QPushButton::clicked, model, [model] {
+        if (model->canCopy()) QApplication::clipboard()->setText(model->csv());
+    });
+    QObject::connect(table, &QTableView::activated, session, [session, review, model](const QModelIndex &index) {
+        if (!index.isValid() || session->state() != CompareSession::State::Open) return;
+        const auto item = model->range(index.row());
+        const bool preferLeft = index.column() == 0 ? session->searchLeftSide() : index.column() <= 3;
+        const bool left = item.leftLength && (!item.rightLength || preferLeft);
+        review->selectAligned(left, item);
+    });
+    const auto update = [panel, model, show] {
+        panel->setVisible(show->isChecked());
+        model->reload(show->isChecked());
+    };
+    show->setChecked(session->sessionSettings()->value("hex.alignedEdits", false).toBool());
+    only->setChecked(session->sessionSettings()->value("hex.modifiedOnly", false).toBool());
+    model->setModifiedOnly(only->isChecked());
+    update();
+    QObject::connect(show, &QCheckBox::toggled, session, [session, update](bool enabled) {
+        session->sessionSettings()->setValue("hex.alignedEdits", enabled);
+        update();
+    });
+    QObject::connect(only, &QCheckBox::toggled, session, [session, model](bool enabled) {
+        session->sessionSettings()->setValue("hex.modifiedOnly", enabled);
+        model->setModifiedOnly(enabled);
+    });
+    QObject::connect(session, &HexCompareSession::comparisonChanged, panel, update);
+    QObject::connect(session, &CompareSession::stateChanged, model, [model](CompareSession::State state) {
+        if (state == CompareSession::State::Closed) model->reload(false);
+    });
+}
+}
+
 // 只读取可见行。滚动条按行计数，512 MiB 的比较上限确保行号在 int 范围内。
 class HexPane : public QAbstractScrollArea {
 public:
@@ -110,7 +296,7 @@ protected:
                 const int byteIndex = row * widthBytes() + col;
                 const bool exists = pos < comparison.size(m_left);
                 const bool changed = comparison.differs(pos);
-                const bool selected = m_review->selected(pos);
+                const bool selected = m_review->selected(m_left, pos);
                 const QRect hexRect(hexColumn(col) * cw - xShift, top, 2 * cw + 1, rh);
                 const QRect asciiRect(asciiStart + col * cw - xShift, top, cw, rh);
                 if (selected || changed) {
@@ -524,6 +710,7 @@ HexCompareView::HexCompareView(HexCompareSession *session, QWidget *parent) : QW
     auto *splitter = new QSplitter(this);
     auto *review = new HexReview(session, splitter, layout, copyFeedback, query, searchKind, this);
     toolbar->insertWidget(toolbar->count() - 1, review);
+    addAlignedReview(session, review, toolbar, layout, this);
     const auto panel = [splitter, session, review](bool left, HexPane **pane) {
         auto *container = new QWidget(splitter);
         auto *box = new QVBoxLayout(container); box->setContentsMargins(0, 0, 0, 0);

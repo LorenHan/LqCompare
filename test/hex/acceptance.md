@@ -45,6 +45,14 @@ Each entry includes a manual check and the corresponding automated test. Keyboar
 30. **Keyboard pane activation** (fix). Tab into the right pane and verify search and copy target that side even without a mouse click. `keyboardFocusChoosesSide`
 31. **Byte classification colors** (Colors, HEX-009). Enable class colors and alternating rows. Compare equal control, printable and high bytes, then check difference highlighting takes precedence. `geometryAndDisplay` covers settings and rendering. Verify colors visually.
 
+## Aligned review
+
+Enable **Aligned edits** on the toolbar to inspect content-based ranges next to the absolute-offset panes. The table shows the real offsets, byte lengths and first eight bytes on each side. A zero-length side is a gap. Double-click its counterpart to select the original bytes. **Modified only** hides insertion and deletion ranges. **Copy aligned CSV** uses the visible filter and decimal byte offsets.
+
+The alignment reads the open snapshots. Matching ends and pure gaps are handled across pages. More complex windows support up to 8 MiB per side after trimming common ends. The summary marks approximate pairing when alignment uses sampled matching blocks or the linear fallback. Counts cover the full window. The list shows the first 4,096 ranges before filtering and disables CSV when truncated.
+
+Check `alignedSingleGap`, `alignedReviewNavigatesSourceOffsets`, `alignedSparseEditsAndMultipleShifts`, `alignedRepeatedBytesAndLimits` and `alignedRandomEditsRoundTrip`.
+
 ## Bounds and test execution
 
 Range extraction, clipboard payloads and statistics accept at most 1 MiB. Search uses at most 4,096 bytes. The browser shows its first 256 entries and the total. The CSV report refuses more than 4,096 regions. Missing bytes are never padded. See `oversizedSelection`, `emptyComparisonAndClose` and `boundedRegionEnumeration`.
