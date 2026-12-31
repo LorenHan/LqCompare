@@ -1,4 +1,6 @@
 #include <QtTest>
+#include "../reviewcapture.h"
+#include <QDoubleSpinBox>
 #include <QAction>
 #include <QCheckBox>
 #include <QComboBox>
@@ -245,6 +247,14 @@ private slots:
         const auto probe = view.findChild<QLabel *>("pictureInspector")->text();
         QVERIFY2(probe.contains("Left (36, 34) / aligned right (39, 36)"), qPrintable(probe));
         QVERIFY(probe.contains("|ΔRGBA| (0, 0, 0, 59)"));
+        if (!qEnvironmentVariableIsEmpty("LQCOMPARE_GALLERY")) {
+            view.resize(1460, 835);
+            view.show();
+            view.findChild<QComboBox *>("pictureMode")->setCurrentIndex(3);
+            view.findChild<QDoubleSpinBox *>("pictureZoom")->setValue(640);
+            invoke(&view, "picturePeakPixel");
+            QVERIFY(captureReview(&view, "14-picture.png"));
+        }
         invoke(&view, "pictureDetails");
         QVERIFY(view.findChild<QLabel *>("pictureChannelStats")->text().contains("1 alpha only"));
         const auto path = dir.filePath("offset.json");

@@ -104,7 +104,16 @@ bool matchesScanned(const Fingerprint &now, const Folder::Side &side) {
     if (!now.error.isEmpty() || now.kind != side.kind) return false;
     return !now.exists() || (now.size == side.info.size
         && now.modifiedNs == side.info.lastModified.nanosecondsSinceEpoch()
+        && (!side.info.created.isValid() || now.createdNs == side.info.created.nanosecondsSinceEpoch())
         && now.attributes == int(side.info.attributes));
+}
+Fingerprint displayMetadata(const Folder::Side &side) {
+    // 仅供排除项或冲突项展示，不重新打开受保护的路径。
+    Fingerprint out;
+    out.kind = side.kind;
+    out.size = side.info.size;
+    out.error = side.error;
+    return out;
 }
 QString safePath(const QString &root, const QString &relative, const Files::FileSystem &fs) {
     if (!validRelative(relative)) return QStringLiteral("相对路径不安全");
@@ -290,6 +299,11 @@ Plan makePlan(const Folder::Result &scan, const Options &options, const Baseline
     if (!options.excludedPaths.isEmpty()) plan.warnings << QStringLiteral("已按排除条件限定范围；排除项在两侧均受删除保护。");
     QSet<QString> names;
     QSet<QString> blockedParents;
+    QHash<QString, QString> baselineNames;
+    if (options.mode == Mode::TwoWay && plan.baselineUsed) {
+        for (auto it = baseline->entries.cbegin(); it != baseline->entries.cend(); ++it)
+            baselineNames.insert(it.key().normalized(QString::NormalizationForm_C).toCaseFolded(), it.key());
+    }
     auto entries = scan.entries;
     std::sort(entries.begin(), entries.end(), [](const Folder::Entry &a, const Folder::Entry &b) { return a.relativePath < b.relativePath; });
     for (const auto &entry : entries) {
@@ -305,27 +319,47 @@ Plan makePlan(const Folder::Result &scan, const Options &options, const Baseline
         if (names.contains(normalized)) { plan.error = QStringLiteral("名称大小写或 Unicode 规范形式冲突：%1").arg(entry.relativePath); return plan; }
         names.insert(normalized);
         Item item; item.relativePath = entry.relativePath;
-        if (excluded(item.relativePath, options)) {
-            assign(item, Action::Skip, "excluded", QStringLiteral("范围排除：两侧均不复制、不删除")); plan.items << item; continue;
-        }
-        if (blockedParents.contains(parentPath(item.relativePath))) {
-            blockedParents.insert(item.relativePath);
-            assign(item, Action::Conflict, "parent-conflict", QStringLiteral("父路径存在类型冲突，子项不执行")); plan.items << item; continue;
+        const bool isExcluded = excluded(item.relativePath, options);
+        const bool blocked = blockedParents.contains(parentPath(item.relativePath));
+        if (isExcluded || blocked || entry.nameCaseDifference) {
+            item.left = displayMetadata(entry.left);
+            item.right = displayMetadata(entry.right);
+            if (item.right.exists())
+                item.rightDisplayPath = QDir(plan.rightRoot).relativeFilePath(entry.right.info.path);
+            if (isExcluded) {
+                assign(item, Action::Skip, "excluded", QStringLiteral("Excluded on both sides."));
+            } else {
+                blockedParents.insert(item.relativePath);
+                if (blocked) assign(item, Action::Conflict, "parent-conflict", QStringLiteral("Resolve the parent folder conflict first."));
+                else assign(item, Action::Conflict, "name-case-conflict",
+                            QStringLiteral("Left name %1 differs in case from right name %2.").arg(entry.left.info.name, entry.right.info.name));
+            }
+            plan.items << item;
+            continue;
         }
         const auto leftSafe = safePath(plan.leftRoot, item.relativePath, *fs);
         const auto rightSafe = safePath(plan.rightRoot, item.relativePath, *fs);
         item.left = fingerprint(pathFor(plan, item, true), *fs, cancelled);
         item.right = fingerprint(pathFor(plan, item, false), *fs, cancelled);
-        if (!matchesScanned(item.left, entry.left) || !matchesScanned(item.right, entry.right)) {
+        const bool same = sameContent(item.left, item.right);
+        // 长度和时间可以保持不变。扫描中的字节关系和当前摘要矛盾时必须重新预演。
+        const bool changed = item.left.kind == Folder::Kind::File && item.right.kind == Folder::Kind::File
+            && ((entry.contentEvidence == Folder::ContentEvidence::ByteIdentical && !same)
+                || (entry.contentEvidence == Folder::ContentEvidence::ByteDifferent && same));
+        if (changed || !matchesScanned(item.left, entry.left) || !matchesScanned(item.right, entry.right)) {
             plan.error = QStringLiteral("扫描后条目变化或读取失败：%1，请重新预演").arg(item.relativePath); return plan;
         }
         const bool unsupported = item.left.kind == Folder::Kind::SymbolicLink || item.right.kind == Folder::Kind::SymbolicLink
             || item.left.kind == Folder::Kind::Other || item.right.kind == Folder::Kind::Other;
-        if (unsupported || entry.nameCaseDifference || !leftSafe.isEmpty() || !rightSafe.isEmpty()
+        const auto previousName = baselineNames.value(normalized);
+        if (unsupported || !leftSafe.isEmpty() || !rightSafe.isEmpty()
             || (item.left.exists() && item.right.exists() && item.left.kind != item.right.kind)) {
             assign(item, Action::Conflict, "unsupported-type", QStringLiteral("类型冲突、符号链接或特殊文件：需手动处理，不跟随链接"));
-        } else if (sameContent(item.left, item.right)) {
+        } else if (same) {
             assign(item, Action::Skip, "equal", QStringLiteral("内容相同，无需同步"));
+        } else if (!previousName.isEmpty() && previousName != item.relativePath) {
+            assign(item, Action::Conflict, "baseline-name-conflict",
+                   QStringLiteral("Baseline name %1 changed to %2.").arg(previousName, item.relativePath));
         } else if (options.mode != Mode::TwoWay) {
             const bool toLeft = options.direction == Direction::RightToLeft;
             const auto &source = toLeft ? item.right : item.left;
@@ -369,7 +403,10 @@ Plan makePlan(const Folder::Result &scan, const Options &options, const Baseline
 
 Plan preview(const QString &leftRoot, const QString &rightRoot, const Options &options,
              const Baseline *baseline, const std::atomic_bool *cancelled, const Folder::Progress &progress) {
-    return makePlan(Folder::compare(leftRoot, rightRoot, {}, cancelled, progress), options, baseline, cancelled);
+    Folder::Options scanOptions;
+    // 匹配大小写不同的路径，以便单独列为冲突。多对一重名仍由扫描器拒绝。
+    scanOptions.nameCaseSensitivity = Qt::CaseInsensitive;
+    return makePlan(Folder::compare(leftRoot, rightRoot, scanOptions, cancelled, progress), options, baseline, cancelled);
 }
 
 QString selectionError(const Plan &plan, int *blockedIndex) {
@@ -557,8 +594,7 @@ Report Executor::execute(const Plan &plan, const Confirmation &confirmation,
         const auto &item = plan.items.at(index);
         ItemResult result; result.item = item;
         if (!item.selected || !isActionable(item.action)) {
-            result.message = item.action == Action::Conflict ? QStringLiteral("未解决冲突，保留两侧")
-                : item.selected ? item.reason : QStringLiteral("按预演清单跳过");
+            result.message = isActionable(item.action) ? QStringLiteral("Unchecked in the preview.") : item.reason;
             if (isActionable(item.action) || item.action == Action::Conflict || item.reasonCode != QLatin1String("equal")) allSelected = false;
         } else if (stopped(cancelled) || journalFailed) {
             result.outcome = Outcome::Cancelled; result.message = QStringLiteral("取消后未执行"); report.cancelled = true; allSelected = false;

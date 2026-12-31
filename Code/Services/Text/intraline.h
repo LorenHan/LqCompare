@@ -129,7 +129,9 @@ inline InlineResult inlineChanges(const QString &left, const QString &right)
     while (suffix && (!InlineDetail::boundary(left, a, left.size() - suffix)
                       || !InlineDetail::boundary(right, b, right.size() - suffix))) --suffix;
     if (shorter == begin + suffix) return middle(false);
-    if (qMax(left.size(), right.size()) - begin - suffix > 65536) return middle(true);
+    // 中段长度与下方字素比较共用上限，避免稀疏标点编辑被合并成整段。
+    constexpr int maximumWork = 262144;
+    if (qMax(left.size(), right.size()) - begin - suffix > maximumWork) return middle(true);
 
     const auto l = InlineDetail::offsets(left, a, begin, left.size() - suffix);
     const auto r = InlineDetail::offsets(right, b, begin, right.size() - suffix);
@@ -138,7 +140,7 @@ inline InlineResult inlineChanges(const QString &left, const QString &right)
     // 只存可达对角线，长行上相隔很远的几处小改动也可以独立着色。
     constexpr int maxEdits = 512;
     if (qAbs(n - m) > maxEdits) return middle(true);
-    int budget = 262144;
+    int budget = maximumWork;
     QVector<QVector<int>> trace;
     int edits = -1;
     for (int d = 0; d <= qMin(n + m, maxEdits) && edits < 0; ++d) {

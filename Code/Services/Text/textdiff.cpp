@@ -1,9 +1,12 @@
 #include "textdiff.h"
+#include "intraline.h"
 #include "linesimilarity.h"
 
+#include <QBitArray>
 #include <QHash>
 #include <QPair>
 #include <QSet>
+#include <QVarLengthArray>
 #include <algorithm>
 
 namespace LqCompare { namespace Text {
@@ -256,11 +259,62 @@ QStringList lineFeatures(const QString &text)
         const auto token = text.mid(start, length);
         if (!features.contains(token)) features.append(token);
     }
+    // 生成代码中的序号可能在长标识符或多层条件之后，前几个单词常常完全相同。
+    for (int i = 0; i < text.size() && features.size() < 14;) {
+        if (!text[i].isDigit()) { ++i; continue; }
+        const int start = i++;
+        while (i < text.size() && text[i].isDigit()) ++i;
+        if (i - start < 2 || i - start > 32) continue;
+        const auto digits = QLatin1Char('#') + text.mid(start, i - start);
+        if (!features.contains(digits)) features.append(digits);
+    }
+    // 对短表达式保留操作符所在的位置和长度。标点本身变化时仍能找到同形候选。
+    if (text.size() <= 80) {
+        QString shape = text;
+        bool hasOperator = false;
+        for (auto &ch : shape)
+            if (!ch.isLetterOrNumber() && !ch.isSpace() && ch != '_') {
+                ch = QLatin1Char('.');
+                hasOperator = true;
+            }
+        if (hasOperator) features.append(QLatin1Char('=') + shape);
+    }
     return features;
 }
 
+int sparseScore(const QString &source, const QString &target, int threshold, qint64 &budget)
+{
+    const int shorter = qMin(source.size(), target.size());
+    const qint64 total = qint64(source.size()) + target.size();
+    if (total > budget) return -1;
+    if (source == target) return 100;
+    const auto percentage = [total](int common) { return int((200LL * common + total / 2) / total); };
+    if (!isSimilarEnough(percentage(shorter), threshold)) return -1;
+    int prefix = 0, suffix = 0;
+    while (prefix < shorter && source[prefix] == target[prefix]) ++prefix;
+    while (suffix < shorter - prefix &&
+           source[source.size() - 1 - suffix] == target[target.size() - 1 - suffix]) ++suffix;
+    const int common = prefix + suffix;
+    const qint64 work = qint64(source.size() - common) * (target.size() - common) + total + 1;
+    if (work <= budget && work <= 4000000) {
+        budget -= work;
+        return lineSimilarityPercent(source, target);
+    }
+    // 两个远隔的字符变化会让整段 LCS 矩阵超限。用有界行内差异确认公共子序列，
+    // 即使结果只保留部分公共片段，分值也是保守下界，不能把不同的行算成百分之百相同。
+    const qint64 bounded = total + 262144;
+    if (bounded > budget) return -1;
+    budget -= bounded;
+    const auto changes = inlineChanges(source, target);
+    if (changes.changes.isEmpty()) return 100;
+    int matched = source.size();
+    for (const auto &change : changes.changes) matched -= change.leftLength;
+    return qMin(99, percentage(matched));
+}
+
 QVector<SimilarityPair> sparsePairs(const QVector<QString> &a, const QVector<QString> &b,
-                                    const Range &range, int threshold, qint64 &budget)
+                                    const Range &range, int threshold, qint64 &budget,
+                                    bool uniqueIdentifiersOnly = false)
 {
     const bool flip = range.n > range.m;
     const int n = flip ? range.m : range.n, m = flip ? range.n : range.m;
@@ -277,6 +331,7 @@ QVector<SimilarityPair> sparsePairs(const QVector<QString> &a, const QVector<QSt
     QHash<QString, Occurrence> index;
     for (int i = 0; i < n; ++i) {
         for (const auto &feature : lineFeatures(text(true, i))) {
+            if (uniqueIdentifiersOnly && (feature.size() < 4 || !feature.at(0).isLetter())) continue;
             if (index.size() >= 200000 && !index.contains(feature)) continue;
             ++index[feature].smallCount;
         }
@@ -286,6 +341,7 @@ QVector<SimilarityPair> sparsePairs(const QVector<QString> &a, const QVector<QSt
         for (const auto &feature : lineFeatures(text(false, j))) {
             auto it = index.find(feature);
             if (it == index.end()) continue;
+            if (uniqueIdentifiersOnly && it->smallCount != 1) continue;
             ++it->largeCount;
             if (it->largeCount > it->smallCount) continue;
             if (it->last < 0) it->last = j;
@@ -297,31 +353,29 @@ QVector<SimilarityPair> sparsePairs(const QVector<QString> &a, const QVector<QSt
     for (int i = 0; i < n && budget > 0; ++i) {
         const auto source = text(true, i);
         QVector<int> candidates;
+        QVarLengthArray<int, 16> unique;
         for (const auto &feature : lineFeatures(source)) {
             auto hit = index.find(feature);
             if (hit == index.end() || hit->smallCount != hit->largeCount) continue;
             const int j = hit->earlier.isEmpty() ? hit->last : hit->earlier.takeLast();
             if (!candidates.contains(j)) candidates.append(j);
+            if (hit->smallCount == 1) unique.append(j);
         }
         // 补上从首尾两端对齐的候选，重复行没有唯一标识符时仍能保留连续的改写。
-        if (!candidates.contains(i)) candidates.append(i);
-        if (!candidates.contains(m - n + i)) candidates.append(m - n + i);
+        if (!uniqueIdentifiersOnly) {
+            if (!candidates.contains(i)) candidates.append(i);
+            if (!candidates.contains(m - n + i)) candidates.append(m - n + i);
+        }
         int best = -1, bestScore = -1;
         for (const int j : candidates) {
             const auto target = text(false, j);
-            const int shorter = qMin(source.size(), target.size());
-            int prefix = 0, suffix = 0;
-            while (prefix < shorter && source[prefix] == target[prefix]) ++prefix;
-            while (suffix < shorter - prefix &&
-                   source[source.size() - 1 - suffix] == target[target.size() - 1 - suffix]) ++suffix;
-            const int common = prefix + suffix;
-            const qint64 work = qint64(source.size() - common) * (target.size() - common)
-                              + source.size() + target.size() + 1;
-            if (work > budget) continue;
-            budget -= work;
-            const int score = lineSimilarityPercent(source, target);
-            if (score > bestScore && isSimilarEnough(score, threshold)) {
-                bestScore = score;
+            if (uniqueIdentifiersOnly && source == target) continue;
+            const int score = sparseScore(source, target, threshold, budget);
+            if (!isSimilarEnough(score, threshold)) continue;
+            // 相似度接近时优先两侧各出现一次的标识符，重复模板不能挤掉原记录。
+            const int rank = score + (unique.contains(j) ? 4 : 0);
+            if (rank > bestScore) {
+                bestScore = rank;
                 best = j;
             }
         }
@@ -434,6 +488,68 @@ public:
     }
 };
 
+// 相同函数体可能先对到了新加的函数，导致真正修改的签名落到另一段。
+// 只在已配对行还出现在增删区间时尝试重新定位，且必须保留短侧每个原有相同行。
+void refineRepeatedLines(const QVector<QString> &a, const QVector<QString> &b, AlignmentBuilder &builder,
+                         Alignment alignment, int threshold)
+{
+    if (builder.limited || builder.ranges.size() < 2 || a.size() == b.size()) return;
+    const bool flip = a.size() > b.size();
+    const auto &larger = flip ? a : b;
+    const auto changed = [flip](const Range &range) { return !range.equal && (flip ? range.m : range.n); };
+    if (std::none_of(builder.ranges.cbegin(), builder.ranges.cend(), changed)) return;
+    QSet<QString> unpaired;
+    for (const auto &range : builder.ranges) {
+        if (range.equal) continue;
+        const int start = flip ? range.a : range.b;
+        const int length = flip ? range.n : range.m;
+        for (int j = 0; j < length; ++j) unpaired.insert(larger.at(start + j));
+    }
+    bool ambiguous = false;
+    for (const auto &range : builder.ranges) {
+        if (!range.equal) continue;
+        for (int i = 0; i < range.n && !ambiguous; ++i)
+            ambiguous = unpaired.contains(a.at(range.a + i));
+        if (ambiguous) break;
+    }
+    if (!ambiguous) return;
+    unpaired.clear();
+
+    qint64 budget = similarityPairingBudget();
+    const auto anchors = sparsePairs(a, b, {0, a.size(), 0, b.size(), false}, qMax(65, threshold), budget, true);
+    if (anchors.isEmpty()) return;
+    AlignmentBuilder segment;
+    segment.budget = builder.budget;
+    QVector<Range> ranges;
+    int ai = 0, bi = 0;
+    const auto appendUntil = [&](int x, int y) {
+        if (alignment == Alignment::Patience)
+            Patience{a, b, &segment}.run(ai, x - ai, bi, y - bi);
+        else Myers{a, b, &segment}.run(ai, x - ai, bi, y - bi);
+        ranges += segment.ranges;
+        segment.ranges.clear();
+    };
+    for (const auto &anchor : anchors) {
+        appendUntil(anchor.left, anchor.right);
+        if (segment.limited) return;
+        ranges.append({anchor.left, 1, anchor.right, 1, false});
+        ai = anchor.left + 1;
+        bi = anchor.right + 1;
+    }
+    appendUntil(a.size(), b.size());
+    if (segment.limited) return;
+    QBitArray retained(qMin(a.size(), b.size()));
+    for (const auto &range : ranges)
+        if (range.equal)
+            for (int i = 0; i < range.n; ++i) retained.setBit((flip ? range.b : range.a) + i);
+    for (const auto &range : builder.ranges) {
+        if (!range.equal) continue;
+        for (int i = 0; i < range.n; ++i)
+            if (!retained.testBit((flip ? range.b : range.a) + i)) return;
+    }
+    builder.ranges.swap(ranges);
+}
+
 // 表里具名的那一条是不是「已实现」。`availableAlignments()` 与 `compare()` 的取值
 // 兜底都用它，避免两处各写一遍过滤条件（写歪一处就会出现「下拉里没有它、
 // 但传进来照样算」这种半可选状态）。
@@ -492,6 +608,8 @@ Result compare(const QVector<Line> &left, const QVector<Line> &right, const Comp
         break;
     }
     if (builder.limited) recoverEqualLines(a, b, builder);
+    if (options.alignSimilarLines)
+        refineRepeatedLines(a, b, builder, selected, options.similarityThreshold);
     qint64 sparseBudget = similarityPairingBudget();
     Result result;
     result.alignmentLimited = builder.limited;
@@ -526,12 +644,21 @@ Result compare(const QVector<Line> &left, const QVector<Line> &right, const Comp
                                                      options, options.similarityThreshold);
         if (plan.limited) {
             result.similarityPairingLimited = true;
-            // 等长大段保留原有按位对齐契约。不等长时只把找到的配对视为修改。
-            if (range.n == range.m && options.similarityThreshold == defaultSimilarityThreshold()) {
+            // 等长也可能两端分别有等量的删除和新增，不能直接把整段算作逐行修改。
+            plan.pairs = sparsePairs(a, b, range, options.similarityThreshold, sparseBudget);
+            if (range.n == range.m && !plan.pairs.isEmpty()
+                && options.similarityThreshold == defaultSimilarityThreshold()
+                && std::all_of(plan.pairs.cbegin(), plan.pairs.cend(),
+                               [](const SimilarityPair &pair) { return pair.left == pair.right; })) {
+                // 没有任何错位证据时保持等长大段原有的按位回退约定。
                 addBlock(Change::Replace, range.a, range.n, range.b, range.m);
                 continue;
             }
-            plan.pairs = sparsePairs(a, b, range, options.similarityThreshold, sparseBudget);
+        } else if (range.n != range.m && !plan.pairs.isEmpty()) {
+            // 新增的同模板记录可能只改了编号，比真正更新了值的旧记录更像原文。
+            // 全部短侧行都有保序的唯一标识符时才覆盖分数最优的普通配对。
+            const auto anchors = sparsePairs(a, b, range, qMax(65, options.similarityThreshold), sparseBudget, true);
+            if (anchors.size() == qMin(range.n, range.m)) plan.pairs = anchors;
         }
         // 按配对结果铺块。删除永远排在新增之前，且左右两侧的行下标都只增不减——
         // 于是「块首尾相接铺满两侧」这条不变量（`Tests/Text` 的快照用例逐块断言它）

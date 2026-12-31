@@ -15,6 +15,7 @@ constexpr int SampleLimit = 256 * 1024;
 constexpr int MaxLines = 256;
 constexpr int MaxLineLength = 1024;
 constexpr int MaximumCandidates = 250000;
+constexpr int MaximumPairsPerLine = 32 * 32;
 
 struct Candidate {
     int entry;
@@ -219,13 +220,24 @@ Relocations findRelocations(const Result &scan, Qt::CaseSensitivity names, const
         if (p.left == i && p.right >= 0) pair(i, p.right, PairEvidence::SameName, -1);
     }
 
-    // 只对有共同正文的文件计分。出现过多的公共行不用于生成候选。
-    QHash<QByteArray, QVector<int>> postings;
+    // 按一行在两侧产生的组合数限制候选。交换目录后，33 对 1 仍是相同的 33 对。
+    struct Occurrences {
+        int leftCount = 0;
+        QVector<int> rightIndices;
+        bool overLimit() const { return rightIndices.size() > MaximumPairsPerLine / leftCount; }
+    };
+    QHash<QByteArray, Occurrences> postings;
+    for (const auto &item : left) {
+        if (cancelled(stop)) { review.cancelled = true; return review; }
+        if (!item.available) continue;
+        for (const auto &line : item.lines) ++postings[line].leftCount;
+    }
     for (int j = 0; j < right.size(); ++j) {
+        if (cancelled(stop)) { review.cancelled = true; return review; }
         if (!right[j].available) continue;
         for (const auto &line : right[j].lines) {
-            auto &hits = postings[line];
-            if (hits.size() <= 32) hits.append(j);
+            auto hits = postings.find(line);
+            if (hits != postings.end() && !hits->overLimit()) hits->rightIndices.append(j);
         }
     }
     QVector<Best> bestLeft(left.size()), bestRight(right.size());
@@ -237,8 +249,8 @@ Relocations findRelocations(const Result &scan, Qt::CaseSensitivity names, const
         for (const auto &line : left[i].lines) {
             const auto hits = postings.constFind(line);
             if (hits == postings.constEnd()) continue;
-            if (hits->size() > 32) { review.limited = true; continue; }
-            for (int j : *hits) {
+            if (hits->overLimit()) { review.limited = true; continue; }
+            for (int j : hits->rightIndices) {
                 if (visited.contains(j)) continue;
                 visited.insert(j);
                 if (--budget < 0) break;

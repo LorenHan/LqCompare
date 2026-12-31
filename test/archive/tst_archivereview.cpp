@@ -1,4 +1,5 @@
 #include "archivecompareview.h"
+#include "../reviewcapture.h"
 #include "archivecomparesession.h"
 
 #include <QtTest>
@@ -139,6 +140,10 @@ private slots:
         QVERIFY(summary->text().contains("2 size or CRC changes"));
         review->setCurrentText("Size or CRC changes");
         QCOMPARE(visible(table), (QStringList{"crc.txt", "size.txt"}));
+        view.resize(1440, 460);
+        view.show();
+        table->selectRow(0);
+        QVERIFY(captureReview(&view, "13-archive.png"));
         view.setComparison(Archive::compare(right, left));
         QCOMPARE(visible(table), (QStringList{"crc.txt", "size.txt"}));
         review->setCurrentText("Removed files");

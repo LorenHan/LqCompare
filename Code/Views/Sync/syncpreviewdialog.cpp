@@ -25,6 +25,7 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QSaveFile>
+#include <QSet>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
@@ -198,6 +199,8 @@ class SyncPreviewDialog::Private
 {
 public:
     enum class Work { None, Preview, Execute, Recovery, BaselineRead, BaselineWrite };
+    enum class Scope { All, Changes, Conflicts, Overwrites, Deletions, Excluded };
+    enum class Uncheck { Deletions, Overwrites, Hidden };
     explicit Private(SyncPreviewDialog *owner) : q(owner), executor(std::make_shared<Sync::Executor>()) {}
     SyncPreviewDialog *q;
     QLineEdit *left = nullptr;
@@ -215,6 +218,12 @@ public:
     QPushButton *cancelButton = nullptr;
     QPushButton *exportButton = nullptr;
     QPushButton *reviewButton = nullptr;
+    QLineEdit *planPath = nullptr;
+    QComboBox *planScope = nullptr;
+    QLabel *planCount = nullptr;
+    QPushButton *showAll = nullptr;
+    QPushButton *uncheckHidden = nullptr;
+    int hiddenSelected = 0;
     QLineEdit *reportPath = nullptr;
     QCheckBox *reportProblems = nullptr;
     QPushButton *copyReport = nullptr;
@@ -272,9 +281,10 @@ public:
     void updateControls();
     void updateSummary();
     void renderPlan();
+    void filterPlan();
     void renderReport();
     void filterReport();
-    void uncheckRisk(bool deletes);
+    void uncheckRisk(Uncheck mode);
     void copyPlanJson() const;
     void copyReportJson() const;
     void finishPreview();
@@ -360,15 +370,51 @@ void SyncPreviewDialog::Private::build()
     review->addSeparator();
     auto *copyPlan = review->addAction(tr("Copy plan as JSON"));
     copyPlan->setObjectName("syncCopyPlanJson");
-    QObject::connect(keep, &QAction::triggered, q, [this] { uncheckRisk(true); });
-    QObject::connect(preserve, &QAction::triggered, q, [this] { uncheckRisk(false); });
+    QObject::connect(keep, &QAction::triggered, q, [this] { uncheckRisk(Uncheck::Deletions); });
+    QObject::connect(preserve, &QAction::triggered, q, [this] { uncheckRisk(Uncheck::Overwrites); });
     QObject::connect(copyPlan, &QAction::triggered, q, [this] { copyPlanJson(); });
     buttons->addWidget(reviewButton);
     buttons->addStretch(); buttons->addWidget(cancelButton); layout->addLayout(buttons);
     summaryLabel = new QLabel(QStringLiteral("请先生成预演。"), q);
-    summaryLabel->setWordWrap(true); summaryLabel->setTextFormat(Qt::PlainText); layout->addWidget(summaryLabel);
+    summaryLabel->setWordWrap(true); summaryLabel->setTextFormat(Qt::PlainText);
     tabs = new QTabWidget(q);
-    auto *splitter = new QSplitter(Qt::Horizontal, tabs);
+    tabs->setObjectName("syncTabs");
+    auto *previewPage = new QWidget(tabs);
+    auto *previewLayout = new QVBoxLayout(previewPage);
+    previewLayout->setContentsMargins(0, 4, 0, 0);
+    previewLayout->addWidget(summaryLabel);
+    auto *planTools = new QHBoxLayout;
+    planScope = new QComboBox(previewPage);
+    planScope->setObjectName("syncPlanScope");
+    planScope->addItem(tr("All items"), int(Scope::All));
+    planScope->addItem(tr("Changes"), int(Scope::Changes));
+    planScope->addItem(tr("Conflicts"), int(Scope::Conflicts));
+    planScope->addItem(tr("Overwrites"), int(Scope::Overwrites));
+    planScope->addItem(tr("Deletions"), int(Scope::Deletions));
+    planScope->addItem(tr("Excluded"), int(Scope::Excluded));
+    planPath = new QLineEdit(previewPage);
+    planPath->setObjectName("syncPlanPath");
+    planPath->setClearButtonEnabled(true);
+    planPath->setPlaceholderText(tr("Filter the plan by relative path"));
+    planCount = new QLabel(previewPage);
+    showAll = new QPushButton(tr("Show all"), previewPage);
+    showAll->setObjectName("syncShowAll");
+    uncheckHidden = new QPushButton(tr("Uncheck hidden"), previewPage);
+    uncheckHidden->setObjectName("syncUncheckHidden");
+    planTools->addWidget(planScope);
+    planTools->addWidget(planPath, 1);
+    planTools->addWidget(planCount);
+    planTools->addWidget(showAll);
+    planTools->addWidget(uncheckHidden);
+    previewLayout->addLayout(planTools);
+    QObject::connect(planPath, &QLineEdit::textChanged, q, [this] { filterPlan(); });
+    QObject::connect(planScope, QOverload<int>::of(&QComboBox::currentIndexChanged), q, [this] { filterPlan(); });
+    QObject::connect(showAll, &QPushButton::clicked, q, [this] {
+        planScope->setCurrentIndex(0);
+        planPath->clear();
+    });
+    QObject::connect(uncheckHidden, &QPushButton::clicked, q, [this] { uncheckRisk(Uncheck::Hidden); });
+    auto *splitter = new QSplitter(Qt::Horizontal, previewPage);
     auto makeTree = [splitter](const QString &name, const QStringList &headers) {
         auto *tree = new QTreeWidget(splitter); tree->setObjectName(name);
         tree->setHeaderLabels(headers); tree->setAlternatingRowColors(true);
@@ -388,7 +434,9 @@ void SyncPreviewDialog::Private::build()
         side->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
     }
     splitter->setStretchFactor(0, 1); splitter->setStretchFactor(1, 4); splitter->setStretchFactor(2, 1);
-    splitter->setSizes({210, 760, 210}); tabs->addTab(splitter, QStringLiteral("同步预演"));
+    splitter->setSizes({210, 760, 210});
+    previewLayout->addWidget(splitter, 1);
+    tabs->addTab(previewPage, tr("Sync preview"));
     auto *reportPage = new QWidget(tabs); auto *reportLayout = new QVBoxLayout(reportPage);
     reportLabel = new QLabel(QStringLiteral("尚未执行。"), reportPage);
     reportLabel->setTextFormat(Qt::PlainText); reportLabel->setWordWrap(true); reportLayout->addWidget(reportLabel);
@@ -413,6 +461,11 @@ void SyncPreviewDialog::Private::build()
     reportTree->setHeaderLabels({QStringLiteral("结果"), QStringLiteral("相对路径"), QStringLiteral("覆盖备份位置"),
                                 QStringLiteral("回收站位置"), QStringLiteral("说明")});
     reportTree->setAlternatingRowColors(true); reportTree->setUniformRowHeights(true);
+    reportTree->setTextElideMode(Qt::ElideMiddle);
+    reportTree->setColumnWidth(0, 130);
+    reportTree->setColumnWidth(1, 230);
+    reportTree->setColumnWidth(2, 320);
+    reportTree->setColumnWidth(3, 220);
     reportLayout->addWidget(reportTree);
     auto *recover = new QHBoxLayout;
     backupChoices = new QComboBox(reportPage); backupChoices->setMinimumContentsLength(30);
@@ -472,7 +525,11 @@ void SyncPreviewDialog::Private::build()
         const auto path = QFileDialog::getExistingDirectory(q, QStringLiteral("选择右目录"), right->text());
         if (!path.isEmpty()) right->setText(path);
     });
-    QObject::connect(previewButton, &QPushButton::clicked, q, [this] { q->startPreview(); });
+    QObject::connect(tabs, &QTabWidget::currentChanged, q, [this] { updateControls(); });
+    QObject::connect(previewButton, &QPushButton::clicked, q, [this] {
+        tabs->setCurrentIndex(0);
+        q->startPreview();
+    });
     QObject::connect(executeButton, &QPushButton::clicked, q, [this] { q->executePlan(); });
     QObject::connect(cancelButton, &QPushButton::clicked, q, &SyncPreviewDialog::cancelOperation);
     QObject::connect(planTree, &QTreeWidget::itemChanged, q, [this](QTreeWidgetItem *item, int column) { itemChanged(item, column); });
@@ -538,11 +595,19 @@ void SyncPreviewDialog::Private::updateControls()
     bool selected = false;
     for (const auto &item : plan.items) if (item.selected && Sync::isActionable(item.action)) { selected = true; break; }
     const auto blocked = Sync::selectionError(plan);
-    executeButton->setEnabled(work == Work::None && validPlan && plan.executable() && selected && !confirming && blocked.isEmpty());
+    const bool reviewing = work == Work::None && validPlan && !confirming && tabs->currentIndex() == 0;
+    if (!validPlan) planCount->clear();
+    planScope->setEnabled(reviewing);
+    planPath->setEnabled(reviewing);
+    showAll->setEnabled(reviewing && (planScope->currentIndex() != 0 || !planPath->text().isEmpty()));
+    uncheckHidden->setEnabled(reviewing && hiddenSelected > 0);
+    executeButton->setEnabled(reviewing && plan.executable() && selected && blocked.isEmpty() && !hiddenSelected);
     executeButton->setToolTip(!validPlan ? QStringLiteral("请先生成完整预演") : QStringLiteral("仅执行已勾选项；冲突不会自动解决"));
     if (!blocked.isEmpty()) executeButton->setToolTip(blocked);
-    exportButton->setEnabled(work == Work::None && validPlan);
-    reviewButton->setEnabled(work == Work::None && validPlan && !confirming);
+    if (validPlan && hiddenSelected) executeButton->setToolTip(tr("Show all items or uncheck hidden actions before running this plan."));
+    if (tabs->currentIndex() != 0) executeButton->setToolTip(tr("Open the preview to review the next plan."));
+    exportButton->setEnabled(reviewing);
+    reviewButton->setEnabled(reviewing);
     cancelButton->setEnabled(work == Work::Preview || work == Work::Execute);
     planTree->setEnabled(work == Work::None && validPlan);
     restoreButton->setEnabled(work == Work::None && backupChoices->count() > 0 && !confirming);
@@ -573,7 +638,7 @@ void SyncPreviewDialog::Private::updateSummary()
     const auto blocked = Sync::selectionError(plan);
     if (!blocked.isEmpty()) text += '\n' + blocked;
     summaryLabel->setText(text);
-    updateControls();
+    filterPlan();
 }
 
 void SyncPreviewDialog::Private::addSide(QTreeWidget *tree, const Sync::Item &item, bool onLeft,
@@ -581,7 +646,8 @@ void SyncPreviewDialog::Private::addSide(QTreeWidget *tree, const Sync::Item &it
 {
     const auto &fingerprint = onLeft ? item.left : item.right;
     if (!fingerprint.exists()) return;
-    const auto parts = item.relativePath.split('/', Qt::SkipEmptyParts);
+    const auto &displayPath = !onLeft && !item.rightDisplayPath.isEmpty() ? item.rightDisplayPath : item.relativePath;
+    const auto parts = displayPath.split('/', Qt::SkipEmptyParts);
     QString path;
     QTreeWidgetItem *parent = nullptr;
     for (const auto &part : parts) {
@@ -595,7 +661,7 @@ void SyncPreviewDialog::Private::addSide(QTreeWidget *tree, const Sync::Item &it
     }
     if (parent) {
         parent->setText(1, kindText(fingerprint));
-        parent->setToolTip(0, absolutePath(onLeft ? plan.leftRoot : plan.rightRoot, item.relativePath));
+        parent->setToolTip(0, absolutePath(onLeft ? plan.leftRoot : plan.rightRoot, displayPath));
         if (!fingerprint.error.isEmpty()) parent->setToolTip(1, fingerprint.error);
     }
 }
@@ -674,7 +740,53 @@ void SyncPreviewDialog::Private::renderPlan()
     updateSummary();
 }
 
-void SyncPreviewDialog::Private::uncheckRisk(bool deletes)
+void SyncPreviewDialog::Private::filterPlan()
+{
+    const QSignalBlocker blocker(planTree);
+    const auto scope = Scope(planScope->currentData().toInt());
+    const auto path = QDir::fromNativeSeparators(planPath->text());
+    const bool filtered = scope != Scope::All || !path.isEmpty();
+    hiddenSelected = 0;
+    int visibleCount = 0;
+    for (int i = 0; i < planTree->topLevelItemCount(); ++i) {
+        auto *section = planTree->topLevelItem(i);
+        int shown = 0;
+        // 同方向的父目录必定排在子项前。逆序扫描，让被筛出的新增文件保留其必需的建目录动作。
+        QSet<QString> requiredParents;
+        for (int j = section->childCount() - 1; j >= 0; --j) {
+            auto *row = section->child(j);
+            const auto &item = plan.items.at(row->data(0, Qt::UserRole).toInt());
+            const bool matches = scope == Scope::All
+                || (scope == Scope::Changes && item.action != Sync::Action::Skip)
+                || (scope == Scope::Conflicts && item.action == Sync::Action::Conflict)
+                || (scope == Scope::Overwrites && overwrites(item))
+                || (scope == Scope::Deletions && isDeletion(item.action))
+                || (scope == Scope::Excluded && item.reasonCode == QLatin1String("excluded"));
+            const bool create = item.action == Sync::Action::CreateLeftDirectory || item.action == Sync::Action::CreateRightDirectory;
+            const bool visible = (matches && item.relativePath.contains(path, Qt::CaseInsensitive))
+                || (create && requiredParents.contains(item.relativePath));
+            if (visible && !path.isEmpty() && (create || item.action == Sync::Action::CopyLeftToRight
+                                                       || item.action == Sync::Action::CopyRightToLeft)) {
+                const int slash = item.relativePath.lastIndexOf('/');
+                if (slash > 0) requiredParents.insert(item.relativePath.left(slash));
+            }
+            row->setHidden(!visible);
+            if (visible) ++shown;
+            else if (item.selected) ++hiddenSelected;
+        }
+        visibleCount += shown;
+        section->setHidden(!shown);
+        // 组复选框会影响隐藏的子项；筛选期间只允许逐项勾选。
+        if (section->flags().testFlag(Qt::ItemIsAutoTristate))
+            section->setFlags(section->flags().setFlag(Qt::ItemIsUserCheckable, !filtered));
+    }
+    QString counts = tr("%1 of %2 items").arg(visibleCount).arg(plan.items.size());
+    if (hiddenSelected) counts += tr("  |  %1 checked actions hidden").arg(hiddenSelected);
+    planCount->setText(counts);
+    updateControls();
+}
+
+void SyncPreviewDialog::Private::uncheckRisk(Uncheck mode)
 {
     if (!validPlan || confirming || work != Work::None) return;
     const QSignalBlocker blocker(planTree);
@@ -683,7 +795,9 @@ void SyncPreviewDialog::Private::uncheckRisk(bool deletes)
         for (int j = 0; j < section->childCount(); ++j) {
             auto *row = section->child(j);
             auto &item = plan.items[row->data(0, Qt::UserRole).toInt()];
-            if (item.selected && (deletes ? isDeletion(item.action) : overwrites(item))) {
+            if (item.selected && ((mode == Uncheck::Deletions && isDeletion(item.action))
+                || (mode == Uncheck::Overwrites && overwrites(item))
+                || (mode == Uncheck::Hidden && row->isHidden()))) {
                 item.selected = false;
                 row->setCheckState(0, Qt::Unchecked);
             }
@@ -698,6 +812,7 @@ void SyncPreviewDialog::Private::copyPlanJson() const
     QJsonArray rows;
     for (const auto &item : plan.items) {
         rows.append(QJsonObject{{"path", item.relativePath}, {"action", actionId(item.action)},
+            {"rightPath", item.rightDisplayPath.isEmpty() ? item.relativePath : item.rightDisplayPath},
             {"selected", item.selected}, {"reason", item.reasonCode}, {"overwrite", overwrites(item)},
             {"leftSha256", QString::fromLatin1(item.left.sha256)}, {"rightSha256", QString::fromLatin1(item.right.sha256)}});
     }
@@ -768,7 +883,7 @@ void SyncPreviewDialog::Private::finishPreview()
         validPlan = plan.executable();
         canSaveCommon = validPlan && Sync::commonBaseline(plan).complete;
         renderPlan();
-        status->setText(validPlan ? QStringLiteral("预演完成；尚未写入文件。请审阅勾选项后确认执行。")
+        status->setText(validPlan ? tr("Preview ready. Review the checked actions in Sync preview before running the plan.")
                                   : QStringLiteral("无法执行此计划：") + (plan.error.isEmpty() ? QStringLiteral("预演未完成，请重新预演。") : plan.error));
         emit q->previewReady();
     } else if (!obsolete) {
@@ -791,7 +906,11 @@ void SyncPreviewDialog::Private::renderReport()
         for (int col = 0; col < failure->columnCount(); ++col)
             failure->setForeground(col, QBrush(QColor(180, 35, 35)));
     }
+    bool hasBackup = false;
+    bool hasTrash = false;
     for (const auto &result : report.items) {
+        if (!result.backupPath.isEmpty()) hasBackup = true;
+        if (!result.trashedPath.isEmpty()) hasTrash = true;
         auto *row = new QTreeWidgetItem(reportTree, {outcomeText(result.outcome), result.item.relativePath,
                                                    result.backupPath, result.trashedPath, result.message});
         row->setData(0, Qt::UserRole, result.outcome == Sync::Outcome::Failed || result.outcome == Sync::Outcome::Cancelled);
@@ -799,6 +918,7 @@ void SyncPreviewDialog::Private::renderReport()
         if (result.outcome == Sync::Outcome::Failed)
             for (int col = 0; col < row->columnCount(); ++col) row->setForeground(col, QBrush(QColor(180, 35, 35)));
         if (result.hasVerifiedBackup()) {
+            row->setIcon(0, q->style()->standardIcon(QStyle::SP_DialogApplyButton));
             const int index = backups.size(); backups.push_back(result);
             backupChoices->addItem(result.item.relativePath + QStringLiteral(" — ") + result.backupPath, index);
         }
@@ -806,10 +926,15 @@ void SyncPreviewDialog::Private::renderReport()
             canUndo = true; lastTrashTarget = result.targetPath; lastTrashLocation = result.trashedPath;
         }
     }
-    reportLabel->setText(QStringLiteral("完成 %1 项，失败 %2 项%3。%4\n备份目录：%5")
-        .arg(report.succeededCount()).arg(report.failedCount())
-        .arg(report.cancelled ? QStringLiteral("（已取消，已完成操作保留）") : QString())
-        .arg(report.error).arg(report.backupDirectory) + QStringLiteral("\n恢复日志：") + report.journalPath);
+    reportTree->setColumnHidden(2, !hasBackup);
+    reportTree->setColumnHidden(3, !hasTrash);
+    if (report.journalPath.isEmpty()) {
+        reportLabel->setText(tr("No files were written. %1").arg(report.error));
+    } else {
+        const QString summary = report.cancelled ? tr("Cancelled. %1 completed, %2 failed.") : tr("%1 completed, %2 failed.");
+        reportLabel->setText(summary.arg(report.succeededCount()).arg(report.failedCount()) + ' ' + report.error
+                             + tr("\nBackup folder  %1\nRecovery log  %2").arg(report.backupDirectory, report.journalPath));
+    }
     reportLabel->setToolTip(report.text());
     tabs->setCurrentIndex(1);
 }
@@ -969,7 +1094,7 @@ void SyncPreviewDialog::cancelOperation()
 bool SyncPreviewDialog::executePlan()
 {
     if (isBusy() || d->confirming || !d->validPlan || !d->plan.executable()) return false;
-    if (!Sync::selectionError(d->plan).isEmpty()) return false;
+    if (d->tabs->currentIndex() != 0 || d->hiddenSelected || !Sync::selectionError(d->plan).isEmpty()) return false;
     const auto plan = d->plan;
     const auto summary = Sync::summarize(plan);
     if (summary.copies + summary.directories + summary.deletions == 0) return false;
@@ -979,7 +1104,7 @@ bool SyncPreviewDialog::executePlan()
         .arg(plan.leftRoot, plan.rightRoot, summary.text());
     d->confirming = true; d->updateControls();
     const auto stillCurrent = [&] {
-        return !isBusy() && d->validPlan && generation == d->generation
+        return !isBusy() && d->validPlan && d->tabs->currentIndex() == 0 && !d->hiddenSelected && generation == d->generation
             && digest == Sync::confirmationDigest(d->plan);
     };
     const bool accepted = d->confirm(ConfirmationKind::Execute, description);

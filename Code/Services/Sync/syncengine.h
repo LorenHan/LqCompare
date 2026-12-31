@@ -51,6 +51,7 @@ struct Item {
     Fingerprint left;
     Fingerprint right;
     bool selected = false;
+    QString rightDisplayPath; // 仅展示大小写不同的右侧路径，禁止用它执行写入。
 };
 
 struct Plan {

@@ -1,4 +1,5 @@
 #include "hexcomparesession.h"
+#include "../reviewcapture.h"
 
 #include <QtTest>
 #include <QAbstractScrollArea>
@@ -437,6 +438,17 @@ private slots:
             QCOMPARE(changes.ranges.at(1).leftOffset, qint64(reverse ? 8050 : 5600));
             QCOMPARE(changes.ranges.at(1).rightOffset, qint64(reverse ? 5600 : 8050));
             QCOMPARE(changes.ranges.at(3).leftOffset, qint64(reverse ? 13430 : 11000));
+            if (!reverse) {
+                f.view->resize(1510, 780);
+                f.widget<QCheckBox>("hexAlignedEdits")->click();
+                auto *table = f.widget<QTableView>("hexAlignedRanges");
+                QCOMPARE(table->model()->rowCount(), 4);
+                table->activated(table->model()->index(1, 1));
+                QVERIFY(captureReview(f.view.data(), "12-hex-alignment.png"));
+                f.widget<QCheckBox>("hexModifiedOnly")->click();
+                QCOMPARE(table->model()->rowCount(), 2);
+                QVERIFY(captureReview(f.view.data(), "12b-hex-modified.png"));
+            }
         }
     }
 

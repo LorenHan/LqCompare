@@ -1,6 +1,9 @@
 #include "syncpreviewdialog.h"
 #include <QtTest>
+#include <QComboBox>
+#include <QLineEdit>
 #include <QPushButton>
+#include <QTabWidget>
 #include <QTreeWidget>
 
 using namespace LqCompare;
@@ -73,6 +76,363 @@ QTreeWidgetItem *rowFor(SyncPreviewDialog &dialog, const QString &path)
 class SyncReview : public QObject {
     Q_OBJECT
 private slots:
+    void showCaseDifferences()
+    {
+        Fixture f;
+        Sync::Options options;
+        options.mode = Sync::Mode::TwoWay;
+        for (const auto &root : {f.left, f.right}) {
+            writeFile(root + "/Docs/Notes.txt", "shared");
+            writeFile(root + "/settings.ini", "mode=release");
+            writeFile(root + "/src/main.cpp", "int version = 1;");
+        }
+        const auto base = Sync::commonBaseline(Sync::preview(f.left, f.right, options));
+        QVERIFY(base.complete);
+        QVERIFY(QDir().rename(f.left + "/Docs", f.left + "/temp"));
+        QVERIFY(QDir().rename(f.left + "/temp", f.left + "/DOCS"));
+        writeFile(f.left + "/DOCS/Notes.txt", "edited");
+        QVERIFY(QFile::rename(f.right + "/settings.ini", f.temp.filePath("removed")));
+        QVERIFY(QFile::rename(f.left + "/settings.ini", f.left + "/temp"));
+        QVERIFY(QFile::rename(f.left + "/temp", f.left + "/SETTINGS.ini"));
+        writeFile(f.left + "/src/main.cpp", "int version = 2;");
+        writeFile(f.right + "/src/config.h", "#pragma once");
+        SyncPreviewDialog dialog;
+        dialog.setDirectories(f.left, f.right);
+        dialog.setOptions(options);
+        dialog.setBaseline(base);
+        QVERIFY(dialog.startPreview());
+        QTRY_VERIFY_WITH_TIMEOUT(!dialog.isBusy(), 10000);
+        QVERIFY(dialog.hasValidPlan());
+        auto *scope = dialog.findChild<QComboBox *>("syncPlanScope");
+        auto *left = dialog.findChild<QTreeWidget *>("syncLeftTree");
+        auto *right = dialog.findChild<QTreeWidget *>("syncRightTree");
+        QVERIFY(scope && left && right);
+        scope->setCurrentText("Conflicts");
+        QCOMPARE(Sync::summarize(dialog.currentPlan()).conflicts, 3);
+        QCOMPARE(left->findItems("DOCS", Qt::MatchExactly).size(), 1);
+        QCOMPARE(right->findItems("Docs", Qt::MatchExactly).size(), 1);
+        auto *rename = rowFor(dialog, "SETTINGS.ini");
+        QVERIFY(rename && !rename->isHidden() && rename->text(5).contains("settings.ini"));
+        if (!qEnvironmentVariableIsEmpty("LQCOMPARE_CAPTURE_REVIEW")) {
+            dialog.resize(1680, 810);
+            dialog.show();
+            QCoreApplication::processEvents();
+            QVERIFY(dialog.grab().save("SyncCaseReview.png"));
+        }
+    }
+
+    void filterDuringConfirmation()
+    {
+        Fixture f;
+        writeFile(f.left + "/one", "one");
+        writeFile(f.left + "/two", "two");
+        SyncPreviewDialog dialog;
+        QVERIFY(dialog.setExecutor(std::make_shared<Sync::Executor>(f.temp.filePath("backup"), &f.trash)));
+        dialog.setDirectories(f.left, f.right);
+        QVERIFY(dialog.startPreview());
+        QTRY_VERIFY_WITH_TIMEOUT(!dialog.isBusy(), 10000);
+        auto *path = dialog.findChild<QLineEdit *>("syncPlanPath");
+        QVERIFY(path);
+        dialog.setConfirmationHandler([&](auto, const auto &) {
+            path->setText("one");
+            return true;
+        });
+        QVERIFY(!dialog.executePlan());
+        QVERIFY(!QFileInfo::exists(f.right + "/one"));
+        QVERIFY(!QFileInfo::exists(f.right + "/two"));
+    }
+
+    void filteredNewSubtree()
+    {
+        Fixture f;
+        writeFile(f.left + "/docs/guides/setup.md", "guide");
+        writeFile(f.left + "/docs/guides/other.md", "untouched");
+        writeFile(f.left + "/docs/index.md", "untouched");
+        SyncPreviewDialog dialog;
+        QVERIFY(dialog.setExecutor(std::make_shared<Sync::Executor>(f.temp.filePath("backup"), &f.trash)));
+        dialog.setDirectories(f.left, f.right);
+        QVERIFY(dialog.startPreview());
+        QTRY_VERIFY_WITH_TIMEOUT(!dialog.isBusy(), 10000);
+        QVERIFY(dialog.hasValidPlan());
+        auto *path = dialog.findChild<QLineEdit *>("syncPlanPath");
+        auto *uncheck = dialog.findChild<QPushButton *>("syncUncheckHidden");
+        QVERIFY(path && uncheck);
+        path->setText("setup.md");
+        for (const auto &name : {"docs", "docs/guides", "docs/guides/setup.md"}) {
+            auto *row = rowFor(dialog, name);
+            QVERIFY(row && !row->isHidden());
+        }
+        uncheck->click();
+        const auto summary = Sync::summarize(dialog.currentPlan());
+        QCOMPARE(summary.directories, 2);
+        QCOMPARE(summary.copies, 1);
+        dialog.setConfirmationHandler([](auto, const auto &) { return true; });
+        QVERIFY(dialog.executePlan());
+        QTRY_VERIFY_WITH_TIMEOUT(!dialog.isBusy(), 10000);
+        QCOMPARE(dialog.lastReport().succeededCount(), 3);
+        QCOMPARE(readFile(f.right + "/docs/guides/setup.md"), QByteArray("guide"));
+        QVERIFY(!QFileInfo::exists(f.right + "/docs/guides/other.md"));
+        QVERIFY(!QFileInfo::exists(f.right + "/docs/index.md"));
+    }
+
+    void staleAfterConfirmation()
+    {
+        Fixture f;
+        for (const auto &path : {"/api/app.conf", "/api/build.conf", "/api/database.conf"}) {
+            writeFile(f.left + path, "new");
+            writeFile(f.right + path, "old");
+        }
+        SyncPreviewDialog dialog;
+        QVERIFY(dialog.setExecutor(std::make_shared<Sync::Executor>(f.temp.filePath("backup"), &f.trash)));
+        Sync::Options options;
+        options.mode = Sync::Mode::Mirror;
+        dialog.setDirectories(f.left, f.right);
+        dialog.setOptions(options);
+        QVERIFY(dialog.startPreview());
+        QTRY_VERIFY_WITH_TIMEOUT(!dialog.isBusy(), 10000);
+        QVERIFY(dialog.hasValidPlan());
+        dialog.setConfirmationHandler([&](auto, const auto &) {
+            writeFile(f.right + "/api/database.conf", "alt");
+            return true;
+        });
+        QVERIFY(dialog.executePlan());
+        QTRY_VERIFY_WITH_TIMEOUT(!dialog.isBusy(), 10000);
+        const auto result = dialog.lastReport();
+        QVERIFY(result.error.contains("api/database.conf"));
+        QCOMPARE(result.succeededCount(), 0);
+        QVERIFY(result.journalPath.isEmpty());
+        QCOMPARE(readFile(f.right + "/api/app.conf"), QByteArray("old"));
+        QCOMPARE(readFile(f.right + "/api/build.conf"), QByteArray("old"));
+        QCOMPARE(readFile(f.right + "/api/database.conf"), QByteArray("alt"));
+        auto *tabs = dialog.findChild<QTabWidget *>("syncTabs");
+        auto *execute = dialog.findChild<QPushButton *>("syncExecute");
+        QVERIFY(tabs && execute);
+        QCOMPARE(tabs->currentIndex(), 1);
+        QVERIFY(!execute->isEnabled());
+        QVERIFY(!dialog.executePlan());
+        tabs->setCurrentIndex(0);
+        QVERIFY(execute->isEnabled());
+        tabs->setCurrentIndex(1);
+        if (!qEnvironmentVariableIsEmpty("LQCOMPARE_CAPTURE_REVIEW")) {
+            dialog.resize(1550, 780);
+            dialog.show();
+            QCoreApplication::processEvents();
+            QVERIFY(dialog.grab().save("SyncStaleReview.png"));
+        }
+    }
+
+    void inspectFilteredPlan()
+    {
+        Fixture f;
+        for (const auto &name : {"/client/app.js", "/client/layout.css", "/api/metrics.json", "/api/routes.json"}) {
+            writeFile(f.left + name, "new release");
+            writeFile(f.right + name, "old release");
+        }
+        writeFile(f.right + "/previous.ini", "do not delete");
+        writeFile(f.left + "/changelog.md", "do not copy");
+        writeFile(f.left + "/README.md", "unchanged");
+        writeFile(f.right + "/README.md", "unchanged");
+        SyncPreviewDialog dialog;
+        Sync::Options options;
+        options.mode = Sync::Mode::Mirror;
+        QVERIFY(dialog.setExecutor(std::make_shared<Sync::Executor>(f.temp.filePath("backup"), &f.trash)));
+        dialog.setDirectories(f.left, f.right);
+        dialog.setOptions(options);
+        int confirmations = 0;
+        dialog.setConfirmationHandler([&](auto, const auto &) { ++confirmations; return true; });
+        QVERIFY(dialog.startPreview());
+        QTRY_VERIFY_WITH_TIMEOUT(!dialog.isBusy(), 10000);
+        QVERIFY(dialog.hasValidPlan());
+        auto *path = dialog.findChild<QLineEdit *>("syncPlanPath");
+        auto *scope = dialog.findChild<QComboBox *>("syncPlanScope");
+        auto *reset = dialog.findChild<QPushButton *>("syncShowAll");
+        auto *uncheck = dialog.findChild<QPushButton *>("syncUncheckHidden");
+        auto *execute = dialog.findChild<QPushButton *>("syncExecute");
+        QVERIFY(path && scope && reset && uncheck && execute);
+        const auto original = Sync::confirmationDigest(dialog.currentPlan());
+        auto *app = rowFor(dialog, "client/app.js");
+        auto *routes = rowFor(dialog, "api/routes.json");
+        auto *previous = rowFor(dialog, "previous.ini");
+        QVERIFY(app && routes && previous);
+        scope->setCurrentText("Deletions");
+        QVERIFY(!previous->isHidden() && routes->isHidden());
+        scope->setCurrentText("Overwrites");
+        QVERIFY(previous->isHidden() && !routes->isHidden());
+        path->setText("CLIENT/");
+        QVERIFY(routes->isHidden() && !app->isHidden());
+        QCOMPARE(Sync::confirmationDigest(dialog.currentPlan()), original);
+        QVERIFY(uncheck->isEnabled());
+        QVERIFY(!execute->isEnabled());
+        QVERIFY(!dialog.executePlan());
+        QCOMPARE(confirmations, 0);
+        reset->click();
+        QCOMPARE(Sync::confirmationDigest(dialog.currentPlan()), original);
+        QVERIFY(execute->isEnabled());
+        QVERIFY(!routes->isHidden() && !previous->isHidden());
+        scope->setCurrentText("Overwrites");
+        path->setText("client/");
+        if (!qEnvironmentVariableIsEmpty("LQCOMPARE_CAPTURE_REVIEW")) {
+            dialog.resize(1640, 880);
+            dialog.show();
+            QCoreApplication::processEvents();
+            QVERIFY(dialog.grab().save("SyncFilteredReview.png"));
+        }
+        uncheck->click();
+        QVERIFY(!uncheck->isEnabled());
+        QCOMPARE(Sync::summarize(dialog.currentPlan()).copies, 2);
+        QCOMPARE(Sync::summarize(dialog.currentPlan()).deletions, 0);
+        QVERIFY(execute->isEnabled());
+        QVERIFY(dialog.executePlan());
+        QTRY_VERIFY_WITH_TIMEOUT(!dialog.isBusy(), 10000);
+        QCOMPARE(confirmations, 1);
+        const auto report = dialog.lastReport();
+        QCOMPARE(report.succeededCount(), 2);
+        QCOMPARE(report.failedCount(), 0);
+        QCOMPARE(readFile(f.right + "/client/app.js"), QByteArray("new release"));
+        QCOMPARE(readFile(f.right + "/client/layout.css"), QByteArray("new release"));
+        QCOMPARE(readFile(f.right + "/api/routes.json"), QByteArray("old release"));
+        QCOMPARE(readFile(f.right + "/api/metrics.json"), QByteArray("old release"));
+        QCOMPARE(readFile(f.right + "/previous.ini"), QByteArray("do not delete"));
+        QVERIFY(!QFileInfo::exists(f.right + "/changelog.md"));
+        QCOMPARE(f.trash.moved, 0);
+        if (!qEnvironmentVariableIsEmpty("LQCOMPARE_CAPTURE_REVIEW")) {
+            QCoreApplication::processEvents();
+            QVERIFY(dialog.grab().save("SyncFilteredReport.png"));
+        }
+    }
+
+    void caseRename_data()
+    {
+        QTest::addColumn<bool>("deleteOther");
+        QTest::addColumn<bool>("folder");
+        QTest::addColumn<bool>("reverse");
+        for (const auto &side : {"left", "right"})
+            for (const auto &other : {"present", "deleted"})
+                for (const auto &kind : {"file", "folder"})
+                    QTest::newRow((QByteArray(side) + "-" + other + "-" + kind).constData())
+                        << (QByteArray(other) == "deleted") << (QByteArray(kind) == "folder") << (QByteArray(side) == "right");
+    }
+
+    void caseRename()
+    {
+        QFETCH(bool, deleteOther);
+        QFETCH(bool, folder);
+        QFETCH(bool, reverse);
+        Fixture f;
+        Sync::Options options;
+        options.mode = Sync::Mode::TwoWay;
+        const auto suffix = folder ? QString("/data.txt") : QString();
+        for (const auto &root : {f.left, f.right})
+            writeFile(root + "/Docs" + suffix, "original");
+        const auto baseline = Sync::commonBaseline(Sync::preview(f.left, f.right, options));
+        QVERIFY(baseline.complete);
+        const auto renamed = reverse ? f.right : f.left;
+        const auto other = reverse ? f.left : f.right;
+        QVERIFY(QDir().rename(renamed + "/Docs", renamed + "/temp"));
+        QVERIFY(QDir().rename(renamed + "/temp", renamed + "/DOCS"));
+        if (deleteOther) QVERIFY(QDir().rename(other + "/Docs", f.temp.filePath("removed")));
+        writeFile(renamed + "/DOCS" + suffix, "modified");
+        writeFile(renamed + "/unrelated", "unrelated");
+        const auto plan = Sync::preview(f.left, f.right, options, &baseline);
+        QVERIFY2(plan.executable(), qPrintable(plan.error));
+        QVERIFY(plan.baselineUsed);
+        QCOMPARE(Sync::summarize(plan).conflicts, folder ? 2 : 1);
+        QCOMPARE(Sync::summarize(plan).copies, 1);
+        QCOMPARE(Sync::summarize(plan).deletions, 0);
+        const auto result = f.run(plan);
+        QCOMPARE(result.succeededCount(), 1);
+        QCOMPARE(result.failedCount(), 0);
+        QCOMPARE(readFile(other + "/unrelated"), QByteArray("unrelated"));
+        QCOMPARE(readFile(renamed + "/DOCS" + suffix), QByteArray("modified"));
+        if (deleteOther) QVERIFY(!QFileInfo::exists(other + "/DOCS"));
+        else QCOMPARE(readFile(other + "/Docs" + suffix), QByteArray("original"));
+        QVERIFY(!result.baselineEligible);
+    }
+
+    void excludedCaseVariants()
+    {
+        Fixture f;
+        writeFile(f.left + "/Build/out.txt", "source");
+        writeFile(f.right + "/build/OUT.txt", "target");
+        writeFile(f.left + "/BuildNotes", "new");
+        Sync::Options options;
+        options.mode = Sync::Mode::Mirror;
+        options.excludedPaths << "BUILD";
+        const auto plan = Sync::preview(f.left, f.right, options);
+        QVERIFY2(plan.executable(), qPrintable(plan.error));
+        QCOMPARE(Sync::summarize(plan).copies, 1);
+        QCOMPARE(Sync::summarize(plan).skipped, 2);
+        QCOMPARE(Sync::summarize(plan).conflicts, 0);
+        QCOMPARE(f.run(plan).succeededCount(), 1);
+        QCOMPARE(readFile(f.right + "/build/OUT.txt"), QByteArray("target"));
+        QCOMPARE(readFile(f.right + "/BuildNotes"), QByteArray("new"));
+    }
+
+    void staleComparison_data()
+    {
+        QTest::addColumn<bool>("sourceChanged");
+        QTest::addColumn<bool>("initiallySame");
+        QTest::newRow("source-no-longer-identical") << true << true;
+        QTest::newRow("target-no-longer-identical") << false << true;
+        QTest::newRow("source-no-longer-different") << true << false;
+        QTest::newRow("target-no-longer-different") << false << false;
+    }
+
+    void staleComparison()
+    {
+        QFETCH(bool, sourceChanged);
+        QFETCH(bool, initiallySame);
+        Fixture f;
+        writeFile(f.left + "/config", "abc");
+        writeFile(f.right + "/config", initiallySame ? "abc" : "xyz");
+        writeFile(f.left + "/pending", "hold");
+        Sync::Options options;
+        options.mode = Sync::Mode::Mirror;
+        const auto plan = Sync::preview(f.left, f.right, options, nullptr, nullptr,
+            [&](int, const QString &path) {
+                if (path != "config") return;
+                if (sourceChanged) writeFile(f.left + "/config", "xyz");
+                else writeFile(f.right + "/config", initiallySame ? "xyz" : "abc");
+            });
+        const auto result = f.run(plan);
+        QVERIFY(!plan.executable());
+        QVERIFY(plan.error.contains("config"));
+        QVERIFY(!result.error.isEmpty());
+        QCOMPARE(result.succeededCount(), 0);
+        QVERIFY(!QFileInfo::exists(f.right + "/pending"));
+        const auto fresh = Sync::preview(f.left, f.right, options);
+        QVERIFY(fresh.executable());
+        QCOMPARE(Sync::summarize(fresh).copies, initiallySame ? 2 : 1);
+    }
+
+    void changedDuringExecution_data()
+    {
+        QTest::addColumn<bool>("sourceChanged");
+        QTest::newRow("source-changed") << true;
+        QTest::newRow("target-changed") << false;
+    }
+
+    void changedDuringExecution()
+    {
+        QFETCH(bool, sourceChanged);
+        Fixture f;
+        writeFile(f.left + "/first", "new");
+        writeFile(f.left + "/later", "one");
+        writeFile(f.right + "/later", "two");
+        Sync::Options options;
+        options.mode = Sync::Mode::Mirror;
+        const auto plan = Sync::preview(f.left, f.right, options);
+        QVERIFY(plan.executable());
+        const auto result = f.executor.execute(plan, {Sync::confirmationDigest(plan), true, true}, nullptr,
+            [&](int, int, const QString &path) {
+                if (path == "first") writeFile((sourceChanged ? f.left : f.right) + "/later", "alt");
+            });
+        QCOMPARE(result.failedCount(), 1);
+        QCOMPARE(result.succeededCount(), 1);
+        QCOMPARE(readFile(f.right + "/later"), sourceChanged ? QByteArray("two") : QByteArray("alt"));
+        QVERIFY(!result.baselineEligible);
+    }
+
     void directoryDeletion_data()
     {
         QTest::addColumn<bool>("leftDeleted");

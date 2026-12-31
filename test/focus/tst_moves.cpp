@@ -1,4 +1,5 @@
 #include "movedlines.h"
+#include "../reviewcapture.h"
 #include "textcomparesession.h"
 #include "textcompareview.h"
 
@@ -128,8 +129,10 @@ private slots:
         QCOMPARE(session.currentDifference(), -1);
         QVERIFY(!session.copyDifference(true));
         QCOMPARE(b->lineNumbers().at(b->textCursor().blockNumber()), 1000);
+        QVERIFY(captureReview(view.data(), "11-move-target.png"));
         source->click();
         QCOMPARE(a->lineNumbers().at(a->textCursor().blockNumber()), 0);
+        QVERIFY(captureReview(view.data(), "11b-move-source.png"));
         session.setFocusModifications(true);
         QCOMPARE(session.differenceCount(), 1);
         QVERIFY(!target->isVisible());
