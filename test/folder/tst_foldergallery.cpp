@@ -55,6 +55,11 @@ private slots:
         put(right + "/data.bin", data);
         put(left + "/logs.dat", data);
         put(right + "/logs.dat", data + "END");
+        put(left + "/matching.bin", data);
+        put(right + "/matching.bin", data);
+        const QByteArray prefix(300, 'A');
+        put(left + "/indent.txt", prefix + "end\n");
+        put(right + "/indent.txt", prefix + QByteArray(128, ' ') + "end\n");
         put(left + "/format.csv", "key,value\n");
         put(right + "/format.csv", "key,value\r\n");
         put(right + "/right-only.md", "# Title\n");
@@ -96,6 +101,13 @@ private slots:
         QVERIFY(table->item(0, 1)->text().contains("[00]"));
         QVERIFY(table->item(0, 3)->text().contains("[58]"));
         capture(&view, "10-folder-binary");
+        select("matching.bin");
+        QTRY_VERIFY(summary->text().contains("verified identical"));
+        QCOMPARE(table->rowCount(), 0);
+        select("indent.txt");
+        QTRY_COMPARE(table->rowCount(), 1);
+        QVERIFY(table->item(0, 3)->text().contains("[128 spaces]"));
+        QVERIFY(summary->text().contains("Preview shortened"));
         select("logs.dat");
         QTRY_COMPARE(table->rowCount(), 1);
         QCOMPARE(table->item(0, 0)->text(), QString("1048576"));
@@ -252,7 +264,7 @@ private slots:
         QCOMPARE(table->model()->rowCount(), 1);
         table->selectRow(0);
         open->click();
-        QCOMPARE(opened.size(), 1);
+        QTRY_COMPARE(opened.size(), 1);
         QCOMPARE(QDir::fromNativeSeparators(opened.first()[0].toString()), left + "/legacy/limits.ini");
         QCOMPARE(QDir::fromNativeSeparators(opened.first()[1].toString()), right + "/config/limits.ini");
         QTRY_VERIFY(!dialog);
@@ -263,7 +275,9 @@ private slots:
         QTRY_VERIFY(table->model());
         table->selectRow(0);
         put(left + "/legacy/client.cpp", "updated after the scan\n");
-        dialog->findChild<QPushButton *>("openRelocation")->click();
+        open = dialog->findChild<QPushButton *>("openRelocation");
+        open->click();
+        QTRY_VERIFY(dialog && open->isEnabled());
         QCOMPARE(opened.size(), 1);
         view.setScanning(true);
         QVERIFY(!find->isEnabled());

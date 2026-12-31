@@ -3,11 +3,13 @@
 
 #include "relocations.h"
 #include <QDialog>
+#include <memory>
 
+class QComboBox;
 class QLabel;
+class QLineEdit;
 class QPushButton;
 class QTableView;
-class QThread;
 
 namespace LqCompare {
 
@@ -21,12 +23,16 @@ signals:
     void comparePair(const QString &left, const QString &right);
 
 private:
+    void done(int result) override;
     void showResults();
     void compareCurrent();
     Folder::Result m_scan;
     Folder::Relocations m_review;
-    std::atomic_bool m_cancelled{false};
-    QThread *m_worker;
+    std::shared_ptr<std::atomic_bool> m_cancelled = std::make_shared<std::atomic_bool>(false);
+    bool m_verifying = false;
+    int m_exact = 0;
+    QComboBox *m_mode;
+    QLineEdit *m_search;
     QLabel *m_summary;
     QLabel *m_note;
     QTableView *m_table;

@@ -13,6 +13,9 @@ struct FilePair {
     int rightEntry;
     PairEvidence evidence;
     int similarity;
+    QByteArray leftDigest, rightDigest;
+    QString leftRoot, rightRoot;
+    QString leftPath, rightPath;
 };
 
 struct Relocations {
@@ -30,7 +33,7 @@ Relocations findRelocations(const Result &scan, Qt::CaseSensitivity names,
                             const std::atomic_bool *cancelled = nullptr);
 QString pairEvidenceName(PairEvidence evidence);
 QString originalPath(const Result &scan, int entry, bool left);
-bool pairStillCurrent(const Result &scan, const FilePair &pair);
+bool pairStillCurrent(const Result &scan, const FilePair &pair, const std::atomic_bool *cancelled = nullptr);
 bool sourceStillCurrent(const Files::FileInfo &info, const QString &root);
 QJsonObject relocationSummary(const Result &scan, const Relocations &review);
 

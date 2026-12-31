@@ -44,13 +44,15 @@ QString ending(Text::Eol eol)
 QString fragment(const QString &line, int start, int length)
 {
     if (length == 0) return QString("Col %1  [gap]").arg(start + 1);
+    const auto range = line.midRef(start, length);
+    if (range.trimmed().isEmpty() && !range.contains('\t'))
+        return QString("Col %1  [%2 spaces]").arg(start + 1).arg(length);
     QString part = line.mid(start, qMin(length, 100));
     if (length > 100) {
         if (part.at(part.size() - 1).isHighSurrogate()) part.chop(1);
         part += "...";
     }
     part.replace('\t', "[tab]");
-    if (part.trimmed().isEmpty()) part = QString("[%1 spaces]").arg(length);
     return QString("Col %1  %2").arg(start + 1).arg(part);
 }
 
@@ -74,6 +76,7 @@ Preview textPreview(const Text::Document &left, const Text::Document &right)
         QStringList before, after;
         for (const auto &change : changes.changes) {
             if (before.size() == 6) { clipped = true; break; }
+            if (change.leftLength > 100 || change.rightLength > 100) clipped = true;
             before << fragment(a.text, change.leftStart, change.leftLength);
             after << fragment(b.text, change.rightStart, change.rightLength);
         }
@@ -123,6 +126,8 @@ Preview readPreview(const Folder::Entry &entry, const QString &leftRoot, const Q
     const Preview stale{"File changed or unavailable. Run the comparison again.", {}};
     if (!current()) return stale;
     const bool large = qMax(a.size, b.size) > MaxBytes;
+    if (large && entry.contentEvidence == Folder::ContentEvidence::ByteIdentical)
+        return {"The scan verified identical file contents.", {}};
     if (large && entry.firstDifference < 0)
         return {"Large files. Recheck full contents to locate the first changed byte.", {}};
     // 大文件仅读取已确认偏移前后的上下文，避免列表导航触发全文件重读。

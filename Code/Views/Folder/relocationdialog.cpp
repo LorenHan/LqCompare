@@ -55,8 +55,8 @@ public:
             return QColor(pair.evidence == Folder::PairEvidence::SameContent ? "#167458" : "#b35308");
         if (role != Qt::DisplayRole && role != Qt::EditRole && role != Qt::ToolTipRole) return {};
         switch (index.column()) {
-        case 0: return Folder::originalPath(m_scan, pair.leftEntry, true);
-        case 1: return Folder::originalPath(m_scan, pair.rightEntry, false);
+        case 0: return pair.leftPath;
+        case 1: return pair.rightPath;
         case 2:
             if (pair.evidence == Folder::PairEvidence::SameContent) return tr("Same content");
             if (pair.evidence == Folder::PairEvidence::SameName) return tr("Same name, edited");
@@ -92,17 +92,18 @@ public:
         invalidateFilter();
     }
 
-    bool filterAcceptsRow(int row, const QModelIndex &parent) const override
+    bool filterAcceptsRow(int row, const QModelIndex &) const override
     {
-        const auto evidence = m_review.pairs.at(row).evidence;
+        const auto &pair = m_review.pairs.at(row);
+        const auto evidence = pair.evidence;
         using Folder::PairEvidence;
         if ((m_mode == 1 && evidence == PairEvidence::SameContent)
             || (m_mode == 2 && evidence != PairEvidence::SameContent)
             || (m_mode == 3 && evidence != PairEvidence::SameName)
             || (m_mode == 4 && evidence != PairEvidence::SharedLines)) return false;
         return m_search.isEmpty()
-            || sourceModel()->index(row, 0, parent).data().toString().contains(m_search, Qt::CaseInsensitive)
-            || sourceModel()->index(row, 1, parent).data().toString().contains(m_search, Qt::CaseInsensitive);
+            || pair.leftPath.contains(m_search, Qt::CaseInsensitive)
+            || pair.rightPath.contains(m_search, Qt::CaseInsensitive);
     }
 
 private:
@@ -125,10 +126,12 @@ RelocationDialog::RelocationDialog(const Folder::Result &scan, Qt::CaseSensitivi
     layout->addWidget(m_summary);
     auto *filters = new QHBoxLayout;
     auto *mode = new QComboBox(this);
+    m_mode = mode;
     mode->setObjectName("relocationMode");
     mode->addItems({tr("All matches"), tr("Content changed"), tr("Same content"),
                     tr("Same name, edited"), tr("Possible renames")});
     auto *search = new QLineEdit(this);
+    m_search = search;
     search->setObjectName("relocationSearch");
     search->setClearButtonEnabled(true);
     search->setPlaceholderText(tr("Filter by either path"));
@@ -144,6 +147,7 @@ RelocationDialog::RelocationDialog(const Folder::Result &scan, Qt::CaseSensitivi
     m_table->setAlternatingRowColors(true);
     layout->addWidget(m_table, 1);
     m_note = new QLabel(tr("Review only. These matches do not change the sync plan."), this);
+    m_note->setObjectName("relocationNote");
     m_note->setWordWrap(true);
     layout->addWidget(m_note);
     auto *buttons = new QHBoxLayout;
@@ -169,12 +173,17 @@ RelocationDialog::RelocationDialog(const Folder::Result &scan, Qt::CaseSensitivi
     });
     mode->setEnabled(false);
     search->setEnabled(false);
-    m_worker = QThread::create([this, names] {
-        m_review = Folder::findRelocations(m_scan, names, &m_cancelled);
+    // 工作线程只持有扫描快照、结果和取消标记，不访问窗口。关闭时无需在界面线程等待磁盘读取。
+    const auto result = std::make_shared<Folder::Relocations>();
+    auto *worker = QThread::create([scan = m_scan, names, stop = m_cancelled, result] {
+        *result = Folder::findRelocations(scan, names, stop.get());
     });
-    m_worker->setParent(this);
-    connect(m_worker, &QThread::finished, this, [this, mode, search] {
-        if (m_cancelled.load()) return;
+    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    connect(worker, &QThread::finished, this, [this, mode, search, result] {
+        if (m_cancelled->load()) return;
+        m_review = std::move(*result);
+        for (const auto &pair : m_review.pairs)
+            if (pair.evidence == Folder::PairEvidence::SameContent) ++m_exact;
         auto *filter = new PairFilter(m_review, m_table);
         filter->setSourceModel(new PairModel(m_scan, m_review, filter));
         filter->setSortRole(Qt::EditRole);
@@ -190,7 +199,7 @@ RelocationDialog::RelocationDialog(const Folder::Result &scan, Qt::CaseSensitivi
         connect(mode, QOverload<int>::of(&QComboBox::currentIndexChanged), filter, &PairFilter::setMode);
         connect(search, &QLineEdit::textChanged, filter, &PairFilter::setSearch);
         connect(m_table->selectionModel(), &QItemSelectionModel::selectionChanged, this, [this] {
-            m_open->setEnabled(m_table->selectionModel()->hasSelection());
+            m_open->setEnabled(!m_verifying && m_table->selectionModel()->hasSelection());
         });
         connect(mode, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &RelocationDialog::showResults);
         connect(search, &QLineEdit::textChanged, this, &RelocationDialog::showResults);
@@ -204,38 +213,63 @@ RelocationDialog::RelocationDialog(const Folder::Result &scan, Qt::CaseSensitivi
                         + (m_review.limited ? tr(" Similarity analysis was limited.") : QString()));
         showResults();
     });
-    m_worker->start();
+    worker->start();
 }
 
 RelocationDialog::~RelocationDialog()
 {
-    m_cancelled.store(true);
-    m_worker->wait();
+    m_cancelled->store(true);
+}
+
+void RelocationDialog::done(int result)
+{
+    m_cancelled->store(true);
+    QDialog::done(result);
 }
 
 void RelocationDialog::showResults()
 {
-    int exact = 0;
-    for (const auto &pair : m_review.pairs)
-        if (pair.evidence == Folder::PairEvidence::SameContent) ++exact;
     m_summary->setText(tr("%1 of %2 matches shown    |    %3 identical    |    %4 edited    |    "
                           "%5 ambiguous files    |    %6 skipped")
-        .arg(m_table->model()->rowCount()).arg(m_review.pairs.size()).arg(exact)
-        .arg(m_review.pairs.size() - exact).arg(m_review.ambiguousFiles).arg(m_review.skippedPaths.size()));
+        .arg(m_table->model()->rowCount()).arg(m_review.pairs.size()).arg(m_exact)
+        .arg(m_review.pairs.size() - m_exact).arg(m_review.ambiguousFiles).arg(m_review.skippedPaths.size()));
 }
 
 void RelocationDialog::compareCurrent()
 {
+    if (m_verifying || m_cancelled->load()) return;
     const auto selected = m_table->selectionModel()->selectedRows();
     if (selected.isEmpty()) return;
-    const auto &pair = m_review.pairs.at(selected.first().data(Qt::UserRole).toInt());
-    if (!Folder::pairStillCurrent(m_scan, pair)) {
-        m_note->setText(tr("A file changed or is no longer accessible. Run the folder comparison again."));
-        return;
-    }
-    emit comparePair(m_scan.entries.at(pair.leftEntry).left.info.path,
-                     m_scan.entries.at(pair.rightEntry).right.info.path);
-    accept();
+    const auto pair = m_review.pairs.at(selected.first().data(Qt::UserRole).toInt());
+    m_verifying = true;
+    m_open->setEnabled(false);
+    m_table->setEnabled(false);
+    m_mode->setEnabled(false);
+    m_search->setEnabled(false);
+    m_close->setText(tr("Cancel"));
+    m_note->setText(tr("Verifying both files against the original matches..."));
+    const auto current = std::make_shared<bool>(false);
+    auto *worker = QThread::create([scan = m_scan, pair, stop = m_cancelled, current] {
+        *current = Folder::pairStillCurrent(scan, pair, stop.get());
+    });
+    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    connect(worker, &QThread::finished, this, [this, current, pair] {
+        if (m_cancelled->load()) return;
+        if (!*current) {
+            m_verifying = false;
+            m_table->setEnabled(true);
+            m_mode->setEnabled(true);
+            m_search->setEnabled(true);
+            m_close->setText(tr("Close"));
+            m_open->setEnabled(m_table->selectionModel()->hasSelection());
+            m_note->setText(tr("A file changed or is no longer accessible. Run the folder comparison again."));
+            return;
+        }
+        emit comparePair(m_scan.entries.at(pair.leftEntry).left.info.path,
+                         m_scan.entries.at(pair.rightEntry).right.info.path);
+        accept();
+    });
+    worker->start();
 }
 
 }

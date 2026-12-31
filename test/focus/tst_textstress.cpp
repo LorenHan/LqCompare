@@ -205,16 +205,24 @@ private slots:
         QCOMPARE(result.blocks.last().change, Change::Insert);
     }
 
+    void identifiersSurviveFeatureLimit_data()
+    {
+        QTest::addColumn<bool>("typed");
+        QTest::newRow("simple") << false;
+        QTest::newRow("numbered-type-before-identifier") << true;
+    }
+
     void identifiersSurviveFeatureLimit()
     {
+        QFETCH(bool, typed);
         constexpr int count = 100000;
         QVector<Line> left, right;
         left.reserve(count);
         right.reserve(2 * count);
         for (int i = 0; i < count; ++i) {
-            const QString key = QString("route_%1 = ").arg(1000000 + i);
+            const QString key = (typed ? QString("uint32_t item_%1 = ") : QString("route_%1 = ")).arg(1000000 + i);
             left.append({key + "0;", Eol::LF});
-            right.append({"# generated", Eol::LF});
+            right.append({typed ? QString("uint32_t item_%1 = 8;").arg(3000000 + i) : QString("# generated"), Eol::LF});
             right.append({key + "1;", Eol::LF});
         }
         const auto diff = compare(left, right);

@@ -44,7 +44,8 @@ bool unchanged(const Files::FileInfo &original, const Files::FileSystem &fs, con
     Files::ErrorCode error;
     const auto current = fs.stat(original.path, &error);
     if (!error.ok() || !current.exists || current.isSymLink || current.isDirectory
-        || current.size != original.size || current.lastModified != original.lastModified) return false;
+        || current.size != original.size || current.lastModified != original.lastModified
+        || current.created != original.created) return false;
     const QFileInfo file(original.path);
     const auto realPath = file.canonicalFilePath();
     if (realPath.isEmpty() || !file.isFile()) return false;
@@ -52,14 +53,13 @@ bool unchanged(const Files::FileInfo &original, const Files::FileSystem &fs, con
     return !QDir::isAbsolutePath(relative) && !relative.startsWith("../") && relative != "..";
 }
 
-bool fingerprint(const Files::FileInfo &info, const Files::FileSystem &fs, const QDir &root,
-                 const std::atomic_bool *stop, Candidate &item, qint64 &sampleBudget, bool &limited)
+bool readDigest(const Files::FileInfo &info, const Files::FileSystem &fs, const QDir &root,
+                const std::atomic_bool *stop, QByteArray &digest, QByteArray *sample = nullptr)
 {
-    if (!unchanged(info, fs, root)) return false;
+    if (cancelled(stop) || !unchanged(info, fs, root)) return false;
     QFile file(info.path);
     if (!file.open(QIODevice::ReadOnly)) return false;
     QCryptographicHash hash(QCryptographicHash::Sha256);
-    QByteArray sample;
     quint64 bytes = 0;
     while (!file.atEnd()) {
         if (cancelled(stop)) return false;
@@ -68,10 +68,18 @@ bool fingerprint(const Files::FileInfo &info, const Files::FileSystem &fs, const
         bytes += quint64(chunk.size());
         if (bytes > info.size) return false;
         hash.addData(chunk);
-        if (info.size <= SampleLimit) sample += chunk;
+        if (sample && info.size <= SampleLimit) *sample += chunk;
     }
     if (file.error() != QFileDevice::NoError || bytes != info.size || !unchanged(info, fs, root)) return false;
-    item.digest = hash.result();
+    digest = hash.result();
+    return true;
+}
+
+bool fingerprint(const Files::FileInfo &info, const Files::FileSystem &fs, const QDir &root,
+                 const std::atomic_bool *stop, Candidate &item, qint64 &sampleBudget, bool &limited)
+{
+    QByteArray sample;
+    if (!readDigest(info, fs, root, stop, item.digest, &sample)) return false;
     // 完整摘要不受相似分析预算限制。二进制和大文件只按完整摘要或唯一文件名配对。
     if (info.size > SampleLimit) { limited = true; return true; }
     if (sample.isEmpty() || sample.contains('\0')) return true;
@@ -136,10 +144,22 @@ bool sourceStillCurrent(const Files::FileInfo &info, const QString &root)
     return !path.isEmpty() && unchanged(info, *fs, QDir(path));
 }
 
-bool pairStillCurrent(const Result &scan, const FilePair &pair)
+bool pairStillCurrent(const Result &scan, const FilePair &pair, const std::atomic_bool *stop)
 {
-    return sourceStillCurrent(scan.entries.at(pair.leftEntry).left.info, scan.leftRoot)
-        && sourceStillCurrent(scan.entries.at(pair.rightEntry).right.info, scan.rightRoot);
+    const auto &left = scan.entries.at(pair.leftEntry).left.info;
+    const auto &right = scan.entries.at(pair.rightEntry).right.info;
+    const auto rootsMatch = [&] {
+        return QFileInfo(scan.leftRoot).canonicalFilePath() == pair.leftRoot
+            && QFileInfo(scan.rightRoot).canonicalFilePath() == pair.rightRoot;
+    };
+    if (cancelled(stop) || !rootsMatch()) return false;
+    std::unique_ptr<Files::FileSystem> fs(Files::createNativeFileSystem());
+    const QDir a(pair.leftRoot), b(pair.rightRoot);
+    QByteArray digest;
+    // 对照配对时各自的摘要，不能只看两侧现在是否相同。复核另一侧后再次检查元数据。
+    return readDigest(left, *fs, a, stop, digest) && digest == pair.leftDigest
+        && readDigest(right, *fs, b, stop, digest) && digest == pair.rightDigest
+        && !cancelled(stop) && rootsMatch() && unchanged(left, *fs, a) && unchanged(right, *fs, b);
 }
 
 Relocations findRelocations(const Result &scan, Qt::CaseSensitivity names, const std::atomic_bool *stop)
@@ -148,6 +168,7 @@ Relocations findRelocations(const Result &scan, Qt::CaseSensitivity names, const
     if (scan.cancelled || cancelled(stop)) { review.cancelled = true; return review; }
     QVector<Candidate> left, right;
     for (int i = 0; i < scan.entries.size(); ++i) {
+        if (cancelled(stop)) { review.cancelled = true; return review; }
         const auto &entry = scan.entries.at(i);
         if (entry.excludedByMask || (entry.status != Status::LeftOnly && entry.status != Status::RightOnly))
             continue;
@@ -163,9 +184,11 @@ Relocations findRelocations(const Result &scan, Qt::CaseSensitivity names, const
     if (left.isEmpty() || right.isEmpty()) return review;
 
     std::unique_ptr<Files::FileSystem> fs(Files::createNativeFileSystem());
+    const auto leftRoot = QFileInfo(scan.leftRoot).canonicalFilePath();
+    const auto rightRoot = QFileInfo(scan.rightRoot).canonicalFilePath();
     const auto collect = [&](QVector<Candidate> &items, bool isLeft) {
         qint64 sampleBudget = 16 * 1024 * 1024;
-        const auto rootPath = QFileInfo(isLeft ? scan.leftRoot : scan.rightRoot).canonicalFilePath();
+        const auto &rootPath = isLeft ? leftRoot : rightRoot;
         const QDir root(rootPath);
         for (auto &item : items) {
             if (cancelled(stop)) return;
@@ -181,27 +204,35 @@ Relocations findRelocations(const Result &scan, Qt::CaseSensitivity names, const
     collect(right, false);
     if (cancelled(stop)) { review.cancelled = true; return review; }
     const auto pair = [&](int i, int j, PairEvidence evidence, int score) {
-        review.pairs.append({left[i].entry, right[j].entry, evidence, score});
+        review.pairs.append({left[i].entry, right[j].entry, evidence, score,
+                             left[i].digest, right[j].digest, leftRoot, rightRoot,
+                             originalPath(scan, left[i].entry, true), originalPath(scan, right[j].entry, false)});
         left[i].available = false;
         right[j].available = false;
     };
 
     // 完整内容优先。同一内容有多个来源或去向时保留歧义，禁止按扫描顺序猜配。
     QHash<QByteArray, Positions> contents;
-    for (int i = 0; i < left.size(); ++i)
+    for (int i = 0; i < left.size(); ++i) {
+        if (cancelled(stop)) { review.cancelled = true; return review; }
         if (left[i].available) contents[left[i].digest].add(true, i);
-    for (int j = 0; j < right.size(); ++j)
+    }
+    for (int j = 0; j < right.size(); ++j) {
+        if (cancelled(stop)) { review.cancelled = true; return review; }
         if (right[j].available) contents[right[j].digest].add(false, j);
+    }
     const auto ambiguous = [](const Positions &p) {
         return p.left != -1 && p.right != -1 && (p.left == -2 || p.right == -2);
     };
     for (int i = 0; i < left.size(); ++i) {
+        if (cancelled(stop)) { review.cancelled = true; return review; }
         if (!left[i].available) continue;
         const auto p = contents.value(left[i].digest);
         if (ambiguous(p)) { left[i].available = false; ++review.ambiguousFiles; }
         else if (p.right >= 0) pair(i, p.right, PairEvidence::SameContent, 100);
     }
     for (auto &item : right) {
+        if (cancelled(stop)) { review.cancelled = true; return review; }
         if (item.available && ambiguous(contents.value(item.digest))) {
             item.available = false;
             ++review.ambiguousFiles;
@@ -210,11 +241,16 @@ Relocations findRelocations(const Result &scan, Qt::CaseSensitivity names, const
 
     // 同名跨目录比较只配唯一名称，兼容大小写规则。
     QHash<QString, Positions> filenames;
-    for (int i = 0; i < left.size(); ++i)
-        if (left[i].available) filenames[left[i].name].add(true, i);
-    for (int j = 0; j < right.size(); ++j)
-        if (right[j].available) filenames[right[j].name].add(false, j);
     for (int i = 0; i < left.size(); ++i) {
+        if (cancelled(stop)) { review.cancelled = true; return review; }
+        if (left[i].available) filenames[left[i].name].add(true, i);
+    }
+    for (int j = 0; j < right.size(); ++j) {
+        if (cancelled(stop)) { review.cancelled = true; return review; }
+        if (right[j].available) filenames[right[j].name].add(false, j);
+    }
+    for (int i = 0; i < left.size(); ++i) {
+        if (cancelled(stop)) { review.cancelled = true; return review; }
         if (!left[i].available) continue;
         const auto p = filenames.value(left[i].name);
         if (p.left == i && p.right >= 0) pair(i, p.right, PairEvidence::SameName, -1);
@@ -266,6 +302,7 @@ Relocations findRelocations(const Result &scan, Qt::CaseSensitivity names, const
     if (budget < 0) review.limited = true;
     else {
         for (int i = 0; i < left.size(); ++i) {
+            if (cancelled(stop)) { review.cancelled = true; return review; }
             const int j = bestLeft[i].index;
             if (j >= 0 && bestRight[j].index == i)
                 pair(i, j, PairEvidence::SharedLines, bestLeft[i].score);
@@ -295,8 +332,8 @@ QJsonObject relocationSummary(const Result &scan, const Relocations &review)
         if (rows.size() >= 4096) continue;
         const auto &a = scan.entries.at(pair.leftEntry).left.info;
         const auto &b = scan.entries.at(pair.rightEntry).right.info;
-        rows.append(QJsonObject{{"leftPath", originalPath(scan, pair.leftEntry, true)},
-                                {"rightPath", originalPath(scan, pair.rightEntry, false)},
+        rows.append(QJsonObject{{"leftPath", pair.leftPath},
+                                {"rightPath", pair.rightPath},
                                 {"evidence", pairEvidenceName(pair.evidence)},
                                 {"similarity", pair.similarity >= 0 ? QJsonValue(pair.similarity) : QJsonValue()},
                                 {"leftBytes", QString::number(a.size)}, {"rightBytes", QString::number(b.size)}});

@@ -335,14 +335,22 @@ QVector<SimilarityPair> sparsePairs(const QVector<QString> &a, const QVector<QSt
     if (!uniqueIdentifiersOnly && n > maximumFeatures / 15) {
         for (int i = 0; i < n && index.size() < maximumFeatures; ++i) {
             const auto features = lineFeatures(text(true, i));
+            // 类型名也可能含有数字。优先保留较长的编号，同长则取更完整的标识符。
+            QString identifier;
+            int bestDigits = 0;
             for (const auto &feature : features) {
-                if (feature.startsWith(QLatin1Char('#'))
-                    || (feature.front().isLetter() && std::any_of(feature.cbegin(), feature.cend(),
-                                                                 [](QChar c) { return c.isDigit(); }))) {
-                    index.insert(feature, Occurrence{});
-                    break;
+                if (!feature.front().isLetter() && feature.front() != '#') continue;
+                int run = 0, digits = 0;
+                for (const auto c : feature) {
+                    run = c.isDigit() ? run + 1 : 0;
+                    digits = qMax(digits, run);
+                }
+                if (digits > bestDigits || (digits && digits == bestDigits && feature.size() > identifier.size())) {
+                    identifier = feature;
+                    bestDigits = digits;
                 }
             }
+            if (!identifier.isEmpty()) index.insert(identifier, Occurrence{});
         }
     }
     for (int i = 0; i < n; ++i) {
