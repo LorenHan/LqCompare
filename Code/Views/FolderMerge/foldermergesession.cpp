@@ -16,6 +16,22 @@ QString normalized(const QString &path)
     return path.isEmpty() ? QString() : QDir::cleanPath(QFileInfo(path).absoluteFilePath());
 }
 
+bool validatePaths(const FolderMerge::Paths &paths, QString *error)
+{
+    for (const QString &path : {paths.left, paths.right}) {
+        if (path.isEmpty() || !QFileInfo(path).isDir())
+            return reject(error, FolderMergeSession::tr("Select existing left and right folders. Invalid path %1").arg(path));
+    }
+    if (!paths.base.isEmpty() && !QFileInfo(paths.base).isDir())
+        return reject(error, FolderMergeSession::tr("Base folder does not exist at %1").arg(paths.base));
+    if (paths.output.isEmpty())
+        return reject(error, FolderMergeSession::tr("Specify an output folder for this read-only preview."));
+    const QFileInfo output(paths.output);
+    if (output.exists() && !output.isDir())
+        return reject(error, FolderMergeSession::tr("The output folder path is occupied by a file at %1").arg(paths.output));
+    return true;
+}
+
 // Resolve every existing ancestor of a not-yet-created output. canonicalFilePath
 // alone returns empty for such paths and would miss an existing symlink above it.
 QString physicalPath(const QString &path)
@@ -27,6 +43,7 @@ QString physicalPath(const QString &path)
         const QFileInfo info(current);
         const QString canonical = info.canonicalFilePath();
         if (!canonical.isEmpty()) {
+            if (!missing.isEmpty() && !info.isDir()) return {};
             QString resolved = canonical;
             for (const QString &component : missing) resolved = QDir(resolved).filePath(component);
             return QDir::cleanPath(resolved);
@@ -104,6 +121,8 @@ bool FolderMergeSession::setPaths(const QString &base, const QString &left, cons
     }
     if ((isDirty() || m_plan.manualCount()) && !discardManual)
         return reject(error, tr("更换路径会丢弃未应用的人工决策，请先明确确认丢弃。"));
+    // 先检查新路径，避免已确认重扫却因路径错误丢失旧计划。
+    if (state() == State::Open && !validatePaths(paths, error)) return false;
     m_paths = paths;
     m_plan = FolderMerge::Plan();
     m_plan.paths = paths;
@@ -139,13 +158,7 @@ bool FolderMergeSession::startScan(bool discardManual, QString *error)
     if (isScanning()) return reject(error, tr("扫描仍在运行，请先取消并等待停止。"));
     if ((isDirty() || m_plan.manualCount()) && !discardManual)
         return reject(error, tr("重扫会丢弃未应用的人工决策，请先明确确认丢弃。"));
-    for (const QString &path : {m_paths.left, m_paths.right}) {
-        if (path.isEmpty() || !QFileInfo(path).isDir())
-            return reject(error, tr("请选择存在的左右目录：%1").arg(path));
-    }
-    if (!m_paths.base.isEmpty() && !QFileInfo(m_paths.base).isDir())
-        return reject(error, tr("祖先目录不存在：%1").arg(m_paths.base));
-    if (m_paths.output.isEmpty()) return reject(error, tr("请指定输出目录路径；预演不会创建该目录。"));
+    if (!validatePaths(m_paths, error)) return false;
     if (!m_scanner.start(m_paths)) return reject(error, tr("无法开始扫描。"));
     // Clear stale decisions only after the new read-only job was accepted.
     m_plan = FolderMerge::Plan();
@@ -202,11 +215,19 @@ bool FolderMergeSession::requestTextMerge(const QString &relativePath, QString *
     const QString outputFile = physicalPath(destination);
     if (m_paths.output.isEmpty() || outputRoot.isEmpty() || outputFile.isEmpty())
         return reject(error, tr("无法安全解析文本合并输出路径；请使用独立输出目录。"));
+    const QFileInfo target(destination);
+    if (!within(outputFile, outputRoot) || target.isSymLink() || (target.exists() && !target.isFile()))
+        return reject(error, tr("Select a regular file inside the output folder as the merge destination."));
     for (const QString &input : {m_paths.base, m_paths.left, m_paths.right}) {
         const QString inputRoot = physicalPath(input);
         if (inputRoot.isEmpty() || within(outputRoot, inputRoot) || within(inputRoot, outputRoot)
             || within(outputFile, inputRoot))
             return reject(error, tr("文本合并输出与输入目录重叠或经符号链接指向输入；请使用独立输出目录。"));
+    }
+    const std::unique_ptr<Files::FileSystem> fs(Files::createNativeFileSystem());
+    for (const auto *side : {&entry->base, &entry->left, &entry->right}) {
+        if (!FolderMerge::snapshotCurrent(*fs, side->info))
+            return reject(error, tr("Input changed or is unavailable. Rescan before merging %1.").arg(side->info.path));
     }
     emit textMergeRequested(QDir(m_paths.base).filePath(relativePath), QDir(m_paths.left).filePath(relativePath),
                             QDir(m_paths.right).filePath(relativePath), destination);

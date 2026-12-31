@@ -10,7 +10,9 @@ struct Paths { QString base, left, right, output; };
 enum class Decision { Unresolved, TakeLeft, TakeRight, TakeBase, Delete, Ignore };
 enum class Conflict { None, Content, DeleteModify, Type, NoBase, Incomplete, Unsupported };
 enum class DirectoryPolicy { RejectManualConflicts, PreserveManual, OverwriteManual };
+enum class Origin { Unknown, Unchanged, LeftOnly, RightOnly, BothSame, BothDifferent };
 
+bool snapshotCurrent(const Files::FileSystem &fs, const Files::FileInfo &before);
 QString decisionLabel(Decision decision);
 QString conflictLabel(Conflict conflict);
 QString kindLabel(Folder::Kind kind);
@@ -25,6 +27,9 @@ struct Entry {
     bool manual = false;
     bool blockedByAncestor = false;
     int descendantConflicts = 0;
+    Origin origin = Origin::Unknown;
+    QString changeLabel() const;
+    bool modifiedFile() const;
     bool isDirectory() const;
     bool unresolved() const;
     bool canRequestTextMerge() const;

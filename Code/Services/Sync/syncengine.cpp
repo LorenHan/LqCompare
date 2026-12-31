@@ -136,6 +136,38 @@ void removeFrom(Item &item, bool left, const Options &options, const char *code,
         assign(item, Action::Skip, "deletion-protected", QStringLiteral("删除保护：保留目标条目或范围内含排除项"));
     else assign(item, left ? Action::DeleteLeft : Action::DeleteRight, code, reason);
 }
+QString parentPath(const QString &path) {
+    const int slash = path.lastIndexOf(QLatin1Char('/'));
+    return slash < 0 ? QString() : path.left(slash);
+}
+void protectDeletedTrees(Plan &plan, const Baseline &baseline) {
+    // 父项先于子项。记录整棵被删除目录的根，避免把同一冲突拆成删除、复制和失败。
+    QHash<QString, QString> deletedRoots;
+    QSet<QString> conflicts;
+    for (const auto &item : qAsConst(plan.items)) {
+        auto root = deletedRoots.value(parentPath(item.relativePath));
+        if (root.isEmpty()) {
+            if (item.left.exists() == item.right.exists()
+                || (item.left.kind != Folder::Kind::Directory && item.right.kind != Folder::Kind::Directory)
+                || baseline.entries.value(item.relativePath).kind != Folder::Kind::Directory) continue;
+            root = item.relativePath;
+        }
+        if (item.left.kind == Folder::Kind::Directory || item.right.kind == Folder::Kind::Directory)
+            deletedRoots.insert(item.relativePath, root);
+        if (item.action == Action::Conflict || copying(item.action) || makingDirectory(item.action))
+            conflicts.insert(root);
+    }
+    if (conflicts.isEmpty()) return;
+    for (auto &item : plan.items) {
+        const auto root = deletedRoots.value(parentPath(item.relativePath));
+        if (conflicts.contains(item.relativePath))
+            assign(item, Action::Conflict, "directory-delete-conflict",
+                   QStringLiteral("Folder deleted on one side, changed on the other."));
+        else if (conflicts.contains(root) && isActionable(item.action))
+            assign(item, Action::Conflict, "parent-delete-conflict",
+                   QStringLiteral("Preserved because of a deletion conflict in %1.").arg(root));
+    }
+}
 void streamFingerprint(QDataStream &stream, const Fingerprint &f) {
     stream << int(f.kind) << f.size << f.modifiedNs << f.createdNs << f.attributes << f.sha256 << f.error;
 }
@@ -257,7 +289,7 @@ Plan makePlan(const Folder::Result &scan, const Options &options, const Baseline
         plan.warnings << QStringLiteral("当前无有效基线，使用保守模式：两侧内容不同即冲突，不能据此声称两侧均改。");
     if (!options.excludedPaths.isEmpty()) plan.warnings << QStringLiteral("已按排除条件限定范围；排除项在两侧均受删除保护。");
     QSet<QString> names;
-    QStringList blockedParents;
+    QSet<QString> blockedParents;
     auto entries = scan.entries;
     std::sort(entries.begin(), entries.end(), [](const Folder::Entry &a, const Folder::Entry &b) { return a.relativePath < b.relativePath; });
     for (const auto &entry : entries) {
@@ -273,12 +305,11 @@ Plan makePlan(const Folder::Result &scan, const Options &options, const Baseline
         if (names.contains(normalized)) { plan.error = QStringLiteral("名称大小写或 Unicode 规范形式冲突：%1").arg(entry.relativePath); return plan; }
         names.insert(normalized);
         Item item; item.relativePath = entry.relativePath;
-        bool parentBlocked = false;
-        for (const auto &path : blockedParents) if (beneath(item.relativePath, path)) parentBlocked = true;
         if (excluded(item.relativePath, options)) {
             assign(item, Action::Skip, "excluded", QStringLiteral("范围排除：两侧均不复制、不删除")); plan.items << item; continue;
         }
-        if (parentBlocked) {
+        if (blockedParents.contains(parentPath(item.relativePath))) {
+            blockedParents.insert(item.relativePath);
             assign(item, Action::Conflict, "parent-conflict", QStringLiteral("父路径存在类型冲突，子项不执行")); plan.items << item; continue;
         }
         const auto leftSafe = safePath(plan.leftRoot, item.relativePath, *fs);
@@ -293,7 +324,6 @@ Plan makePlan(const Folder::Result &scan, const Options &options, const Baseline
         if (unsupported || entry.nameCaseDifference || !leftSafe.isEmpty() || !rightSafe.isEmpty()
             || (item.left.exists() && item.right.exists() && item.left.kind != item.right.kind)) {
             assign(item, Action::Conflict, "unsupported-type", QStringLiteral("类型冲突、符号链接或特殊文件：需手动处理，不跟随链接"));
-            blockedParents << item.relativePath;
         } else if (sameContent(item.left, item.right)) {
             assign(item, Action::Skip, "equal", QStringLiteral("内容相同，无需同步"));
         } else if (options.mode != Mode::TwoWay) {
@@ -306,6 +336,9 @@ Plan makePlan(const Folder::Result &scan, const Options &options, const Baseline
             } else if (!target.exists()) copyTo(item, toLeft, "source-only", QStringLiteral("源侧独有条目"));
             else if (options.mode == Mode::Mirror) copyTo(item, toLeft, "mirror-different", QStringLiteral("镜像：以源侧内容覆盖目标；先备份目标"));
             else if (source.modifiedNs > target.modifiedNs) copyTo(item, toLeft, "source-newer", QStringLiteral("更新：源侧较新；先备份目标"));
+            else if (source.modifiedNs == target.modifiedNs)
+                assign(item, Action::Conflict, "same-time-different-content",
+                       QStringLiteral("Same modification time, different content. Review both files before updating."));
             else assign(item, Action::Skip, "source-not-newer", QStringLiteral("更新：源侧不比目标新，保留目标"));
         } else if (!plan.baselineUsed) {
             if (!item.left.exists()) copyTo(item, true, "right-only-no-baseline", QStringLiteral("无基线：右侧独有，复制到左侧（不推断删除）"));
@@ -326,8 +359,10 @@ Plan makePlan(const Folder::Result &scan, const Options &options, const Baseline
                 else removeFrom(item, true, options, "right-deleted", QStringLiteral("右侧相对基线已删除，左侧未变；左侧移到回收站"));
             } else assign(item, Action::Conflict, "baseline-inconsistent", QStringLiteral("基线状态无法解释当前差异，请重建基线"));
         }
+        if (item.action == Action::Conflict) blockedParents.insert(item.relativePath);
         plan.items << item;
     }
+    if (options.mode == Mode::TwoWay && plan.baselineUsed) protectDeletedTrees(plan, *baseline);
     plan.complete = true;
     return plan;
 }
@@ -337,6 +372,33 @@ Plan preview(const QString &leftRoot, const QString &rightRoot, const Options &o
     return makePlan(Folder::compare(leftRoot, rightRoot, {}, cancelled, progress), options, baseline, cancelled);
 }
 
+QString selectionError(const Plan &plan, int *blockedIndex) {
+    // 检查直接父子依赖即可。多级目录缺少中间项时，同样会有一对不一致的父子项。
+    QHash<QString, int> parents;
+    for (int i = 0; i < plan.items.size(); ++i) {
+        const auto &item = plan.items.at(i);
+        if ((makingDirectory(item.action) && !item.selected)
+            || (deleting(item.action) && item.selected
+                && (item.left.kind == Folder::Kind::Directory || item.right.kind == Folder::Kind::Directory)))
+            parents.insert(item.relativePath, i);
+    }
+    if (parents.isEmpty()) return {};
+    for (int i = 0; i < plan.items.size(); ++i) {
+        const auto &item = plan.items.at(i);
+        const int parentIndex = parents.value(parentPath(item.relativePath), -1);
+        if (parentIndex < 0) continue;
+        const auto &parent = plan.items.at(parentIndex);
+        if (makingDirectory(parent.action) && item.selected && isActionable(item.action)) {
+            if (blockedIndex) *blockedIndex = i;
+            return QStringLiteral("Select the parent folder %1 or uncheck %2.").arg(parent.relativePath, item.relativePath);
+        }
+        if (deleting(parent.action) && (!item.selected || item.action != parent.action)) {
+            if (blockedIndex) *blockedIndex = parentIndex;
+            return QStringLiteral("Uncheck deletion of %1 to keep %2.").arg(parent.relativePath, item.relativePath);
+        }
+    }
+    return {};
+}
 Summary summarize(const Plan &plan) {
     Summary out;
     for (const auto &item : plan.items) {
@@ -412,6 +474,16 @@ Report Executor::execute(const Plan &plan, const Confirmation &confirmation,
         return report;
     };
     if (stopped(cancelled)) return cancelledReport();
+    int blockedIndex = -1;
+    report.error = selectionError(plan, &blockedIndex);
+    if (!report.error.isEmpty()) {
+        ItemResult blocked;
+        blocked.item = plan.items.at(blockedIndex);
+        blocked.outcome = Outcome::Failed;
+        blocked.message = report.error;
+        report.items << blocked;
+        return report;
+    }
     std::unique_ptr<Files::FileSystem> fs(Files::createNativeFileSystem());
     auto rootsValid = [&](bool changed) {
         return sameFingerprint(plan.leftRootIdentity, fingerprint(plan.leftRoot, *fs, cancelled), changed)

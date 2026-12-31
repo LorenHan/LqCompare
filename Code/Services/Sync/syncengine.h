@@ -124,6 +124,7 @@ Plan preview(const QString &leftRoot, const QString &rightRoot, const Options &o
              const Baseline *baseline = nullptr, const std::atomic_bool *cancelled = nullptr,
              const Folder::Progress &progress = {});
 Summary summarize(const Plan &plan);
+QString selectionError(const Plan &plan, int *blockedIndex = nullptr);
 QByteArray confirmationDigest(const Plan &plan);
 QString exportPlanText(const Plan &plan);
 

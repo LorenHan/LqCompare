@@ -378,9 +378,15 @@ void SyncPreviewDialog::Private::build()
     leftTree = makeTree("syncLeftTree", {QStringLiteral("左目录"), QStringLiteral("类型 / 大小")});
     planTree = makeTree("syncPlanTree", {QStringLiteral("动作"), QStringLiteral("相对路径"), QStringLiteral("源"),
                                        QStringLiteral("目标"), QStringLiteral("大小"), QStringLiteral("原因")});
-    planTree->setColumnWidth(0, 205); planTree->setColumnWidth(1, 180);
-    planTree->setColumnWidth(2, 60); planTree->setColumnWidth(3, 60); planTree->setColumnWidth(4, 80);
+    planTree->setColumnWidth(0, 235); planTree->setColumnWidth(1, 180);
+    planTree->setColumnWidth(2, 45); planTree->setColumnWidth(3, 45); planTree->setColumnWidth(4, 80);
     rightTree = makeTree("syncRightTree", {QStringLiteral("右目录"), QStringLiteral("类型 / 大小")});
+    // 侧栏优先展示文件名，避免固定的首列把短文件名也截断。
+    for (auto *side : {leftTree, rightTree}) {
+        side->header()->setStretchLastSection(false);
+        side->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+        side->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    }
     splitter->setStretchFactor(0, 1); splitter->setStretchFactor(1, 4); splitter->setStretchFactor(2, 1);
     splitter->setSizes({210, 760, 210}); tabs->addTab(splitter, QStringLiteral("同步预演"));
     auto *reportPage = new QWidget(tabs); auto *reportLayout = new QVBoxLayout(reportPage);
@@ -531,8 +537,10 @@ void SyncPreviewDialog::Private::updateControls()
     previewButton->setEnabled(work == Work::None && !left->text().trimmed().isEmpty() && !right->text().trimmed().isEmpty());
     bool selected = false;
     for (const auto &item : plan.items) if (item.selected && Sync::isActionable(item.action)) { selected = true; break; }
-    executeButton->setEnabled(work == Work::None && validPlan && plan.executable() && selected && !confirming);
+    const auto blocked = Sync::selectionError(plan);
+    executeButton->setEnabled(work == Work::None && validPlan && plan.executable() && selected && !confirming && blocked.isEmpty());
     executeButton->setToolTip(!validPlan ? QStringLiteral("请先生成完整预演") : QStringLiteral("仅执行已勾选项；冲突不会自动解决"));
+    if (!blocked.isEmpty()) executeButton->setToolTip(blocked);
     exportButton->setEnabled(work == Work::None && validPlan);
     reviewButton->setEnabled(work == Work::None && validPlan && !confirming);
     cancelButton->setEnabled(work == Work::Preview || work == Work::Execute);
@@ -562,6 +570,8 @@ void SyncPreviewDialog::Private::updateSummary()
     QString text = summary.text();
     if (!plan.warnings.isEmpty()) text += '\n' + plan.warnings.join('\n');
     if (summary.conflicts) text += QStringLiteral("\n冲突条目不可执行，请先检查并解决后重新预演。");
+    const auto blocked = Sync::selectionError(plan);
+    if (!blocked.isEmpty()) text += '\n' + blocked;
     summaryLabel->setText(text);
     updateControls();
 }
@@ -624,9 +634,11 @@ void SyncPreviewDialog::Private::renderPlan()
             row->setCheckState(0, item.selected ? Qt::Checked : Qt::Unchecked);
         }
         QString action = Sync::actionLabel(item.action);
-        if (overwrites(item)) action += QStringLiteral(" (overwrite with backup)");
-        if (isDeletion(item.action)) action += QStringLiteral("（回收站）");
+        if (overwrites(item)) action = tr("Back up & copy");
+        if (isDeletion(item.action)) action = tr("Move to Trash");
         row->setText(0, action); row->setText(1, item.relativePath);
+        row->setToolTip(0, action);
+        row->setToolTip(1, item.relativePath);
         const QString leftPath = absolutePath(plan.leftRoot, item.relativePath);
         const QString rightPath = absolutePath(plan.rightRoot, item.relativePath);
         if (actionable) {
@@ -957,6 +969,7 @@ void SyncPreviewDialog::cancelOperation()
 bool SyncPreviewDialog::executePlan()
 {
     if (isBusy() || d->confirming || !d->validPlan || !d->plan.executable()) return false;
+    if (!Sync::selectionError(d->plan).isEmpty()) return false;
     const auto plan = d->plan;
     const auto summary = Sync::summarize(plan);
     if (summary.copies + summary.directories + summary.deletions == 0) return false;

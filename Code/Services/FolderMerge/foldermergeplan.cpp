@@ -123,6 +123,16 @@ void classify(Entry &entry, const Plan &plan, const Index &bl, const Index &br, 
             return;
         }
     }
+    // 相对祖先的修改归属独立于人工选择，筛选结果不能随决策改变。
+    const bool leftRightEqual = equal(entry.relativePath, entry.left, entry.right, lr);
+    const bool leftBaseEqual = equal(entry.relativePath, entry.base, entry.left, bl);
+    const bool rightBaseEqual = equal(entry.relativePath, entry.base, entry.right, br);
+    if (plan.hasBase) {
+        if (leftBaseEqual && rightBaseEqual) entry.origin = Origin::Unchanged;
+        else if (leftBaseEqual) entry.origin = Origin::RightOnly;
+        else if (rightBaseEqual) entry.origin = Origin::LeftOnly;
+        else entry.origin = leftRightEqual ? Origin::BothSame : Origin::BothDifferent;
+    }
     // A change in kind is always explicitly reviewed, including a one-sided
     // file-to-directory replacement. No recursive copy hides that decision.
     QVector<Kind> kinds;
@@ -132,7 +142,6 @@ void classify(Entry &entry, const Plan &plan, const Index &bl, const Index &br, 
         conflict(Conflict::Type, QObject::tr("祖先/左/右的条目类型不同，需明确选择保留哪一侧。"));
         return;
     }
-    const bool leftRightEqual = equal(entry.relativePath, entry.left, entry.right, lr);
     if (!plan.hasBase) {
         if (leftRightEqual) {
             entry.decision = Decision::TakeLeft;
@@ -151,8 +160,6 @@ void classify(Entry &entry, const Plan &plan, const Index &bl, const Index &br, 
             ? QObject::tr("左右内容相同，采用共同结果。") : QObject::tr("左右均已删除，计划不输出该条目。");
         return;
     }
-    const bool leftBaseEqual = equal(entry.relativePath, entry.base, entry.left, bl);
-    const bool rightBaseEqual = equal(entry.relativePath, entry.base, entry.right, br);
     if (leftBaseEqual) {
         entry.decision = entry.right.exists() ? Decision::TakeRight : Decision::Delete;
         entry.explanation = QObject::tr("左侧与祖先相同，仅右侧改变；采用右侧结果。");
@@ -174,6 +181,15 @@ bool fail(QString *error, const QString &message)
     if (error) *error = message;
     return false;
 }
+}
+
+bool snapshotCurrent(const Files::FileSystem &fs, const Files::FileInfo &before)
+{
+    Files::ErrorCode error;
+    const auto now = fs.stat(before.path, &error);
+    return error.ok() && before.exists && now.exists
+        && before.isDirectory == now.isDirectory && before.isSymLink == now.isSymLink
+        && before.size == now.size && before.lastModified == now.lastModified;
 }
 
 QString decisionLabel(Decision decision)
@@ -213,6 +229,33 @@ QString kindLabel(Kind kind)
     case Kind::Other: return QObject::tr("特殊文件");
     }
     return {};
+}
+
+bool Entry::modifiedFile() const
+{
+    if (base.kind != Kind::File || origin == Origin::Unknown || origin == Origin::Unchanged) return false;
+    return (left.kind == Kind::File && origin != Origin::RightOnly)
+        || (right.kind == Kind::File && origin != Origin::LeftOnly);
+}
+
+QString Entry::changeLabel() const
+{
+    if (origin == Origin::Unknown) return {};
+    if (origin == Origin::Unchanged) return QObject::tr("Unchanged");
+    QString change;
+    if (conflict == Conflict::Type) change = QObject::tr("Type change");
+    else if (conflict == Conflict::DeleteModify)
+        return left.exists() ? QObject::tr("Modified left, deleted right") : QObject::tr("Deleted left, modified right");
+    else if (!base.exists()) change = QObject::tr("Added");
+    else if (!left.exists() || !right.exists()) change = QObject::tr("Removed");
+    else change = QObject::tr("Modified");
+    switch (origin) {
+    case Origin::LeftOnly: return QObject::tr("%1 on left").arg(change);
+    case Origin::RightOnly: return QObject::tr("%1 on right").arg(change);
+    case Origin::BothSame: return QObject::tr("%1 on both sides (same)").arg(change);
+    case Origin::BothDifferent: return QObject::tr("%1 on both sides (different)").arg(change);
+    default: return change;
+    }
 }
 
 bool Entry::isDirectory() const
@@ -264,6 +307,9 @@ QString Plan::previewText() const
         text.replace(QLatin1Char('\t'), QStringLiteral("\\t"));
         text.replace(QLatin1Char('\r'), QStringLiteral("\\r"));
         text.replace(QLatin1Char('\n'), QStringLiteral("\\n"));
+        text.replace(QChar(0x0085), QStringLiteral("\\u0085"));
+        text.replace(QChar(0x2028), QStringLiteral("\\u2028"));
+        text.replace(QChar(0x2029), QStringLiteral("\\u2029"));
         return text;
     };
     QStringList lines;
@@ -278,7 +324,7 @@ QString Plan::previewText() const
           << executionDisabledReason();
     if (!error.isEmpty()) lines << QObject::tr("错误：%1").arg(escaped(error));
     for (const auto &warning : warnings) lines << QObject::tr("提示：%1").arg(escaped(warning));
-    lines << QObject::tr("相对路径\t左类型\t祖先类型\t右类型\t输出决策\t来源\t判定\t说明");
+    lines << QObject::tr("Path\tLeft\tBase\tRight\tDecision\tSource\tStatus\tReason\tChange vs base");
     for (const auto &entry : entries) {
         const Side *source = chosen(entry, entry.decision);
         lines << QStringList{escaped(entry.relativePath), kindLabel(entry.left.kind), kindLabel(entry.base.kind),
@@ -287,7 +333,7 @@ QString Plan::previewText() const
                               (entry.manual ? QObject::tr("人工；") : QObject::tr("自动；"))
                                   + conflictLabel(entry.conflict)
                                   + (entry.blockedByAncestor ? QObject::tr("；被父项阻止") : QString()),
-                              escaped(entry.explanation)}.join(QLatin1Char('\t'));
+                              escaped(entry.explanation), entry.changeLabel()}.join(QLatin1Char('\t'));
     }
     return lines.join(QLatin1Char('\n')) + QLatin1Char('\n');
 }
@@ -409,17 +455,10 @@ Plan buildPlan(const Paths &paths, const Folder::Options &options, const std::at
     // Pair comparisons stop at type conflicts. Check every inventoried source
     // again so edits inside such a subtree cannot keep a stale plan complete.
     // Root metadata additionally detects late top-level additions/removals.
-    const auto stillCurrent = [fs](const Files::FileInfo &before) {
-        Files::ErrorCode error;
-        const auto now = fs->stat(before.path, &error);
-        return error.ok() && before.exists && now.exists
-            && before.isDirectory == now.isDirectory && before.isSymLink == now.isSymLink
-            && before.size == now.size && before.lastModified == now.lastModified;
-    };
     if (allComplete) {
         for (const auto &entry : plan.entries) {
             for (const Side *side : {&entry.base, &entry.left, &entry.right}) {
-                if (side->exists() && !stillCurrent(side->info)) {
+                if (side->exists() && !snapshotCurrent(*fs, side->info)) {
                     allComplete = false;
                     plan.warnings << QObject::tr("扫描后来源已变化：%1。请重新扫描。").arg(side->info.path);
                 }
@@ -431,7 +470,7 @@ Plan buildPlan(const Paths &paths, const Folder::Options &options, const std::at
             }
         }
         for (auto it = rootSnapshots.cbegin(); it != rootSnapshots.cend(); ++it) {
-            if (!stillCurrent(it.value())) {
+            if (!snapshotCurrent(*fs, it.value())) {
                 allComplete = false;
                 plan.warnings << QObject::tr("扫描后根目录已变化：%1。请重新扫描。").arg(it.key());
             }
@@ -453,6 +492,9 @@ bool setDecision(Plan &plan, const QString &relativePath, Decision decision, Dir
     if (error) error->clear();
     const Entry *target = plan.find(relativePath);
     if (!target) return fail(error, QObject::tr("计划中没有该条目。"));
+    if (policy != DirectoryPolicy::RejectManualConflicts && policy != DirectoryPolicy::PreserveManual
+        && policy != DirectoryPolicy::OverwriteManual)
+        return fail(error, QObject::tr("Invalid directory policy."));
     if (decision == Decision::Unresolved) return resetDecision(plan, relativePath, error);
     if (decision == Decision::TakeBase && !plan.hasBase)
         return fail(error, QObject::tr("没有祖先，无法接受祖先。"));
