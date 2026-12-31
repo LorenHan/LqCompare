@@ -12,10 +12,15 @@ class QTimer;
 namespace LqCompare {
 
 class FolderPreview : public QWidget {
+    Q_OBJECT
 public:
     explicit FolderPreview(QWidget *parent);
     ~FolderPreview() override;
     void select(const Folder::Entry *entry, const QString &leftRoot, const QString &rightRoot);
+
+signals:
+    void inspectDifference(const QString &left, const QString &right, int leftLine, int rightLine,
+                           qint64 byteOffset);
 
 private:
     void start();
@@ -28,6 +33,7 @@ private:
     QString m_rightRoot;
     quint64 m_revision = 0;
     bool m_pending = false;
+    bool m_bytePreview = false;
 };
 
 }

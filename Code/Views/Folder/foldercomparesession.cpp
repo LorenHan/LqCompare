@@ -307,6 +307,7 @@ QWidget *FolderCompareSession::createView(QWidget *parent)
             updateStatus(error);
     });
     connect(view, &FolderCompareView::compareFilesRequested, this, &FolderCompareSession::compareFilesRequested);
+    connect(view, &FolderCompareView::inspectDifference, this, &FolderCompareSession::inspectDifference);
     connect(view, &FolderCompareView::navigationStatus, this, &FolderCompareSession::updateStatus);
     return view;
 }

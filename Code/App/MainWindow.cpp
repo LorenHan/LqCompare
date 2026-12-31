@@ -802,6 +802,33 @@ CompareSession *MainWindow::openDocument(const SessionDocument &document, const 
         folder->setPaths(left, right);
         connect(folder, &FolderCompareSession::compareFilesRequested, this,
                 [this](const QString &l, const QString &r) { openPaths({l, r}); });
+        connect(folder, &FolderCompareSession::inspectDifference, this,
+                [this](const QString &left, const QString &right, int leftLine, int rightLine, qint64 byteOffset) {
+            if (byteOffset >= 0) {
+                if (!openPaths({left, right}, "hex")) return;
+                auto *hex = qobject_cast<HexCompareSession *>(m_sessions->currentSession());
+                if (hex) hex->jumpToOffset(byteOffset);
+                return;
+            }
+            if (!openPaths({left, right}, "text")) return;
+            auto *text = qobject_cast<TextCompareSession *>(m_sessions->currentSession());
+            if (!text) return;
+            // 新标签采用与文件夹预览一致的精确比较，确保换行差异也能定位。
+            Text::CompareOptions options;
+            options.ignoreEol = false;
+            text->setComparisonOptions(options);
+            text->setFocusModifications(true);
+            const auto &rows = text->comparison().rows;
+            const auto &modified = text->modifiedRows();
+            for (int i = 0; i < modified.size(); ++i) {
+                const auto &row = rows.at(modified.at(i));
+                if (row.leftLine + 1 == leftLine && row.rightLine + 1 == rightLine) {
+                    text->selectDifference(i);
+                    return;
+                }
+            }
+            text->goToLine(leftLine, true);
+        });
         connect(folder, &FolderCompareSession::pathsChanged, this, [this, folder] { remember(folder); });
         connect(folder, &FolderCompareSession::reportAvailabilityChanged, this, &MainWindow::updateCommandState);
     } else if (auto *hex = qobject_cast<HexCompareSession *>(session)) {

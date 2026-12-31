@@ -953,6 +953,7 @@ FolderCompareView::FolderCompareView(QWidget *parent) : QWidget(parent)
             m_leftTree->verticalScrollBar(), &QScrollBar::setValue);
     layout->addWidget(splitter, 1);
     m_preview = new FolderPreview(this);
+    connect(m_preview, &FolderPreview::inspectDifference, this, &FolderCompareView::inspectDifference);
     m_preview->hide();
     layout->addWidget(m_preview);
     connect(m_showPreview, &QCheckBox::toggled, this, [this] {

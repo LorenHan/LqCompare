@@ -165,6 +165,22 @@ FolderPreview::FolderPreview(QWidget *parent) : QWidget(parent)
     layout->addWidget(m_summary);
     m_rows = new QTableWidget(0, 4, this);
     m_rows->setObjectName("folderPreviewRows");
+    m_rows->setToolTip(tr("Double-click a row or press Enter to inspect this change in a new tab."));
+    connect(m_rows, &QTableWidget::cellActivated, this, [this](int row, int) {
+        if (row < 0 || row >= m_rows->rowCount()) return;
+        const auto &a = m_entry.left.info;
+        const auto &b = m_entry.right.info;
+        if (!Folder::sourceStillCurrent(a, m_leftRoot) || !Folder::sourceStillCurrent(b, m_rightRoot)) {
+            m_summary->setText(tr("File changed or unavailable. Run the comparison again."));
+            m_rows->hide();
+            return;
+        }
+        const qint64 position = m_rows->item(row, 0)->text().toLongLong();
+        if (m_bytePreview)
+            emit inspectDifference(a.path, b.path, 0, 0, position);
+        else
+            emit inspectDifference(a.path, b.path, int(position), m_rows->item(row, 2)->text().toInt(), -1);
+    });
     m_rows->setMaximumHeight(170);
     m_rows->setMinimumHeight(90);
     m_rows->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -225,7 +241,9 @@ void FolderPreview::start()
             if (!m_timer->isActive()) start();
             return;
         }
-        const auto text = m_entry.relativePath + "    |    " + result->summary;
+        m_bytePreview = result->bytes;
+        auto text = m_entry.relativePath + "    |    " + result->summary;
+        if (!result->rows.isEmpty()) text += tr("    |    Double-click a row to inspect");
         m_summary->setText(text);
         m_summary->setToolTip(text.toHtmlEscaped());
         m_rows->setHorizontalHeaderLabels(result->bytes

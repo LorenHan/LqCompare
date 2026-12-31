@@ -38,6 +38,8 @@ public slots:
 signals:
     void pathsChanged(const QString &leftPath, const QString &rightPath);
     void compareFilesRequested(const QString &leftPath, const QString &rightPath);
+    void inspectDifference(const QString &left, const QString &right, int leftLine, int rightLine,
+                           qint64 byteOffset);
     void scanFinished(const LqCompare::Folder::Result &result);
     void reportAvailabilityChanged();
 

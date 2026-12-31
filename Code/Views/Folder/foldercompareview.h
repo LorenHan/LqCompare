@@ -103,6 +103,8 @@ signals:
     void compareRequested(const QString &leftPath, const QString &rightPath);
     void cancelRequested();
     void compareFilesRequested(const QString &leftPath, const QString &rightPath);
+    void inspectDifference(const QString &left, const QString &right, int leftLine, int rightLine,
+                           qint64 byteOffset);
     void navigationStatus(const QString &status);
     // 递归档位或深度上限被用户改动时发出（DIR-003 第 3 条）。
     //
