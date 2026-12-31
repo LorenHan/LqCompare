@@ -69,6 +69,7 @@ private:
     QVector<int> reviewRows() const;
     void setRowFilter(RowFilter filter);
     void moveToCell(int row, int column);
+    QModelIndex changedCellTarget(int side, const QModelIndex &current, int step, bool wrap) const;
     void moveToChangedCell(int step);
     void moveToMark(int step);
     void toggleMarks();

@@ -101,7 +101,12 @@ void uniteRegion(Region &target, const Region &source)
 {
     target.bounds = target.bounds.united(source.bounds);
     target.pixelCount += source.pixelCount;
-    target.maximumChannelDifference = qMax(target.maximumChannelDifference, source.maximumChannelDifference);
+    if (source.maximumChannelDifference > target.maximumChannelDifference
+        || (source.maximumChannelDifference == target.maximumChannelDifference
+            && positionLess(source.peakPixel, target.peakPixel))) {
+        target.maximumChannelDifference = source.maximumChannelDifference;
+        target.peakPixel = source.peakPixel;
+    }
     if (positionLess(source.firstPixel, target.firstPixel)) target.firstPixel = source.firstPixel;
 }
 
@@ -150,12 +155,14 @@ void findRegions(Result *result, Connectivity connectivity, int maximumRegions)
             if ((row[x] & 0x00ffffffU) == 0) { ++x; continue; }
             const int first = x;
             int maximumDelta = 0;
+            int peakX = x;
             while (x < mask.width() && (row[x] & 0x00ffffffU) != 0) {
-                maximumDelta = qMax(maximumDelta, qMax(qMax(qRed(row[x]), qGreen(row[x])), qBlue(row[x])));
+                const int delta = qMax(qMax(qRed(row[x]), qGreen(row[x])), qBlue(row[x]));
+                if (delta > maximumDelta) { maximumDelta = delta; peakX = x; }
                 ++x;
             }
             const int last = x - 1;
-            Region runRegion{QRect(first, y, x - first, 1), x - first, maximumDelta, QPoint(first, y)};
+            Region runRegion{QRect(first, y, x - first, 1), x - first, maximumDelta, QPoint(first, y), QPoint(peakX, y)};
             while (previousStart < previous.size() && previous[previousStart].last + margin < first) ++previousStart;
             int label = -1;
             for (int p = previousStart; p < previous.size() && previous[p].first <= last + margin; ++p) {
@@ -263,6 +270,34 @@ bool load(const QString &path, Document *document, QString *error, const Limits 
     return true;
 }
 
+namespace {
+// 自动平移和精确比较共用计分规则，原始通道误差统计独立于容差。
+QRgb pixelDifference(QRgb pa, QRgb pb, const CompareOptions &options, Result *stats = nullptr)
+{
+    const int delta[] = {std::abs(qRed(pa) - qRed(pb)), std::abs(qGreen(pa) - qGreen(pb)),
+                         std::abs(qBlue(pa) - qBlue(pb)), std::abs(qAlpha(pa) - qAlpha(pb))};
+    if (stats) {
+        for (int c = 0; c < 4; ++c) {
+            stats->channelTotals[c] += delta[c];
+            stats->channelPeaks[c] = qMax(stats->channelPeaks[c], delta[c]);
+        }
+    }
+    int dr = delta[0], dg = delta[1], db = delta[2];
+    if (options.alphaMode == AlphaMode::Only) dr = dg = db = 0;
+    else if (options.distance == Distance::Luma) dr = dg = db = std::abs(qGray(pa) - qGray(pb));
+    const int da = options.alphaMode == AlphaMode::Ignore ? 0 : delta[3];
+    const int distance = options.distance == Distance::Sum ? dr + dg + db + da
+        : qMax(qMax(dr, dg), qMax(db, da));
+    if (distance <= options.channelTolerance) return qRgb(0, 0, 0);
+    if (stats) {
+        if (!delta[3]) ++stats->rgbOnlyChanges;
+        else if (!delta[0] && !delta[1] && !delta[2]) ++stats->alphaOnlyChanges;
+        else ++stats->mixedChanges;
+    }
+    return qRgb(qMax(dr, da), dg, qMax(db, da));
+}
+}
+
 bool compare(const QImage &left, const QImage &right, Result *result, QString *error,
              const CompareOptions &options, const Limits &limits)
 {
@@ -336,20 +371,8 @@ bool compare(const QImage &left, const QImage &right, Result *result, QString *e
                 out[x] = hasA ? qRgb(255, 160, 0) : qRgb(0, 200, 255);
                 different = true;
             } else {
-                const int delta[] = {std::abs(qRed(pa) - qRed(pb)), std::abs(qGreen(pa) - qGreen(pb)),
-                                     std::abs(qBlue(pa) - qBlue(pb)), std::abs(qAlpha(pa) - qAlpha(pb))};
-                for (int c = 0; c < 4; ++c) {
-                    next.channelTotals[c] += delta[c];
-                    next.channelPeaks[c] = qMax(next.channelPeaks[c], delta[c]);
-                }
-                int dr = delta[0], dg = delta[1], db = delta[2];
-                if (options.alphaMode == AlphaMode::Only) dr = dg = db = 0;
-                else if (options.distance == Distance::Luma) dr = dg = db = std::abs(qGray(pa) - qGray(pb));
-                const int da = options.alphaMode == AlphaMode::Ignore ? 0 : delta[3];
-                const int distance = options.distance == Distance::Sum ? dr + dg + db + da
-                    : qMax(qMax(dr, dg), qMax(db, da));
-                different = distance > options.channelTolerance;
-                out[x] = different ? qRgb(qMax(dr, da), dg, qMax(db, da)) : qRgb(0, 0, 0);
+                out[x] = pixelDifference(pa, pb, options, &next);
+                different = out[x] != qRgb(0, 0, 0);
             }
             if (different) {
                 ++next.differentPixels;
@@ -361,6 +384,99 @@ bool compare(const QImage &left, const QImage &right, Result *result, QString *e
     if (maxX >= 0) next.differenceBounds = QRect(QPoint(minX, minY), QPoint(maxX, maxY));
     findRegions(&next, options.connectivity, limits.maximumRegions);
     *result = std::move(next);
+    if (error) error->clear();
+    return true;
+}
+
+bool estimateOffset(const QImage &left, const QImage &alignedRight, const CompareOptions &options,
+                    QPoint *offset, QString *error)
+{
+    if (!offset || left.isNull() || alignedRight.isNull())
+        return reject(error, QObject::tr("Open two images before automatic alignment."));
+    if (options.area.isValid())
+        return reject(error, QObject::tr("Clear the canvas area rule before moving the right image."));
+    const Limits limits;
+    if (!validateSize(left.size(), limits, error) || !validateSize(alignedRight.size(), limits, error))
+        return false;
+    if (qAbs(qint64(options.offset.x())) > limits.maximumDimension
+        || qAbs(qint64(options.offset.y())) > limits.maximumDimension)
+        return reject(error, QObject::tr("Invalid starting offset."));
+    const QImage a = left.convertToFormat(QImage::Format_ARGB32);
+    const QImage b = alignedRight.convertToFormat(QImage::Format_ARGB32);
+    if (a.isNull() || b.isNull()) return reject(error, QObject::tr("Insufficient memory for alignment."));
+
+    // 所有候选在相同的左图样本上比较，防止偏移越大、重叠越少反而得分越高。
+    const int rx = qMin(12, qMin(a.width(), b.width()) / 4);
+    const int ry = qMin(12, qMin(a.height(), b.height()) / 4);
+    const QRect initial = b.rect().translated(options.offset);
+    const QRect core = a.rect().intersected(initial.adjusted(rx, ry, -rx, -ry));
+    if (core.isEmpty() || (!rx && !ry))
+        return reject(error, QObject::tr("Too little overlap to estimate a nearby offset."));
+    const auto keyed = [&](QRgb p) {
+        return options.ignoreColor.isValid() && (p | 0xff000000U) == options.ignoreColor.rgb();
+    };
+    const auto matches = [&](QRgb p, QRgb q) {
+        if (options.ignoreTransparent && !qAlpha(p) && !qAlpha(q)) return true;
+        return pixelDifference(p, q, options) == qRgb(0, 0, 0);
+    };
+
+    // 均匀采样辅以边缘像素，避免空白背景上的细线或图标落在采样点之间。
+    const int step = qMax(1, int(std::ceil(std::sqrt(double(core.width()) * core.height() / 4096.0))));
+    QVector<QPoint> samples;
+    int edges = 0;
+    for (int y = core.top(); y <= core.bottom(); ++y) {
+        const auto *row = reinterpret_cast<const QRgb *>(a.constScanLine(y));
+        const auto *above = y ? reinterpret_cast<const QRgb *>(a.constScanLine(y - 1)) : nullptr;
+        for (int x = core.left(); x <= core.right(); ++x) {
+            if (keyed(row[x])) continue;
+            if ((x - core.left()) % step == 0 && (y - core.top()) % step == 0)
+                samples.append(QPoint(x, y));
+            else if (edges < 1024 && ((x && row[x] != row[x - 1]) || (above && row[x] != above[x]))) {
+                samples.append(QPoint(x, y));
+                ++edges;
+            }
+        }
+    }
+    const auto score = [&](QPoint candidate) {
+        int hits = 0;
+        for (const QPoint point : samples) {
+            const QRgb q = b.pixel(point - candidate);
+            if (!keyed(q) && matches(a.pixel(point), q)) ++hits;
+        }
+        return hits;
+    };
+    const int baseline = score(options.offset);
+    int highest = baseline;
+    bool tied = false;
+    QPoint best = options.offset;
+    for (int y = -ry; y <= ry; ++y) {
+        for (int x = -rx; x <= rx; ++x) {
+            if (!x && !y) continue;
+            const QPoint candidate = options.offset + QPoint(x, y);
+            const int hits = score(candidate);
+            if (hits > highest) { highest = hits; best = candidate; tied = false; }
+            else if (hits == highest) tied = true;
+        }
+    }
+    if (tied || highest < baseline + 2 || highest * 2 < samples.size())
+        return reject(error, QObject::tr("No clear improvement within the nearby offsets. Alignment unchanged."));
+
+    // 只有在共同可见的全部像素上仍有改善才应用结果，不允许通过排除更多像素来获胜。
+    const auto overlap = a.rect().intersected(initial).intersected(b.rect().translated(best));
+    int gain = 0;
+    for (int y = overlap.top(); y <= overlap.bottom(); ++y) {
+        const auto *row = reinterpret_cast<const QRgb *>(a.constScanLine(y));
+        const auto *current = reinterpret_cast<const QRgb *>(b.constScanLine(y - options.offset.y()));
+        const auto *proposed = reinterpret_cast<const QRgb *>(b.constScanLine(y - best.y()));
+        for (int x = overlap.left(); x <= overlap.right(); ++x) {
+            const auto p = row[x], before = current[x - options.offset.x()], after = proposed[x - best.x()];
+            if (keyed(p) || keyed(before) || keyed(after)) continue;
+            gain += int(matches(p, after)) - int(matches(p, before));
+        }
+    }
+    if (gain <= 0)
+        return reject(error, QObject::tr("The sampled offset did not improve the full overlap. Alignment unchanged."));
+    *offset = best;
     if (error) error->clear();
     return true;
 }

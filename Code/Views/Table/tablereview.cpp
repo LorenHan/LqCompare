@@ -387,26 +387,35 @@ void TableCompareView::moveToCell(int row, int column)
     m_tables[m_activeSide]->setFocus();
 }
 
-void TableCompareView::moveToChangedCell(int step)
+QModelIndex TableCompareView::changedCellTarget(int side, const QModelIndex &current,
+                                               int step, bool wrap) const
 {
-    auto *table = m_tables[m_activeSide];
-    auto *model = m_models[m_activeSide];
+    if (m_visibleDifferences.isEmpty()) return {};
+    auto *table = m_tables[side];
+    auto *model = m_models[side];
     const auto *header = table->horizontalHeader();
-    const auto current = table->currentIndex();
     const int width = header->count();
     const qint64 total = qint64(width) * model->rowCount();
     qint64 position = current.isValid() ? qint64(current.row()) * width + header->visualIndex(current.column())
                                         : (step > 0 ? -1 : 0);
     for (qint64 count = 0; count < total; ++count) {
-        position = (position + step + total) % total;
+        position += step;
+        if (!wrap && (position < 0 || position >= total)) break;
+        position = (position + total) % total;
         const int row = int(position / width);
         const int column = header->logicalIndex(int(position % width));
-        if (table->isColumnHidden(column)) continue;
+        if (table->isRowHidden(row) || table->isColumnHidden(column)) continue;
         if (!changed(m_session->comparison().rows.at(model->resultRow(row)).cells.at(column))) continue;
-        moveToCell(row, column);
-        return;
+        return model->index(row, column);
     }
-    setFindStatus(tr("No changed cells are visible."));
+    return {};
+}
+
+void TableCompareView::moveToChangedCell(int step)
+{
+    const auto next = changedCellTarget(m_activeSide, m_tables[m_activeSide]->currentIndex(), step, true);
+    if (next.isValid()) moveToCell(next.row(), next.column());
+    else setFindStatus(tr("No changed cells are visible."));
 }
 
 void TableCompareView::toggleMarks()

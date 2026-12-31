@@ -48,6 +48,7 @@ private:
     void storeOptions();
     void updateTitle();
     void updateStatus();
+    QVector<int> navigationOrder() const;
     QString m_leftPath;
     QString m_rightPath;
     Picture::Document m_left;

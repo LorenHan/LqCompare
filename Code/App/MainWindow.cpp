@@ -210,7 +210,8 @@ void MainWindow::updateCommandState()
     auto *folder = qobject_cast<FolderCompareSession *>(session);
     auto *table = qobject_cast<TableCompareSession *>(session);
     const bool ready = session && session->state() == CompareSession::State::Open;
-    const bool navigable = text || merge || folder || qobject_cast<HexCompareSession *>(session) || table;
+    const bool navigable = text || merge || folder || qobject_cast<HexCompareSession *>(session)
+        || qobject_cast<PictureCompareSession *>(session) || table;
     registry.setCurrentSessionType(session ? session->typeId() : QString());
     for (const auto &id : {"file.reload", "session.save", "session.close"})
         registry.setEnabled(QString::fromLatin1(id), session != nullptr, tr("Open a comparison first."));
@@ -1277,6 +1278,7 @@ void MainWindow::navigateDifference(bool next)
     if (auto *text = qobject_cast<TextCompareSession *>(session)) next ? text->nextDifference() : text->previousDifference();
     else if (auto *folder = qobject_cast<FolderCompareSession *>(session)) next ? folder->nextDifference() : folder->previousDifference();
     else if (auto *hex = qobject_cast<HexCompareSession *>(session)) next ? hex->nextDifference() : hex->previousDifference();
+    else if (auto *picture = qobject_cast<PictureCompareSession *>(session)) next ? picture->nextDifference() : picture->previousDifference();
     else if (auto *table = qobject_cast<TableCompareSession *>(session)) next ? table->nextDifference() : table->previousDifference();
     else if (auto *merge = qobject_cast<TextMergeSession *>(session)) next ? merge->nextConflict() : merge->previousConflict();
 }

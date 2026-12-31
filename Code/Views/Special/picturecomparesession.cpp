@@ -220,16 +220,31 @@ void PictureCompareSession::selectDifference(int index)
     // Re-selecting a region also relocates it after the user has panned away.
     emit currentDifferenceChanged(index);
 }
+QVector<int> PictureCompareSession::navigationOrder() const
+{
+    // 窗口快捷键遵守视图筛选和排序，尚未创建视图时使用原始区域顺序。
+    if (const auto *view = qobject_cast<PictureCompareView *>(widget())) return view->visibleRegions();
+    QVector<int> order(m_result.regions.size());
+    for (int i = 0; i < order.size(); ++i) order[i] = i;
+    return order;
+}
+
 void PictureCompareSession::previousDifference()
 {
-    if (!m_result.regions.isEmpty()) selectDifference(qMax(0, m_currentDifference - 1));
+    const auto order = navigationOrder();
+    selectDifference(order.value(qMax(0, order.indexOf(m_currentDifference) - 1), -1));
 }
 void PictureCompareSession::nextDifference()
 {
-    if (!m_result.regions.isEmpty()) selectDifference(qMin(m_result.regions.size() - 1, m_currentDifference + 1));
+    const auto order = navigationOrder();
+    selectDifference(order.value(qMin(order.size() - 1, order.indexOf(m_currentDifference) + 1), -1));
 }
-void PictureCompareSession::firstDifference() { selectDifference(0); }
-void PictureCompareSession::lastDifference() { selectDifference(m_result.regions.size() - 1); }
+void PictureCompareSession::firstDifference() { selectDifference(navigationOrder().value(0, -1)); }
+void PictureCompareSession::lastDifference()
+{
+    const auto order = navigationOrder();
+    if (!order.isEmpty()) selectDifference(order.last());
+}
 
 void PictureCompareSession::updateTitle()
 {

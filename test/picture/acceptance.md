@@ -46,6 +46,12 @@ Use different-sized PNGs for alignment. For review, start with two mostly identi
 | PIC-30 | Export an offline HTML report | BC, Local | Open an exported file offline. Verify escaped source paths, applied rules, counts and three embedded previews. Existing output and source paths are refused. |
 | PIC-31 | Export machine-readable region data | Local | Parse the JSON report. Check stable IDs, zero-based bounds, filter-independent totals and the truncation flag for the bounded region index. |
 
+## Nearby alignment and pixel inspection
+
+With two screenshots open, use **Picture tools → Alignment → Auto-align nearby pixels**. The estimate searches up to 12 pixels around the current displacement on each axis and uses the selected alpha and distance rules. Ambiguous offsets and candidates that do not improve the full shared overlap leave the alignment unchanged. Clear any rectangular area rule before moving the image. Enable **Compare only overlapping pixels** separately to omit the newly exposed edges.
+
+The **Region list** menu locates the first actual change and the strongest pixel in the selected component. The inspector reports raw RGBA deltas, the pixel verdict and coordinates on each offset image. The details dialog breaks changed pairs down by RGB, alpha and mixed raw differences. The JSON export includes those totals, both canvas origins and each indexed region's first and peak pixel. F7 and F8 follow the displayed region order and size filter.
+
 ## Automated regression
 
 Build [PictureReview.pro](PictureReview.pro) in a separate directory with Qt 5.15.2 MinGW 32-bit and run `bin/tst_picturereview.exe` with `QT_QPA_PLATFORM=offscreen`. Run the original [SpecialPictureTests](../../Code/Tests/SpecialPicture/SpecialPictureTests.pro) as a compatibility check. The numbered checks also cover manual interactions, including the system clipboard and native file picker. The automated suite uses temporary files and direct export calls so that it does not replace clipboard contents or open native file dialogs.

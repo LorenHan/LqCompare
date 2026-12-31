@@ -65,6 +65,7 @@ struct Region {
     // Maximum selected channel delta; missing pixels have delta 255.
     int maximumChannelDifference = 0;
     QPoint firstPixel; // first actual difference in row-major order; stable tie-break
+    QPoint peakPixel;
 };
 
 struct Result {
@@ -79,6 +80,10 @@ struct Result {
     qint64 differentPixels = 0;
     qint64 leftOnlyPixels = 0;
     qint64 rightOnlyPixels = 0;
+    // 仅统计超过容差的成对像素，按原始通道是否改变分组。
+    qint64 rgbOnlyChanges = 0;
+    qint64 alphaOnlyChanges = 0;
+    qint64 mixedChanges = 0;
     QRect differenceBounds;
     // Opaque RGB channel differences; alpha differences contribute to magenta.
     // Missing left pixels are cyan, missing right pixels orange. Outside both
@@ -97,6 +102,10 @@ bool load(const QString &path, Document *document, QString *error = nullptr,
 bool compare(const QImage &left, const QImage &right, Result *result,
              QString *error = nullptr, const CompareOptions &options = CompareOptions(),
              const Limits &limits = Limits());
+
+// 右图已经按当前规则旋转、镜像或缩放。只估计平移量，不重采样图像。
+bool estimateOffset(const QImage &left, const QImage &alignedRight, const CompareOptions &options,
+                    QPoint *offset, QString *error = nullptr);
 
 } // namespace Picture
 } // namespace LqCompare

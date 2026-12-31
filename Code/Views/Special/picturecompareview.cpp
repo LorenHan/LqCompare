@@ -669,7 +669,9 @@ void PictureCompareView::focusDifference(int index)
 {
     updateNavigation(index);
     if (!m_session || index < 0 || index >= m_session->comparison().regions.size()) return;
-    const QRect bounds = m_session->comparison().regions[index].bounds;
+    const auto &region = m_session->comparison().regions.at(index);
+    const QRect bounds = region.bounds;
+    inspect(region.firstPixel);
     const bool paired = m_stack->currentIndex() == 0;
     QScrollArea *source = paired ? m_leftScroll : m_compositeScroll;
     QSize available = source->viewport()->size();
@@ -747,6 +749,22 @@ void PictureCompareView::inspect(QPoint point)
     QString text = tr("Canvas (%1, %2) • Left RGBA (%3) • Right RGBA (%4)")
         .arg(point.x()).arg(point.y()).arg(sample(m_session->leftDocument().image, point - r.leftOrigin),
                                           sample(r.alignedRight, point - r.rightOrigin));
+    const auto &left = m_session->leftDocument().image;
+    const auto p = point - r.leftOrigin, q = point - r.rightOrigin;
+    if (left.valid(p) && r.alignedRight.valid(q)) {
+        const QRgb a = left.pixel(p), b = r.alignedRight.pixel(q);
+        text += tr(" • |ΔRGBA| (%1, %2, %3, %4)").arg(qAbs(qRed(a) - qRed(b)))
+            .arg(qAbs(qGreen(a) - qGreen(b))).arg(qAbs(qBlue(a) - qBlue(b))).arg(qAbs(qAlpha(a) - qAlpha(b)));
+        if (!r.leftOrigin.isNull() || !r.rightOrigin.isNull())
+            text += tr(" • Left (%1, %2) / aligned right (%3, %4)").arg(p.x()).arg(p.y()).arg(q.x()).arg(q.y());
+    }
+    if (r.differenceImage.valid(point)) {
+        const auto mark = r.differenceImage.pixel(point);
+        if (!left.valid(p) && !r.alignedRight.valid(q)) text += tr(" • Outside both images");
+        else if (!qAlpha(mark)) text += tr(" • Excluded");
+        else if (!left.valid(p) || !r.alignedRight.valid(q)) text += tr(" • Unpaired");
+        else text += mark == qRgb(0, 0, 0) ? tr(" • Within tolerance") : tr(" • Changed");
+    }
     if (m_selection.isValid())
         text += tr(" • Selection (%1, %2) %3 × %4").arg(m_selection.x()).arg(m_selection.y())
             .arg(m_selection.width()).arg(m_selection.height());
@@ -853,6 +871,18 @@ void PictureCompareView::buildTools(QToolButton *button)
         dialog->open();
     };
     action(align, "pictureOffset", tr("Set signed offset…"), [coordinates] { coordinates(true); });
+    action(align, "pictureAlignNearby", tr("Auto-align nearby pixels (up to 12 px)"), [this] {
+        auto options = m_session->comparisonOptions();
+        QPoint offset;
+        QString reason;
+        if (!Picture::estimateOffset(m_session->leftDocument().image, m_session->comparison().alignedRight,
+                                     options, &offset, &reason)) {
+            m_status->setText(reason);
+            return;
+        }
+        options.offset = offset;
+        setOptions(options);
+    });
     modify(align, "pictureReset", tr("Reset alignment"), [](auto &o) {
         o.offset = {}; o.quarterTurns = 0;
         o.mirrorX = o.mirrorY = o.matchSize = false;
@@ -952,6 +982,22 @@ void PictureCompareView::buildTools(QToolButton *button)
     });
 
     auto *regions = menu->addMenu(tr("Region list"));
+    auto inspectRegion = [this](bool peak) {
+        const int i = m_session->currentDifference();
+        if (!m_visibleRegions.contains(i)) return;
+        const auto &r = m_session->comparison().regions.at(i);
+        const auto point = peak ? r.peakPixel : r.firstPixel;
+        setSelection(QRect(point, point));
+        zoomTo(m_selection);
+    };
+    auto *first = action(regions, "pictureFirstPixel", tr("Inspect first changed pixel"), [inspectRegion] { inspectRegion(false); });
+    auto *peak = action(regions, "picturePeakPixel", tr("Inspect strongest pixel"), [inspectRegion] { inspectRegion(true); });
+    connect(regions, &QMenu::aboutToShow, this, [this, first, peak] {
+        const bool available = m_visibleRegions.contains(m_session->currentDifference());
+        first->setEnabled(available);
+        peak->setEnabled(available);
+    });
+    regions->addSeparator();
     auto *orders = new QActionGroup(regions);
     const QStringList sorts{tr("Top to bottom"), tr("Largest first"), tr("Strongest first")};
     for (int i = 0; i < sorts.size(); ++i) {
@@ -1051,7 +1097,10 @@ void PictureCompareView::showDetails()
                 .arg(double(r.channelTotals[c]) / r.pairedPixels(), 0, 'f', 3).arg(r.channelPeaks[c]);
         summary += "\n" + channels.join("     ");
     }
+    summary += tr("\nChanged pairs by raw channels • %1 RGB only • %2 alpha only • %3 RGB and alpha")
+        .arg(r.rgbOnlyChanges).arg(r.alphaOnlyChanges).arg(r.mixedChanges);
     auto *stats = new QLabel(summary, dialog);
+    stats->setObjectName("pictureChannelStats");
     stats->setTextInteractionFlags(Qt::TextSelectableByMouse);
     stats->setWordWrap(true);
     layout->addWidget(stats);
@@ -1093,6 +1142,8 @@ bool PictureCompareView::exportReport(const QString &path, Report format, QStrin
             const QRect rect = region.bounds;
             regions.append(QJsonObject{{"id", i + 1}, {"x", rect.x()}, {"y", rect.y()},
                 {"width", rect.width()}, {"height", rect.height()},
+                {"firstX", region.firstPixel.x()}, {"firstY", region.firstPixel.y()},
+                {"peakX", region.peakPixel.x()}, {"peakY", region.peakPixel.y()},
                 {"pixels", region.pixelCount}, {"peak", region.maximumChannelDifference}});
         }
         const auto options = m_session->comparisonOptions();
@@ -1101,6 +1152,9 @@ bool PictureCompareView::exportReport(const QString &path, Report format, QStrin
             {"connectivity", options.connectivity == Picture::Connectivity::Four ? 4 : 8},
             {"totalPixels", r.totalPixels}, {"differentPixels", r.differentPixels}, {"excludedPixels", r.excludedPixels},
             {"leftOnlyPixels", r.leftOnlyPixels}, {"rightOnlyPixels", r.rightOnlyPixels},
+            {"leftOriginX", r.leftOrigin.x()}, {"leftOriginY", r.leftOrigin.y()},
+            {"rightOriginX", r.rightOrigin.x()}, {"rightOriginY", r.rightOrigin.y()},
+            {"rgbOnlyChanges", r.rgbOnlyChanges}, {"alphaOnlyChanges", r.alphaOnlyChanges}, {"mixedChanges", r.mixedChanges},
             {"regionCount", r.regionCount}, {"regionsTruncated", r.regionsTruncated}, {"regions", regions}};
         payload = QJsonDocument(root).toJson();
     } else if (format == Report::Html) {

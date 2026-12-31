@@ -29,6 +29,7 @@ class PictureCompareView : public QWidget {
 public:
     explicit PictureCompareView(PictureCompareSession *session, QWidget *parent = nullptr);
     double zoomFactor() const;
+    const QVector<int> &visibleRegions() const { return m_visibleRegions; }
     enum class Report { DifferencePng, RegionPng, Html, Json };
     bool exportReport(const QString &path, Report format, QString *error = nullptr) const;
 public slots:

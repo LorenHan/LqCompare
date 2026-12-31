@@ -21,7 +21,6 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QLocale>
-#include <QMimeData>
 #include <QPainter>
 #include <QPointer>
 #include <QPushButton>
@@ -36,7 +35,6 @@
 #include <QStyledItemDelegate>
 #include <QTableView>
 #include <QTableWidget>
-#include <QTextEdit>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -45,44 +43,6 @@
 
 namespace LqCompare {
 namespace {
-class CellDetailTextEdit : public QTextEdit {
-public:
-    CellDetailTextEdit(QString source, QWidget *parent)
-        : QTextEdit(parent), m_source(std::move(source))
-    {
-        setReadOnly(true);
-        setPlainText(m_source);
-        // Qt 将 CRLF 显示为一个位置；其余字符仍按 UTF-16 计数。
-        for (int i = 0; i + 1 < m_source.size(); ++i) {
-            if (m_source.at(i) == QLatin1Char('\r') && m_source.at(i + 1) == QLatin1Char('\n')) {
-                m_collapsedRows.append(i - m_collapsedRows.size());
-                ++i;
-            }
-        }
-    }
-
-protected:
-    QMimeData *createMimeDataFromSelection() const override
-    {
-        if (document()->characterCount() - 1 != m_source.size() - m_collapsedRows.size())
-            return QTextEdit::createMimeDataFromSelection();
-        const auto cursor = textCursor();
-        const auto sourceBoundary = [this](int offset) {
-            return offset + int(std::lower_bound(m_collapsedRows.cbegin(), m_collapsedRows.cend(), offset)
-                - m_collapsedRows.cbegin());
-        };
-        const int begin = sourceBoundary(cursor.selectionStart());
-        auto *mime = new QMimeData;
-        // 直接复制源字符串，不让文档片段改写换行或不间断空格。
-        mime->setText(m_source.mid(begin, sourceBoundary(cursor.selectionEnd()) - begin));
-        return mime;
-    }
-
-private:
-    const QString m_source;
-    QVector<int> m_collapsedRows;
-};
-
 class TableCellDelegate : public QStyledItemDelegate {
 public:
     explicit TableCellDelegate(QObject *parent) : QStyledItemDelegate(parent) {}
@@ -224,15 +184,16 @@ QVariant TableGridModel::data(const QModelIndex &index, int role) const
     if (role == Qt::EditRole)
         return present ? QVariant(document.rows[sourceRow][sourceColumn]) : QVariant();
     if (role == Qt::ToolTipRole || role == CellMetadataRole) {
-        QString text = tr("%1 • %2").arg(Table::rowStatusLabel(row.status), roleName(mapping.role));
+        QString text = roleName(mapping.role);
+        if (role == Qt::ToolTipRole)
+            text = tr("%1 • %2").arg(Table::rowStatusLabel(row.status), text);
         if (row.duplicateKey) text += tr(" • Duplicate key; all occurrences retained");
-        if (present) {
+        if (sourceRow >= 0 && sourceColumn >= 0)
             text += tr("\nSource record %1, column %2").arg(sourceRow + 1).arg(sourceColumn + 1);
-            if (role == Qt::ToolTipRole)
-                text += QLatin1Char('\n') + document.rows[sourceRow][sourceColumn];
-        } else {
+        if (!present)
             text += tr("\nMissing cell (distinct from empty text)");
-        }
+        else if (role == Qt::ToolTipRole)
+            text += QLatin1Char('\n') + document.rows[sourceRow][sourceColumn];
         return text;
     }
     if (role == Qt::BackgroundRole) {
@@ -1072,27 +1033,6 @@ void TableCompareView::findVisibleCell(int side, bool backward, bool repeat)
         return;
     }
     setFindStatus(tr("Text not found in the visible cells of the %1 table.").arg(sideName));
-}
-
-void TableCompareView::showCell(bool left, const QModelIndex &index)
-{
-    QDialog dialog(this);
-    dialog.setWindowTitle(tr("Cell details — read only"));
-    auto *layout = new QVBoxLayout(&dialog);
-    auto *model = m_models[left ? 0 : 1];
-    // 元信息单独显示，用户全选复制时只取得单元格文本。
-    auto *metadata = new QLabel(&dialog);
-    metadata->setTextFormat(Qt::PlainText);
-    metadata->setWordWrap(true);
-    metadata->setText(model->data(index, TableGridModel::CellMetadataRole).toString());
-    layout->addWidget(metadata);
-    auto *text = new CellDetailTextEdit(model->data(index, Qt::EditRole).toString(), &dialog);
-    layout->addWidget(text);
-    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
-    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    layout->addWidget(buttons);
-    dialog.resize(640, 360);
-    dialog.exec();
 }
 
 void TableCompareView::editColumns()
