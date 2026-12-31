@@ -2,6 +2,7 @@
 
 #include <QCheckBox>
 #include <QColor>
+#include <QComboBox>
 #include <QFileDialog>
 #include <QHeaderView>
 #include <QHBoxLayout>
@@ -9,17 +10,66 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QSet>
 #include <QSortFilterProxyModel>
 #include <QTableView>
 #include <QVBoxLayout>
 
 namespace LqCompare {
 namespace {
+enum Review {
+    All = 0, AddedFile = 1, RemovedFile = 2, SizeOrCrc = 4, OtherMetadata = 8,
+    TypeConflict = 16, EmptyFile = 32, EmptyDirectory = 64
+};
+
+// 父目录可能由 ZIP 读取器补全。只按实际后代判断是否为空。
+QSet<QString> populatedDirectories(const Archive::Directory &directory)
+{
+    QSet<QString> parents;
+    for (const auto &entry : directory.entries) {
+        const int slash = entry.path.lastIndexOf('/');
+        if (slash >= 0) parents.insert(entry.path.left(slash));
+    }
+    return parents;
+}
+
+int reviewFlags(const Archive::Comparison &comparison, const Archive::Row &row,
+                const QSet<QString> &leftParents, const QSet<QString> &rightParents)
+{
+    const auto *left = row.leftIndex < 0 ? nullptr : &comparison.left.entries.at(row.leftIndex);
+    const auto *right = row.rightIndex < 0 ? nullptr : &comparison.right.entries.at(row.rightIndex);
+    int flags = All;
+    switch (row.difference) {
+    case Archive::Difference::LeftOnly: if (left && !left->directory) flags = RemovedFile; break;
+    case Archive::Difference::RightOnly: if (right && !right->directory) flags = AddedFile; break;
+    case Archive::Difference::SizeDifferent:
+    case Archive::Difference::CrcDifferent: flags = SizeOrCrc; break;
+    case Archive::Difference::MetadataDifferent: flags = OtherMetadata; break;
+    case Archive::Difference::TypeMismatch: flags = TypeConflict; break;
+    case Archive::Difference::MatchingMetadata: break;
+    }
+    if ((left && !left->directory && !left->uncompressedSize)
+        || (right && !right->directory && !right->uncompressedSize)) flags |= EmptyFile;
+    if ((left && left->directory && !leftParents.contains(row.path))
+        || (right && right->directory && !rightParents.contains(row.path))) flags |= EmptyDirectory;
+    return flags;
+}
+
 class ArchiveFilterModel final : public QSortFilterProxyModel
 {
 public:
     explicit ArchiveFilterModel(QObject *parent) : QSortFilterProxyModel(parent) {}
-    void setSearch(const QString &search) { m_search = search; invalidateFilter(); }
+    void setSearch(const QString &search)
+    {
+        m_search = search.normalized(QString::NormalizationForm_C).replace('\\', '/');
+        invalidateFilter();
+    }
+    void setMatchCase(bool enabled)
+    {
+        m_sensitivity = enabled ? Qt::CaseSensitive : Qt::CaseInsensitive;
+        invalidateFilter();
+    }
+    void setReview(int review) { m_review = review; invalidateFilter(); }
     void setDifferencesOnly(bool value) { m_differencesOnly = value; invalidateFilter(); }
 
 protected:
@@ -28,11 +78,14 @@ protected:
         const auto index = sourceModel()->index(row, ArchiveEntryModel::Path, parent);
         if (m_differencesOnly && index.data(ArchiveEntryModel::DifferenceRole).toInt()
             == static_cast<int>(Archive::Difference::MatchingMetadata)) return false;
-        return m_search.isEmpty() || index.data().toString().contains(m_search, Qt::CaseInsensitive);
+        if (m_review && !(index.data(ArchiveEntryModel::ReviewRole).toInt() & m_review)) return false;
+        return m_search.isEmpty() || index.data().toString().contains(m_search, m_sensitivity);
     }
 
 private:
     QString m_search;
+    Qt::CaseSensitivity m_sensitivity = Qt::CaseInsensitive;
+    int m_review = All;
     bool m_differencesOnly = false;
 };
 
@@ -63,6 +116,26 @@ QVariant ArchiveEntryModel::data(const QModelIndex &index, int role) const
     const auto &row = m_comparison.rows.at(index.row());
     if (role == DifferenceRole) return static_cast<int>(row.difference);
     if (role == EvidenceRole) return row.evidence;
+    if (role == ReviewRole) return m_review.at(index.row());
+    if (role == Qt::BackgroundRole && row.leftIndex >= 0 && row.rightIndex >= 0
+        && row.difference != Archive::Difference::MatchingMetadata) {
+        const auto &a = m_comparison.left.entries.at(row.leftIndex);
+        const auto &b = m_comparison.right.entries.at(row.rightIndex);
+        bool changed = false;
+        if (a.directory != b.directory) {
+            changed = index.column() == LeftKind || index.column() == RightKind;
+        } else {
+            switch (index.column()) {
+            case LeftSize: case RightSize: changed = a.uncompressedSize != b.uncompressedSize; break;
+            case LeftPackedSize: case RightPackedSize: changed = a.compressedSize != b.compressedSize; break;
+            case LeftCrc: case RightCrc: changed = a.crc32 != b.crc32; break;
+            case LeftModified: case RightModified: changed = a.modified != b.modified; break;
+            case LeftMethod: case RightMethod: changed = a.method != b.method; break;
+            default: break;
+            }
+        }
+        if (changed) return index.column() % 2 ? QColor(60, 190, 115, 90) : QColor(236, 95, 74, 90);
+    }
     if (role == Qt::ToolTipRole) return row.path + QStringLiteral("\n") + row.evidence
                                       + QStringLiteral("\n") + Archive::metadataNotice();
     if (role == Qt::ForegroundRole && index.column() == Status) {
@@ -125,7 +198,20 @@ void ArchiveEntryModel::setComparison(const Archive::Comparison &comparison)
 {
     beginResetModel();
     m_comparison = comparison;
+    const auto leftParents = populatedDirectories(comparison.left);
+    const auto rightParents = populatedDirectories(comparison.right);
+    m_review.clear();
+    m_review.reserve(comparison.rows.size());
+    for (const auto &row : comparison.rows)
+        m_review.append(reviewFlags(comparison, row, leftParents, rightParents));
     endResetModel();
+}
+
+bool ArchiveEntryModel::sameSources(const Archive::Comparison &comparison) const
+{
+    return !comparison.left.sourcePath.isEmpty() && !comparison.right.sourcePath.isEmpty()
+        && m_comparison.left.sourcePath == comparison.left.sourcePath
+        && m_comparison.right.sourcePath == comparison.right.sourcePath;
 }
 
 ArchiveCompareView::ArchiveCompareView(QWidget *parent) : QWidget(parent)
@@ -164,17 +250,35 @@ ArchiveCompareView::ArchiveCompareView(QWidget *parent) : QWidget(parent)
     m_next->setObjectName(QStringLiteral("archiveNextDifference"));
     m_search = new QLineEdit(this);
     m_search->setObjectName(QStringLiteral("archiveSearch"));
-    m_search->setPlaceholderText(tr("筛选归档内路径（文字匹配）"));
+    m_search->setPlaceholderText(tr("Filter member paths"));
     m_search->setClearButtonEnabled(true);
-    m_differencesOnly = new QCheckBox(tr("仅显示结构 / 元数据差异"), this);
+    m_differencesOnly = new QCheckBox(tr("Differences only"), this);
     m_differencesOnly->setObjectName(QStringLiteral("archiveDifferencesOnly"));
     actions->addWidget(compare);
     actions->addWidget(m_reload);
     actions->addWidget(m_previous);
     actions->addWidget(m_next);
-    actions->addWidget(m_search, 1);
-    actions->addWidget(m_differencesOnly);
+    actions->addStretch();
     layout->addLayout(actions);
+
+    auto *filters = new QHBoxLayout;
+    auto *review = new QComboBox(this);
+    review->setObjectName("archiveReview");
+    review->addItem(tr("All entries"), All);
+    review->addItem(tr("Size or CRC changes"), SizeOrCrc);
+    review->addItem(tr("Added files"), AddedFile);
+    review->addItem(tr("Removed files"), RemovedFile);
+    review->addItem(tr("Other metadata changes"), OtherMetadata);
+    review->addItem(tr("Type conflicts"), TypeConflict);
+    review->addItem(tr("Empty files"), EmptyFile);
+    review->addItem(tr("Empty directories"), EmptyDirectory);
+    auto *matchCase = new QCheckBox(tr("Match case"), this);
+    matchCase->setObjectName("archiveMatchCase");
+    filters->addWidget(review);
+    filters->addWidget(m_search, 1);
+    filters->addWidget(matchCase);
+    filters->addWidget(m_differencesOnly);
+    layout->addLayout(filters);
 
     auto *notice = new QLabel(Archive::metadataNotice(), this);
     notice->setObjectName(QStringLiteral("archiveMetadataNotice"));
@@ -240,6 +344,14 @@ ArchiveCompareView::ArchiveCompareView(QWidget *parent) : QWidget(parent)
         proxy->setSearch(text);
         refreshVisibleRows();
     });
+    connect(matchCase, &QCheckBox::toggled, this, [this, proxy](bool enabled) {
+        proxy->setMatchCase(enabled);
+        refreshVisibleRows();
+    });
+    connect(review, qOverload<int>(&QComboBox::currentIndexChanged), this, [this, proxy, review] {
+        proxy->setReview(review->currentData().toInt());
+        refreshVisibleRows();
+    });
     connect(m_differencesOnly, &QCheckBox::toggled, this, [this, proxy](bool checked) {
         proxy->setDifferencesOnly(checked);
         refreshVisibleRows();
@@ -258,10 +370,22 @@ void ArchiveCompareView::setPaths(const QString &left, const QString &right)
 
 void ArchiveCompareView::setComparison(const Archive::Comparison &comparison, bool available)
 {
+    // 同一归档对重新读取时，按区分大小写的路径恢复位置，不能沿用旧行号。
+    const auto current = m_table->currentIndex();
+    const auto path = current.isValid() && m_model->sameSources(comparison)
+        ? current.siblingAtColumn(ArchiveEntryModel::Path).data().toString() : QString();
     m_model->setComparison(comparison);
     m_reload->setEnabled(available);
     refreshVisibleRows();
-    updateEvidence();
+    if (!path.isEmpty()) {
+        for (int i = 0; i < m_proxy->rowCount(); ++i) {
+            const auto index = m_proxy->index(i, ArchiveEntryModel::Path);
+            if (index.data().toString() == path) {
+                m_table->setCurrentIndex(index);
+                break;
+            }
+        }
+    }
 }
 
 void ArchiveCompareView::setStatus(const QString &text)
@@ -272,12 +396,20 @@ void ArchiveCompareView::setStatus(const QString &text)
 void ArchiveCompareView::refreshVisibleRows()
 {
     m_visibleDifferences.clear();
+    int added = 0, removed = 0, modified = 0;
     for (int row = 0; row < m_proxy->rowCount(); ++row) {
-        if (m_proxy->index(row, 0).data(ArchiveEntryModel::DifferenceRole).toInt()
-            != static_cast<int>(Archive::Difference::MatchingMetadata)) m_visibleDifferences.append(row);
+        const auto index = m_proxy->index(row, 0);
+        if (index.data(ArchiveEntryModel::DifferenceRole).toInt()
+            == static_cast<int>(Archive::Difference::MatchingMetadata)) continue;
+        m_visibleDifferences.append(row);
+        const int flags = index.data(ArchiveEntryModel::ReviewRole).toInt();
+        if (flags & AddedFile) ++added;
+        if (flags & RemovedFile) ++removed;
+        if (flags & SizeOrCrc) ++modified;
     }
-    m_summary->setText(tr("显示 %1 / %2 项 · 当前可见差异 %3 项（目录与文件）")
-                       .arg(m_proxy->rowCount()).arg(m_model->rowCount()).arg(m_visibleDifferences.size()));
+    m_summary->setText(tr("%1 of %2 entries shown · %3 differences · Files with %4 size or CRC changes · %5 added · %6 removed")
+                       .arg(m_proxy->rowCount()).arg(m_model->rowCount()).arg(m_visibleDifferences.size())
+                       .arg(modified).arg(added).arg(removed));
     m_previous->setEnabled(!m_visibleDifferences.isEmpty());
     m_next->setEnabled(!m_visibleDifferences.isEmpty());
     updateEvidence();
@@ -313,8 +445,10 @@ void ArchiveCompareView::navigateDifference(bool forward)
 void ArchiveCompareView::updateEvidence()
 {
     const auto index = m_table->currentIndex();
-    m_evidence->setText(index.isValid() ? index.data(ArchiveEntryModel::EvidenceRole).toString()
-                                      : tr("选择条目查看差异证据；匹配的大小与 CRC 不证明内容相同。"));
+    m_evidence->setText(index.isValid()
+        ? index.siblingAtColumn(ArchiveEntryModel::Path).data().toString() + QStringLiteral("  •  ")
+            + index.data(ArchiveEntryModel::EvidenceRole).toString()
+        : tr("Select an entry to review the recorded differences."));
 }
 
 } // namespace LqCompare

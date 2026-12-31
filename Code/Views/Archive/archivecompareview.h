@@ -23,7 +23,7 @@ public:
         LeftCrc, RightCrc, LeftModified, RightModified, LeftKind, RightKind,
         LeftMethod, RightMethod, ColumnCount
     };
-    enum Role { DifferenceRole = Qt::UserRole + 1, EvidenceRole, SortRole };
+    enum Role { DifferenceRole = Qt::UserRole + 1, EvidenceRole, SortRole, ReviewRole };
     explicit ArchiveEntryModel(QObject *parent = nullptr);
     int rowCount(const QModelIndex &parent = QModelIndex()) const override;
     int columnCount(const QModelIndex &parent = QModelIndex()) const override;
@@ -31,9 +31,11 @@ public:
     QVariant headerData(int section, Qt::Orientation orientation,
                         int role = Qt::DisplayRole) const override;
     void setComparison(const Archive::Comparison &comparison);
+    bool sameSources(const Archive::Comparison &comparison) const;
 
 private:
     Archive::Comparison m_comparison;
+    QVector<int> m_review;
 };
 
 class ArchiveCompareView : public QWidget

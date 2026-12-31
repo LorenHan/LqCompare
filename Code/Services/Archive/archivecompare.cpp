@@ -525,6 +525,33 @@ QString differenceLabel(Difference difference)
     return QString();
 }
 
+namespace {
+QString changedRecords(const Entry &a, const Entry &b)
+{
+    QStringList fields;
+    if (a.uncompressedSize != b.uncompressedSize)
+        fields << tr("Size %1 → %2 bytes").arg(a.uncompressedSize).arg(b.uncompressedSize);
+    if (a.crc32 != b.crc32) {
+        const auto crc = [](quint32 value) {
+            return QStringLiteral("%1").arg(value, 8, 16, QLatin1Char('0')).toUpper();
+        };
+        fields << tr("CRC-32 %1 → %2").arg(crc(a.crc32), crc(b.crc32));
+    }
+    if (a.compressedSize != b.compressedSize)
+        fields << tr("Packed size %1 → %2 bytes").arg(a.compressedSize).arg(b.compressedSize);
+    if (a.method != b.method)
+        fields << tr("Method %1 → %2").arg(a.method).arg(b.method);
+    if (a.modified != b.modified) {
+        const auto stamp = [](const QDateTime &time) {
+            return time.isValid() ? time.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")) : tr("Unknown");
+        };
+        fields << tr("DOS time %1 → %2").arg(stamp(a.modified), stamp(b.modified));
+    }
+    fields << tr("Payload contents unverified");
+    return fields.join(QStringLiteral(" · "));
+}
+}
+
 Comparison compare(const Directory &left, const Directory &right)
 {
     Comparison result;
@@ -556,8 +583,9 @@ Comparison compare(const Directory &left, const Directory &right)
         row.evidence = differenceLabel(row.difference);
         if (row.difference == Difference::MatchingMetadata && row.leftIndex >= 0 && left.entries[row.leftIndex].directory)
             row.evidence = tr("Directory exists on both sides; child entries are compared separately.");
-        else if (row.difference != Difference::LeftOnly && row.difference != Difference::RightOnly && row.difference != Difference::TypeMismatch)
-            row.evidence += tr("; payload contents unverified");
+        else if (row.difference == Difference::SizeDifferent || row.difference == Difference::CrcDifferent
+                 || row.difference == Difference::MetadataDifferent)
+            row.evidence = changedRecords(left.entries.at(row.leftIndex), right.entries.at(row.rightIndex));
         if (row.difference != Difference::MatchingMetadata) ++result.differenceCount;
         result.rows.append(row);
     }
